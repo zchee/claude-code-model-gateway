@@ -387,7 +387,14 @@ func TestWorkerModes(t *testing.T) {
 	supervisedFamily := map[string]bool{"supervised": true, "missing": true, "no-report": true, "malformed": true, "stdin-report": true, "stdin-live": true, "no-generation": true}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			// The unguarded case runs alone. A child that another case forks holds a copy of every descriptor of this
+			// binary, close-on-exec ones included, until its exec completes, so the single write that case makes could
+			// find that copy as the pipe's reader. TestWorkerModes itself is not parallel: while the unguarded case
+			// runs, the other cases wait in Parallel until TestWorkerModes returns, and no other test of the binary
+			// runs, so nothing else forks.
+			if tt.mode != "unguarded" {
+				t.Parallel()
+			}
 			h := newHandoff(t)
 			token := ownedToken
 			tokenPath := filepath.Join(h.env["CLAUDE_CONFIG_DIR"], "model-gateway", "control-token")
@@ -521,7 +528,9 @@ func TestWorkerModes(t *testing.T) {
 				}
 			}
 			if tt.mode == "unguarded" {
-				// The child's copy is the only reader left: the parent's copy was closed after the start.
+				// The child's copy is the only reader left: the parent's copy was closed after the start, and this case
+				// does not run in parallel with any case that forks. One write that finds a reader shows that the worker
+				// still holds the descriptor after its readiness line.
 				if _, err := h.liveW.Write([]byte("ignored")); !errors.Is(err, unix.EPIPE) {
 					t.Fatalf("unused fixture descriptor remains open: %v", err)
 				}
