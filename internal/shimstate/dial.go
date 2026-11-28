@@ -14,10 +14,8 @@
 
 package shimstate
 
-import (
-	"context"
-	"net"
-)
+import "net"
 
-// dialHealth opens the connection FetchHealth uses for its one exchange. Tests replace it.
-var dialHealth = func(ctx context.Context, network, address string) (net.Conn, error) { panic("not implemented") }
+// dialHealth opens the connection FetchHealth uses for its one exchange. Tests replace it. The default is a plain
+// dialer with no timeout of its own, so that the context FetchHealth gives it is its only bound.
+var dialHealth = new(net.Dialer).DialContext

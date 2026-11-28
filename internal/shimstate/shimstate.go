@@ -17,15 +17,34 @@
 package shimstate
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"math"
+	"net"
+	"net/http"
+	"os"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 	"unicode/utf16"
 
 	"github.com/zchee/claude-code-model-gateway/internal/install"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
+	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+)
+
+const (
+	// healthTimeout bounds one health exchange from its start: dial, request, headers and body together.
+	healthTimeout = 2 * time.Second
+	// healthBodyLimit is the longest body that can still be a health document.
+	healthBodyLimit = 1 << 20
+	// recordName is the record of this state root's supervisor.
+	recordName = "guardian"
 )
 
 // State names what one reading found on the public port.
@@ -277,8 +296,101 @@ func ServingCurrentVersion(s Shim, installed string) bool {
 }
 
 // FetchHealth reads the /healthz document of the loopback port and returns nil when no document was read.
-func FetchHealth(ctx context.Context, port uint16) *Health {
-	panic("not implemented")
+//
+// The whole exchange, dial included, ends within two seconds of the call or at the caller's earlier deadline or
+// cancellation, and no document is returned once that budget has ended, even when its bytes had already arrived.
+// Interim responses (1xx other than 101) are skipped and the final response is read; a 101 answer is no document.
+// When FetchHealth returns, its connection is closed and nothing it started is still running. A non-nil result means
+// only this: at its last check, made after the connection and the body were closed, neither the caller's context nor
+// the exchange had ended and the clock had not reached the exchange's deadline. A cancellation after that check is not
+// seen.
+func FetchHealth(ctx context.Context, port uint16) (health *Health) {
+	if ctx.Err() != nil {
+		return nil
+	}
+	// One bound from entry covers the whole exchange; a caller's earlier deadline is kept.
+	caller := ctx
+	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+	// The budget has ended once either context reports an end or the clock has reached the effective deadline. Err
+	// alone is not enough: a deadline can pass before its timer has recorded it, and a caller's cancellation reaches a
+	// derived context only after the caller's own Done is closed.
+	deadline, _ := ctx.Deadline()
+	expired := func() bool {
+		return caller.Err() != nil || ctx.Err() != nil || !time.Now().Before(deadline)
+	}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+	// The dial runs on this goroutine under ctx, through the seam's current value, so that no dial outlives the call.
+	conn, err := dialHealth(ctx, "tcp", address)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil
+	}
+	// Whatever ends ctx closes the connection at once, which ends a write or read in progress. The cleanup below is the
+	// one owner of the close: it closes the connection itself when the callback has not started, and otherwise waits
+	// until the callback has closed it, so that no callback outlives the call. The connection is closed before the
+	// response body, so that closing an unfinished body never reads the rest of it.
+	callbackDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(callbackDone)
+		_ = conn.Close()
+	})
+	var resp *http.Response
+	defer func() {
+		if stop() {
+			_ = conn.Close()
+		} else {
+			<-callbackDone
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		// The budget is checked once more after the close, before this call's own cancel ends the exchange, so that a
+		// budget that ended during the cleanup gives no document.
+		if expired() {
+			health = nil
+		}
+	}()
+
+	// One GET on a connection of its own: no proxy, no reuse, and no redirect is followed.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/healthz", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "model-gateway")
+	req.Close = true
+	if err := req.Write(conn); err != nil {
+		return nil
+	}
+	// Interim responses are read from the same buffered reader until the final one arrives; they carry no body.
+	reader := bufio.NewReader(conn)
+	for {
+		if resp, err = http.ReadResponse(reader, req); err != nil {
+			return nil
+		}
+		if resp.StatusCode < 100 || resp.StatusCode > 199 || resp.StatusCode == http.StatusSwitchingProtocols {
+			break
+		}
+	}
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return nil
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+		return nil
+	}
+	// The body is read whatever the status, up to the limit; one byte more makes it no document.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, healthBodyLimit+1))
+	if err != nil || len(body) > healthBodyLimit || expired() {
+		// Bytes already buffered can complete a body after the budget ended; such a body is not a document.
+		return nil
+	}
+	h, ok := ParseHealth(body)
+	if !ok || expired() {
+		return nil
+	}
+	return &h
 }
 
 // Reader takes readings of one state root.
@@ -298,6 +410,120 @@ type Reader struct {
 // Read takes one reading: it classifies the public port's holder and reads the health document concurrently, then
 // reads this state root's supervisor record where the reading needs it, and retires that record when its process is
 // gone.
+//
+// The classification and the health document are two samples taken at the same time and are not correlated: after a
+// turnover of the listener they can describe different holders. A panic in either of them cancels the other, and Read
+// panics with the same value once both have returned; it is never read as a failed classification. When both panic,
+// Read panics with the classification's value.
 func (r Reader) Read(ctx context.Context) Shim {
-	panic("not implemented")
+	resolveCtx, cancelResolve := context.WithCancel(ctx)
+	defer cancelResolve()
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	var (
+		owner                    ownership.Owner
+		err                      error
+		health                   *Health
+		resolvePanic, fetchPanic any
+		wg                       sync.WaitGroup
+	)
+	wg.Go(func() {
+		defer func() {
+			if p := recover(); p != nil {
+				resolvePanic = p
+				cancelFetch()
+			}
+		}()
+		owner, err = r.Authority.Resolve(resolveCtx, recordName, r.PublicPort)
+	})
+	wg.Go(func() {
+		defer func() {
+			if p := recover(); p != nil {
+				fetchPanic = p
+				cancelResolve()
+			}
+		}()
+		health = FetchHealth(fetchCtx, r.HealthPort)
+	})
+	wg.Wait()
+	if resolvePanic != nil {
+		panic(resolvePanic)
+	}
+	if fetchPanic != nil {
+		panic(fetchPanic)
+	}
+
+	if err != nil {
+		// Every failed classification is one holder that could not be established, whatever the error returned
+		// beside it.
+		observed := "unknown"
+		if owner.PID != 0 {
+			observed = strconv.Itoa(owner.PID)
+		}
+		owner = ownership.Owner{
+			Class:  ownership.Unknown,
+			PID:    owner.PID,
+			Cause:  "unidentified",
+			Reason: fmt.Sprintf("could not confirm the owner of :%d (last observed PID %s); the owning process could not be identified as this model-gateway install; left the listener untouched", r.PublicPort, observed),
+		}
+	}
+
+	var recorded Recorded
+	switch owner.Class {
+	case ownership.Ours:
+		// A healthy supervisor of this root needs no record; a starting one takes only its start from it.
+		if health == nil || !health.OK {
+			if rec, ok := r.record(); ok {
+				recorded = Recorded{PID: rec.PID, StartedAt: rec.StartedAt}
+			}
+		}
+	case ownership.Unowned:
+		if rec, ok := r.record(); ok {
+			recorded = r.sample(ctx, rec)
+		}
+	}
+	return Decide(Evidence{Owner: owner, Health: health, Recorded: recorded})
+}
+
+// record reads this state root's supervisor record once. A valid record whose decimal mirror could not be repaired is
+// evidence too; a missing or unusable record is none.
+func (r Reader) record() (procinfo.Record, bool) {
+	rec, err := r.Authority.Records.Read(recordName)
+	if err != nil && !errors.Is(err, procinfo.ErrMirrorRepair) {
+		return procinfo.Record{}, false
+	}
+	return rec, true
+}
+
+// sample takes one identity sample of the recorded supervisor of an unowned port. A process that is gone, or a
+// number that another lifetime holds, retires the record; every other answer, an inconclusive one included, keeps it.
+func (r Reader) sample(ctx context.Context, rec procinfo.Record) Recorded {
+	var p ownership.Processes = procinfo.New(nil)
+	if r.Processes != nil {
+		p = r.Processes
+	}
+	id, err := p.Identity(ctx, rec.PID)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		r.retire(rec, fmt.Sprintf("PID %d is gone", rec.PID))
+		return Recorded{}
+	case err == nil && rec.StartToken != "" && id.StartToken != "" && id.StartToken != rec.StartToken:
+		command := strings.Join(id.Argv, " ")
+		if command == "" {
+			command = "not a gateway process"
+		}
+		r.retire(rec, fmt.Sprintf("PID %d no longer belongs to this gateway: %s", rec.PID, command))
+		return Recorded{}
+	}
+	return Recorded{PID: rec.PID, StartedAt: rec.StartedAt}
+}
+
+// retire removes rec while it is still the stored record and reports the removal once on Warn. A removal that took
+// the record but failed on its mirror is still reported; a record published meanwhile is another supervisor's and is
+// kept without a report.
+func (r Reader) retire(rec procinfo.Record, reason string) {
+	removed, _ := r.Authority.Records.RemoveIf(recordName, rec)
+	if removed && r.Warn != nil {
+		_, _ = fmt.Fprintf(r.Warn, "model-gateway: pid record %s retired because %s\n", recordName, reason)
+	}
 }
