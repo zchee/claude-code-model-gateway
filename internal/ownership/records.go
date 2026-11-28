@@ -86,35 +86,47 @@ const (
 
 // Publish replaces the record name with r. A record without a start token is refused and nothing is written.
 func (s Store) Publish(name string, r procinfo.Record) error {
-	if err := s.validate(name); err != nil {
-		return err
-	}
-	if r.StartToken == "" {
-		return errNoStartToken
-	}
-	if err := r.Validate(s.Root); err != nil {
-		return err
-	}
-	// Encode the typed record directly, as procinfo.WriteRecord does: a JavaScript number cannot hold every inode.
-	data, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	return s.locked(context.Background(), true, func(dir *atomicfile.Dir) error {
-		// The authoritative record first, then its mirror, each refusing to replace anything but a regular file.
-		if err := replaceEntry(dir, name+".pid.json", data); err != nil {
-			return err
-		}
-		if err := replaceEntry(dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
-			return fmt.Errorf("%w: %w", procinfo.ErrMirrorPublish, err)
-		}
-		return nil
-	})
+	_, err := s.PublishContext(context.Background(), name, r)
+	return err
 }
 
 // PublishContext is Publish with a lock wait that ends with ctx; published reports whether the authoritative record was replaced.
 func (s Store) PublishContext(ctx context.Context, name string, r procinfo.Record) (published bool, err error) {
-	panic("not implemented")
+	data, err := s.encode(name, r)
+	if err != nil {
+		return false, err
+	}
+	err = s.locked(ctx, true, func(dir *atomicfile.Dir) error {
+		// The authoritative record first, then its mirror, each refusing to replace anything but a regular file.
+		if err := s.replaceEntry(dir, name+".pid.json", data); err != nil {
+			return err
+		}
+		// The record is committed: published stays true whatever fails after this point, the mirror, the release of
+		// the lock or the close of the directory, and that failure is returned beside it.
+		published = true
+		if err := s.replaceEntry(dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
+			return fmt.Errorf("%w: %w", procinfo.ErrMirrorPublish, err)
+		}
+		return nil
+	})
+	return published, err
+}
+
+// encode refuses, before any file is opened, what a publication of r as the record name must not write: an invalid
+// root or name, a record without a start token, an invalid record, or one that cannot be encoded. It returns the
+// record's encoding otherwise.
+func (s Store) encode(name string, r procinfo.Record) ([]byte, error) {
+	if err := s.validate(name); err != nil {
+		return nil, err
+	}
+	if r.StartToken == "" {
+		return nil, errNoStartToken
+	}
+	if err := r.Validate(s.Root); err != nil {
+		return nil, err
+	}
+	// Encode the typed record directly, as procinfo.WriteRecord does: a JavaScript number cannot hold every inode.
+	return json.Marshal(r)
 }
 
 // Read returns the record name and repairs a stale or missing decimal mirror; a missing record is an error matching
@@ -127,7 +139,7 @@ func (s Store) Read(name string) (procinfo.Record, error) {
 
 // ReadContext is Read with a lock wait that ends with ctx.
 func (s Store) ReadContext(ctx context.Context, name string) (procinfo.Record, error) {
-	panic("not implemented")
+	return s.read(ctx, name)
 }
 
 // read is Read with a lock wait that ends with ctx.
@@ -142,19 +154,26 @@ func (s Store) read(ctx context.Context, name string) (procinfo.Record, error) {
 			r = procinfo.Record{}
 			return err
 		}
-		want := []byte(strconv.Itoa(r.PID))
-		old, err := readEntry(dir, name+".pid")
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
-		}
-		if string(old) != string(want) {
-			if err := dir.WriteFile(name+".pid", want, 0o600); err != nil {
-				return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
-			}
-		}
-		return nil
+		return s.repairMirror(dir, name, r.PID)
 	})
 	return r, err
+}
+
+// repairMirror makes the decimal mirror of the record name in dir hold pid, writing it only when it holds anything
+// else or is missing. A failure is an error matching procinfo.ErrMirrorRepair. The caller holds the exclusion
+// through dir.
+func (s Store) repairMirror(dir *atomicfile.Dir, name string, pid int) error {
+	want := []byte(strconv.Itoa(pid))
+	old, err := s.lookup(dir, name+".pid")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
+	}
+	if string(old) != string(want) {
+		if err := s.write(dir, name+".pid", want); err != nil {
+			return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
+		}
+	}
+	return nil
 }
 
 // RemoveIf removes the record name only while it names the expected process number, generation and start token,
@@ -166,7 +185,7 @@ func (s Store) RemoveIf(name string, expected procinfo.Record) (bool, error) {
 
 // RemoveIfContext is RemoveIf with a lock wait that ends with ctx.
 func (s Store) RemoveIfContext(ctx context.Context, name string, expected procinfo.Record) (removed bool, err error) {
-	panic("not implemented")
+	return s.removeIf(ctx, name, expected)
 }
 
 // ErrRepair reports that a missing, differing, or readable but invalid record was established and its replacement could not be written.
@@ -174,7 +193,40 @@ var ErrRepair = errors.New("model-gateway: a required repair of a process record
 
 // Reconcile replaces the record name with r unless it already equals r, and reports whether it replaced the authoritative record.
 func (s Store) Reconcile(ctx context.Context, name string, r procinfo.Record) (wrote bool, err error) {
-	panic("not implemented")
+	data, err := s.encode(name, r)
+	if err != nil {
+		return false, err
+	}
+	file := name + ".pid.json"
+	err = s.locked(ctx, true, func(dir *atomicfile.Dir) error {
+		// One lookup decides. Only a record confirmed missing, or bytes read from a regular file, are judged against r;
+		// a failure to read the entry, or an entry that is not a regular file, leaves it as it is.
+		stored, err := s.lookup(dir, file)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return err
+		default:
+			var current procinfo.Record
+			if json.Unmarshal(stored, &current) == nil && current.Validate(s.Root) == nil && current == r {
+				return s.repairMirror(dir, name, r.PID)
+			}
+		}
+		// A missing record, a valid one that differs from r, or bytes that do not make a valid record must be replaced
+		// with r. The lookup above already refused anything but a regular file under this exclusion, so the write
+		// follows it directly; its failure is the one failure that leaves a required repair undone.
+		if err := s.write(dir, file, data); err != nil {
+			return fmt.Errorf("%w: %w", ErrRepair, err)
+		}
+		// The record is committed: wrote stays true whatever fails after this point, and that failure is returned
+		// beside it, never as ErrRepair.
+		wrote = true
+		if err := s.replaceEntry(dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
+			return fmt.Errorf("%w: %w", procinfo.ErrMirrorPublish, err)
+		}
+		return nil
+	})
+	return wrote, err
 }
 
 // removeIf is RemoveIf with a lock wait that ends with ctx.
@@ -233,7 +285,7 @@ func stillStored(dir *atomicfile.Dir, name string, r procinfo.Record) bool {
 
 // readEntry decodes and validates the authoritative record name in dir.
 func (s Store) readEntry(dir *atomicfile.Dir, name string) (procinfo.Record, error) {
-	data, err := readEntry(dir, name+".pid.json")
+	data, err := s.lookup(dir, name+".pid.json")
 	if err != nil {
 		return procinfo.Record{}, err
 	}
@@ -258,11 +310,36 @@ func readEntry(dir *atomicfile.Dir, name string) ([]byte, error) {
 
 // replaceEntry replaces one record file atomically. A symbolic link or special file in its place is refused rather
 // than replaced, as procinfo's record writer refuses it.
-func replaceEntry(dir *atomicfile.Dir, name string, data []byte) error {
-	if _, err := readEntry(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func (s Store) replaceEntry(dir *atomicfile.Dir, name string, data []byte) error {
+	if _, err := s.lookup(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return s.write(dir, name, data)
+}
+
+// lookup is readEntry of the entry name in dir, reported to the fault hook first.
+func (s Store) lookup(dir *atomicfile.Dir, name string) ([]byte, error) {
+	if err := s.step(storeLookup, name); err != nil {
+		return nil, err
+	}
+	return readEntry(dir, name)
+}
+
+// write replaces the entry name in dir with data atomically, reported to the fault hook first.
+func (s Store) write(dir *atomicfile.Dir, name string, data []byte) error {
+	if err := s.step(storeWrite, name); err != nil {
 		return err
 	}
 	return dir.WriteFile(name, data, 0o600)
+}
+
+// step reports the step at the entry name to the fault hook of the package's tests and returns its error; without a
+// hook it does nothing.
+func (s Store) step(step storeStep, name string) error {
+	if s.fault == nil {
+		return nil
+	}
+	return s.fault(step, name)
 }
 
 // sameRecord reports whether two records name the same publication: the same process number, generation and start
@@ -285,9 +362,14 @@ func (s Store) validate(name string) error {
 // locked opens the state root once and runs op on that directory while holding the store's exclusion, taken through
 // the same directory. With wait, it waits for another holder until ctx ends; without, it fails at once with
 // errRecordsBusy. The release is deferred as soon as the lock is held, so an op that panics or exits its goroutine
-// still gives the lock up. op must not call another Store method: the exclusion is not reentrant, and a second
+// still gives the lock up. op must not call another Store operation: the exclusion is not reentrant, and a second
 // acquisition in the same process waits for the first.
 func (s Store) locked(ctx context.Context, wait bool, op func(dir *atomicfile.Dir) error) (err error) {
+	// A context that has already ended wins before the state root is opened, so a root that is missing or cannot be
+	// opened does not hide it; lockRecords checks the context again during the acquisition.
+	if ctx.Err() != nil {
+		return lockWaitEnded(ctx)
+	}
 	dir, err := atomicfile.OpenDir(s.Root)
 	if err != nil {
 		return err
@@ -297,6 +379,12 @@ func (s Store) locked(ctx context.Context, wait bool, op func(dir *atomicfile.Di
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, release()) }()
+	// The release runs only once op has returned, so every lookup, write and unlink op made has ended before the lock
+	// is given up. The fault hook hears of the release after the lock was really given up.
+	defer func() {
+		released := release()
+		reported := s.step(storeRelease, recordLockName)
+		err = errors.Join(err, released, reported)
+	}()
 	return op(dir)
 }
