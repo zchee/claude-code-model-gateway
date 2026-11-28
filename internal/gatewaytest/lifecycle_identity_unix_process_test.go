@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build process && unix
+//go:build process && linux
 
 package gatewaytest_test
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build process
+//go:build process && linux
 
 package gatewaytest
 
@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -78,8 +77,7 @@ var (
 //
 // The caller's program path is compared, never executed. On Linux the child is started from
 // /proc/self/exe, which relies on procfs being mounted at /proc: the kernel resolves that link to
-// the running image itself. On other systems it is started from the path os.Executable reports,
-// which relies on the test binary's file not being replaced while it runs.
+// the running image itself.
 //
 // The child gets exactly env, which replaces any environment set on cmd, so it inherits no ambient
 // variable or secret; standard input, output and error are those of cmd. Its limit is ninety
@@ -98,8 +96,8 @@ var (
 // cancellation cannot reach another process. On a platform where the runtime signals a child by its
 // process number, the runner's cancellation can coincide with the reap, exactly as for the
 // 30-second launcher, and a signal could then reach a process that reused that number. The launcher
-// is therefore meant for the Linux rehearsal venue until the shared runner orders its signals before
-// the reap on every platform.
+// therefore exists on Linux only, by build constraint: off Linux the shared runner cannot yet rule
+// out that a signal reaches the number of a child it has already reaped.
 //
 // A direct policy refusal returns one of the package's sentinels (ErrRealClaude, ErrUsageEndpoint,
 // ErrInvalidEnvironment or ErrOutsideSandbox) or ErrRealClaude wrapped with fixed text, and quotes
@@ -191,14 +189,10 @@ func (env Environment) RunLifecycleFixture(cmd *exec.Cmd) error {
 	if err != nil {
 		return errors.Join(err, root.Close())
 	}
-	launch := self
-	if runtime.GOOS == "linux" {
-		launch = linuxRunningImage
-	}
 	// Bootstrap in the trusted sandbox root, not a second lookup of the requested directory.
 	// DispatchHelper enters the checked handle before doing fixture work.
 	originalPath, originalDir, originalEnv, originalFiles, originalCancel := cmd.Path, cmd.Dir, cmd.Env, cmd.ExtraFiles, cmd.Cancel
-	cmd.Path, cmd.Dir, cmd.Env, cmd.ExtraFiles = launch, env.sandboxRoot(), entries, []*os.File{dir}
+	cmd.Path, cmd.Dir, cmd.Env, cmd.ExtraFiles = linuxRunningImage, env.sandboxRoot(), entries, []*os.File{dir}
 	if cmd.Cancel != nil {
 		// os/exec starts a command with a Cancel function only if it was created with a context; keep
 		// that context, and when it ends kill only the started child instead of running caller code.
