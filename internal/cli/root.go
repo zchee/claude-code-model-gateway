@@ -134,6 +134,10 @@ func runProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Proc
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	if err := root.Execute(); err != nil {
+		// A command that returned its own nonzero status has already reported it; that status is the exit status.
+		if status, ok := errors.AsType[statusError](err); ok {
+			return int(status)
+		}
 		return 1
 	}
 	return 0
@@ -170,6 +174,7 @@ type sourceCommand struct {
 }
 
 type invocation struct {
+	ctx        context.Context // The context the root was executed with.
 	name       string
 	scan       *commandScan // Nil for the early stdin-only dispatch.
 	streams    argscan.Streams
@@ -247,7 +252,7 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 			RunE: func(cmd *cobra.Command, args []string) error {
 				stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
 				call := invocation{
-					name: spec.name, stdin: cmd.InOrStdin(),
+					ctx: cmd.Context(), name: spec.name, stdin: cmd.InOrStdin(),
 					lookup: p.Lookup, environ: p.Environ, home: p.Home, cwd: p.Cwd, executable: p.Executable, exit: p.Exit,
 				}
 				if spec.mode == scanStdin {
@@ -284,9 +289,10 @@ func stubRun(call invocation) error {
 // errReported is returned by a command that already wrote its failure to stderr; it only sets the exit status.
 var errReported = errors.New("model-gateway: failure already reported")
 
-// handled passes a command's result to cobra, which prints every error except errReported.
+// handled passes a command's result to cobra, which prints every error except errReported and a command's own
+// nonzero status, both of which the command has already reported.
 func handled(cmd *cobra.Command, err error) error {
-	if errors.Is(err, errReported) {
+	if _, status := errors.AsType[statusError](err); status || errors.Is(err, errReported) {
 		cmd.SilenceErrors = true
 	}
 	return err
