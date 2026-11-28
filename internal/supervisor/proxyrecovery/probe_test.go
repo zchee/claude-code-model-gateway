@@ -280,7 +280,13 @@ func (p *fakeProxy) sawDeparture() bool {
 	case <-p.departed:
 		return true
 	case <-time.After(probeAbort):
-		return false
+		// The bound only ends a hang: a departure seen by the time it fired still counts.
+		select {
+		case <-p.departed:
+			return true
+		default:
+			return false
+		}
 	}
 }
 
@@ -374,11 +380,25 @@ func (c *probeCall) wait(t *testing.T, abort func()) (bool, time.Duration) {
 		return c.answered, c.returned.Sub(c.entered)
 	case <-timer.C:
 	}
+	// The bound only ends a hang: a call that returned by the time it fired takes the normal path.
+	select {
+	case <-c.done:
+		if c.panicked != nil {
+			t.Fatalf("the models probe panicked: %v", c.panicked)
+		}
+		return c.answered, c.returned.Sub(c.entered)
+	default:
+	}
 	abort()
 	select {
 	case <-c.done:
 		t.Fatalf("the probe returned only when the fake proxy closed its connections, %v after it was called: it has no deadline", probeAbort)
 	case <-time.After(probeAbort):
+		select {
+		case <-c.done:
+			t.Fatalf("the probe returned only when the fake proxy closed its connections, %v after it was called: it has no deadline", probeAbort)
+		default:
+		}
 		t.Fatalf("the probe did not return within %v, not even after the fake proxy closed its connections", 2*probeAbort)
 	}
 	return false, 0
@@ -390,7 +410,11 @@ func joinProbe(t *testing.T, c *probeCall) {
 	select {
 	case <-c.done:
 	case <-time.After(probeAbort):
-		t.Errorf("the probe did not return within %v after the fake proxy closed its connections", probeAbort)
+		select {
+		case <-c.done:
+		default:
+			t.Errorf("the probe did not return within %v after the fake proxy closed its connections", probeAbort)
+		}
 	}
 }
 
@@ -551,46 +575,121 @@ func TestModelsProbeCancellation(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			p := startProxy(t, func(string, uint16) answer { return answer{status: http.StatusOK, delay: time.Hour} })
-			fn := newProbe(t, p.port)
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			c := goProbe(fn, ctx)
-			select {
-			case <-p.requested:
-			case <-c.done:
-				t.Fatalf("the probe returned %v before the fake proxy saw its request (panic %v)", c.answered, c.panicked)
-			case <-time.After(probeAbort):
-				p.shutdown()
-				joinProbe(t, c)
-				t.Fatalf("the fake proxy saw no request within %v", probeAbort)
-			}
-			cancelled := time.Now()
-			cancel()
-			select {
-			case <-c.done:
-			case <-time.After(tt.within):
-				// A completion published when the timer fired is judged by its recorded return time below; only a
-				// probe still pending is aborted.
-				select {
-				case <-c.done:
-				default:
+			// trial runs one fresh probe against a fresh fake proxy. It returns a reason when the trial decides
+			// nothing about cancellation, because the probe returned on its own after its request was seen and
+			// before its caller's context ended; it has then cancelled, shut the fake proxy down and joined the
+			// probe. Every other outcome is decided inside the trial and returns no reason.
+			trial := func() string {
+				p := startProxy(t, func(string, uint16) answer { return answer{status: http.StatusOK, delay: time.Hour} })
+				fn := newProbe(t, p.port)
+				ctx, cancel := context.WithCancel(t.Context())
+				t.Cleanup(cancel)
+				c := goProbe(fn, ctx)
+				inconclusive := func(why string) string {
+					cancel()
 					p.shutdown()
 					joinProbe(t, c)
-					t.Fatalf("the probe did not return within %v after its caller's context ended", tt.within)
+					return why
 				}
+				early := func() string {
+					return fmt.Sprintf("the probe had already returned %v when its request was seen, before its caller's context could end", c.answered)
+				}
+				select {
+				case <-p.requested:
+					select {
+					case <-c.done:
+						if c.panicked != nil || c.answered {
+							break
+						}
+						return inconclusive(early())
+					default:
+					}
+				case <-c.done:
+					// The request witness is checked again: a probe can return at its own deadline after its request was
+					// seen and before this goroutine ran.
+					select {
+					case <-p.requested:
+						if c.panicked == nil && !c.answered {
+							return inconclusive(early())
+						}
+					default:
+						t.Fatalf("the probe returned %v before the fake proxy saw its request (panic %v)", c.answered, c.panicked)
+					}
+				case <-time.After(probeAbort):
+					// The bound only ends a hang: a request seen by the time it fired is still taken.
+					select {
+					case <-p.requested:
+						select {
+						case <-c.done:
+							if c.panicked == nil && !c.answered {
+								return inconclusive(early())
+							}
+						default:
+						}
+					default:
+						p.shutdown()
+						joinProbe(t, c)
+						t.Fatalf("the fake proxy saw no request within %v", probeAbort)
+					}
+				}
+				// The context ends at some instant between these two readings. A return recorded at or before the
+				// second may precede that end, so only a return after both readings is evidence of the cancellation.
+				cancelling := time.Now()
+				cancel()
+				cancelled := time.Now()
+				select {
+				case <-c.done:
+				case <-time.After(tt.within):
+					// A completion published when the timer fired is judged by its recorded return time below; only a
+					// probe still pending is aborted.
+					select {
+					case <-c.done:
+					default:
+						p.shutdown()
+						joinProbe(t, c)
+						t.Fatalf("the probe did not return within %v after its caller's context ended", tt.within)
+					}
+				}
+				if c.panicked != nil {
+					t.Fatalf("the models probe panicked: %v", c.panicked)
+				}
+				if c.answered {
+					t.Error("a probe whose caller's context ended answered true")
+					return ""
+				}
+				if c.returned.Before(cancelling) {
+					// The probe returned false on its own between the check above and the cancellation.
+					return inconclusive(fmt.Sprintf("the probe returned false %v before its caller's context was cancelled, after its request was seen", cancelling.Sub(c.returned)))
+				}
+				if !c.returned.After(cancelled) {
+					// The return fell inside the time cancel took, so nothing orders it after the context's end.
+					return inconclusive(fmt.Sprintf("the probe returned false while its caller's context was being cancelled (within %v), so its order against the cancellation is unknown", cancelled.Sub(cancelling)))
+				}
+				// The bound runs from the context's end, which lies between the two readings: a return later than the
+				// second reading plus the bound is too late for any end, one no later than the first reading plus the
+				// bound is prompt for every end, and one between the two depends on where the end fell.
+				if after := c.returned.Sub(cancelled); after > tt.within {
+					t.Errorf("the probe returned %v after its caller's context ended, want at most %v", after, tt.within)
+					return ""
+				}
+				if c.returned.After(cancelling.Add(tt.within)) {
+					return inconclusive(fmt.Sprintf("the probe returned %v after cancel was called and %v after it returned, so whether it came within %v of the context's end is unknown", c.returned.Sub(cancelling), c.returned.Sub(cancelled), tt.within))
+				}
+				return ""
 			}
-			if c.panicked != nil {
-				t.Fatalf("the models probe panicked: %v", c.panicked)
-			}
-			if c.answered {
-				t.Error("a probe whose caller's context ended answered true")
-			}
-			if c.returned.Before(cancelled) {
-				t.Errorf("the probe returned %v before its caller's context ended", cancelled.Sub(c.returned))
-			}
-			if after := c.returned.Sub(cancelled); after > tt.within {
-				t.Errorf("the probe returned %v after its caller's context ended, want at most %v", after, tt.within)
+			const trials = 3
+			for n := 1; ; n++ {
+				why := trial()
+				if why == "" {
+					return
+				}
+				if t.Failed() {
+					t.Fatalf("trial %d failed while it was ended after an inconclusive outcome (%s)", n, why)
+				}
+				t.Logf("trial %d of %d is inconclusive and decides nothing about cancellation: %s", n, trials, why)
+				if n == trials {
+					t.Fatalf("NO EVIDENCE: all %d trials were inconclusive, so this fixture obtained no evidence about the probe's cancellation; this is a fixture outcome, not a finding about the product (last trial: %s)", trials, why)
+				}
 			}
 		})
 	}

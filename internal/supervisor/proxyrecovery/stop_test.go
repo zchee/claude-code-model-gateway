@@ -678,6 +678,14 @@ func TestStopContextWhileStoppingOwnProxy(t *testing.T) {
 				if res, err := goRecover(m, t.Context()).result(t, "Recover after Stop"); err != nil || res.State != proxyrecovery.Stopped {
 					t.Errorf("Recover after Stop = %+v, %v; want stopped", res, err)
 				}
+				// The cleanup may outlive the cancelled caller and finish its held step later, on a context of its
+				// own, even after a bounded wait. The held step is let go and a Stop on a live context joins that
+				// cleanup, so the bubble ends with none of it still running. The joining Stop's error is not decided
+				// here.
+				h.release()
+				if _, err := goStop(m, t.Context()).result(t, "a Stop that joins the cleanup"); err != nil {
+					t.Logf("the Stop that joins the cleanup returned %v", err)
+				}
 			})
 		})
 	}
