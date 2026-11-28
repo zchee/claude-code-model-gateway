@@ -128,7 +128,7 @@ func TestReportTimeoutDecisionIsFinal(t *testing.T) {
 						t.Errorf("lease %s: generation %q on port %d, %v; want generation %q on the reported port %d", when, got, port, err, generation, reportedPort)
 					}
 				}
-				w := &workerProc{pid: os.Getpid(), generation: generation, res: res, exited: make(chan struct{})}
+				w := &workerProc{pid: os.Getpid(), generation: generation, res: res, exited: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
 				s.mu.Lock()
 				s.current = w
 				s.mu.Unlock()
@@ -140,6 +140,7 @@ func TestReportTimeoutDecisionIsFinal(t *testing.T) {
 				}
 				// The worker's exit is what releases its stop below: a stop waits for the current worker to exit.
 				defer func() {
+					close(w.waited)
 					close(w.exited)
 					s.stop("")
 				}()

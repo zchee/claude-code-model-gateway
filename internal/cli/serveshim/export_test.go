@@ -42,8 +42,36 @@ type Hooks struct {
 	// Acknowledging runs just before the supervisor writes its answer to a worker's drain notice; the answer is
 	// written only once it returns.
 	Acknowledging func()
+	// Recording runs under publishMu, after the current-worker check, immediately before a worker's pid record is
+	// written, with the worker's pid and the port the record will carry; the write happens only once it returns.
+	Recording func(pid, port int)
+	// ExitAwaiting runs in the exit watcher immediately before it calls the worker's Wait; holding it keeps an exited
+	// worker unreaped.
+	ExitAwaiting func(pid int)
+	// ExitBarriers runs in the exit watcher once it has collected the barriers its exit record waits for, with their
+	// number, before it waits for them.
+	ExitBarriers func(pid, count int)
+	// LivenessClosing runs immediately before the supervisor closes a worker's liveness pipe, once per worker.
+	LivenessClosing func(pid int)
+	// Waiting runs each time Run begins to wait for a reason to stop, before it waits.
+	Waiting func()
+	// Selected runs once Run has taken its reason to stop and before it concludes; Run concludes only once it returns.
+	Selected func()
+	// StopAnswered runs on the control route's goroutine once the winning control stop's answer was written or failed, before
+	// Run is told; Run tears its listener down only after it returns.
+	StopAnswered func()
+	// AwaitingAnswer runs in Run when it begins to wait for the winning control stop's answer, before stopServe.
+	AwaitingAnswer func()
+	// Escalating runs with the worker's pid before the supervisor signals a worker that did not exit within its wait;
+	// the signal is sent only once it returns.
+	Escalating func(pid int)
+	// ReportExpiring runs in the report timer's callback before it decides anything; it decides only once it returns.
+	ReportExpiring func()
 	// ServeEnded runs with the result of the public listener's serving loop, before Run can receive that result.
 	ServeEnded func(err error)
+	// Joining runs in a caller of the stop's completion that did not win, immediately before it starts to wait for the
+	// winner's completion.
+	Joining func()
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -52,6 +80,11 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		launching: hooks.Launching, starting: hooks.Starting, published: hooks.Published, exitObserved: hooks.ExitObserved,
 		stopInhibited: hooks.StopInhibited, relayLookup: hooks.RelayLookup, launchEnded: hooks.LaunchEnded,
 		acknowledging: hooks.Acknowledging,
-		serveEnded:    hooks.ServeEnded,
+		recording:     hooks.Recording, exitAwaiting: hooks.ExitAwaiting, exitBarriers: hooks.ExitBarriers,
+		livenessClosing: hooks.LivenessClosing,
+		waiting:         hooks.Waiting, selected: hooks.Selected, stopAnswered: hooks.StopAnswered, awaitingAnswer: hooks.AwaitingAnswer,
+		escalating: hooks.Escalating, reportExpiring: hooks.ReportExpiring,
+		serveEnded: hooks.ServeEnded,
+		joining:    hooks.Joining,
 	})
 }

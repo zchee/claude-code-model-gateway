@@ -28,7 +28,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +39,7 @@ import (
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
 	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
@@ -70,6 +73,15 @@ func inheritedDescriptor(name string) (int, error) {
 // not start it again and again.
 func ownedFixtureWorker() error {
 	sandbox := os.Getenv("MODEL_GATEWAY_TEST_SANDBOX")
+	if os.Getenv(stopTLingerKey) != "" {
+		// A lingering worker holds this lock until its process exits, so that its test can tell when it is gone.
+		lock, err := os.OpenFile(filepath.Join(sandbox, stopTAliveLock), os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return err
+		}
+		defer runtime.KeepAlive(lock)
+		_ = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	}
 	gen := os.Getenv("MODEL_GATEWAY_WORKER_GENERATION")
 	if _, leaked := os.LookupEnv("NODE_CHANNEL_FD"); leaked || gen == "" || os.Getenv("MODEL_GATEWAY_CONTROL_FDS") != "3,4" {
 		return errors.New("invalid worker descriptor environment")
@@ -137,6 +149,34 @@ func ownedFixtureWorker() error {
 	go func() { done <- srv.Serve(ln) }()
 	var b [1]byte
 	n, readErr := live.Read(b[:])
+	if os.Getenv(stopTLingerKey) != "" {
+		// The lingering worker outlives its supervisor's request to stop: once its liveness pipe ended cleanly, it
+		// ignores SIGTERM, says that it saw the end of file, and exits only once the test writes the release file. A
+		// deadline of its own ends it should the test never do so, as nothing else would.
+		if n != 0 {
+			return fmt.Errorf("the liveness pipe carried %d bytes instead of ending", n)
+		}
+		if !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("the liveness pipe did not end cleanly: %w", readErr)
+		}
+		signal.Ignore(syscall.SIGTERM)
+		time.AfterFunc(20*time.Second, func() { os.Exit(2) })
+		// The marker appears complete or not at all: it is written under another name in the same directory and
+		// renamed into place.
+		marker := filepath.Join(sandbox, stopTLingerMarker)
+		if err := os.WriteFile(marker+".partial", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(marker+".partial", marker); err != nil {
+			return err
+		}
+		for {
+			if _, err := os.Stat(filepath.Join(sandbox, stopTReleaseFile)); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	closeErr := srv.Close()
 	serveErr := <-done
 	if n != 0 || !errors.Is(readErr, io.EOF) || closeErr != nil || !errors.Is(serveErr, http.ErrServerClosed) {

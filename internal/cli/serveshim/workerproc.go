@@ -104,6 +104,13 @@ type shim struct {
 	// startCmd starts a prepared worker command; nil means (*exec.Cmd).Start. Only the package's tests set it, to hold
 	// a launch at a barrier of their own.
 	startCmd func(*exec.Cmd) error
+
+	// shutdown is the winning shutdown decision, set with stopped in one critical section of mu, or nil.
+	shutdown *shutdownDecision
+	// losses are the failures printed by a task before any decision existed, moved to the decision by its claim; guarded by mu.
+	losses []error
+	// stopRequests wakes Run once a control stop has won the shutdown decision; it holds at most one wake.
+	stopRequests chan struct{}
 }
 
 type workerProc struct {
@@ -125,6 +132,12 @@ type workerProc struct {
 	drain drainState
 	// startRecorded is closed once the worker's start is journaled.
 	startRecorded chan struct{}
+	// term is the action that ends this worker's liveness and escalates; guarded by the shim's mu.
+	term terminator
+	// waited is closed as soon as the worker's Wait has returned, before the supervisor acts on the exit.
+	waited chan struct{}
+	// terminated is closed once the action that owns this worker's end has finished it.
+	terminated chan struct{}
 }
 
 // drainState is what the supervisor decided about one generation's drain: whether its notice was validated, whether
@@ -723,6 +736,9 @@ func parseReport(data []byte, generation string) (int, bool) {
 // comes after finds the failure already pending, so Run reports it or prints it as a warning. The decision is final
 // until the stop: from then on no worker becomes eligible and no report timer is armed.
 func (s *shim) reportExpired(epoch uint64) {
+	if hook := hooksOf(s.lifetime).reportExpiring; hook != nil {
+		hook()
+	}
 	s.mu.Lock()
 	if epoch != s.reportEpoch || s.reportTimer == nil {
 		s.mu.Unlock()
@@ -842,6 +858,9 @@ func (s *shim) disconnect(w *workerProc) {
 	w.disconnectLive()
 	for _, sig := range []os.Signal{nil, syscall.SIGTERM, syscall.SIGKILL} {
 		if sig != nil {
+			if hook := hooksOf(s.lifetime).escalating; hook != nil {
+				hook(w.pid)
+			}
 			_ = w.cmd.Process.Signal(sig)
 		}
 		timer := time.NewTimer(exitWait)
@@ -879,8 +898,32 @@ type testHooks struct {
 	// acknowledging runs just before the supervisor writes its answer to a worker's drain notice; the answer is written
 	// only once it returns.
 	acknowledging func()
+	// recording runs under publishMu, after the current-worker check, immediately before a worker's pid record is written.
+	recording func(pid, port int)
+	// exitAwaiting runs in the exit watcher immediately before it calls the worker's Wait.
+	exitAwaiting func(pid int)
+	// exitBarriers runs in the exit watcher once it has collected the barriers its exit record waits for, before it waits.
+	exitBarriers func(pid, count int)
+	// livenessClosing runs immediately before the supervisor closes a worker's liveness pipe, once per worker.
+	livenessClosing func(pid int)
+	// waiting runs each time Run begins to wait for a reason to stop, before it waits.
+	waiting func()
+	// selected runs once Run has taken its reason to stop and before it concludes.
+	selected func()
+	// stopAnswered runs on the control route's goroutine once the winning control stop's answer was written or failed, before Run is told.
+	stopAnswered func()
+	// awaitingAnswer runs in Run when it begins to wait for the winning control stop's answer, before stopServe.
+	awaitingAnswer func()
+	// escalating runs before the supervisor signals a worker that did not exit within its wait; the signal is sent
+	// only once it returns.
+	escalating func(pid int)
+	// reportExpiring runs in the report timer's callback before it decides anything; it decides only once it returns.
+	reportExpiring func()
 	// serveEnded runs with the result of the public listener's serving loop, before Run can receive that result.
 	serveEnded func(err error)
+	// joining runs in a caller of finishStop that did not win, immediately before it starts to wait for the winner's
+	// completion.
+	joining func()
 }
 
 // hooksKey is the private context key of a testHooks value.
@@ -966,6 +1009,109 @@ func (s *shim) stop(signal string) {
 	s.disconnect(w)
 }
 
+// shutdownKind names what decided the supervisor's stop.
+type shutdownKind int
+
+const (
+	// shutdownCancelled is the end of Run's context, an orderly stop without stop records.
+	shutdownCancelled shutdownKind = iota + 1
+	// shutdownSignal is SIGTERM, SIGINT or the fixture channel's shutdown message, an orderly stop with stop records.
+	shutdownSignal
+	// shutdownControl is an accepted stop on the control route, an orderly stop journalled with controlStopCause.
+	shutdownControl
+	// shutdownFatal is a worker failure Run took from its inbox, which ends the supervisor with exit status 1.
+	shutdownFatal
+	// shutdownListener is a failure of the public listener itself, which ends the supervisor with exit status 1.
+	shutdownListener
+)
+
+// selection is the reason Run's wait took, as Run hands it to conclude.
+type selection struct {
+	// kind is the reason's kind.
+	kind shutdownKind
+	// err is the failure the reason carries, or nil.
+	err error
+	// cause is the journal signal of an orderly reason, or empty.
+	cause string
+	// listenerRead reports that the wait itself consumed the public listener's result.
+	listenerRead bool
+}
+
+// shutdownDecision is the one winning reason to stop, whose winning fields are set once under the shim's mu.
+type shutdownDecision struct {
+	// kind is what won the decision.
+	kind shutdownKind
+	// err is what Run returns, nil for an orderly stop.
+	err error
+	// cause is the signal field of the stop records, empty when none are written.
+	cause string
+	// worker is the current worker the decision captured, with its generation, or nil.
+	worker *workerProc
+	// ownsWorker reports that the claim moved the captured worker's termination from none to shutdown.
+	ownsWorker bool
+	// journaled is closed once the stop records were written or found unnecessary.
+	journaled chan struct{}
+	// released is closed once shutdown-owned disconnects may close a worker's liveness.
+	released chan struct{}
+	// listenerRead reports that the listener's result was received, nil included; guarded by mu.
+	listenerRead bool
+	// listenerErr is the listener's own failure once received, whether it won or lost; guarded by mu.
+	listenerErr error
+	// losses are the failures that lost to this decision, each kept once, in the order they were kept; guarded by mu.
+	losses []error
+	// acknowledged is closed once the winning control stop's answer was written or definitely failed, and is nil for other kinds.
+	acknowledged chan struct{}
+	// ackOnce closes acknowledged at most once.
+	ackOnce sync.Once
+}
+
+// controlStopCause is the journalled cause of a stop requested on the control route.
+const controlStopCause = "control-stop"
+
+// terminator names the one action that may end a worker's liveness and escalate, the first to claim it under mu.
+type terminator int
+
+const (
+	// terminatorNone means no action has claimed the worker's end yet.
+	terminatorNone terminator = iota
+	// terminatorDrain is an expired public-drain bound or a failed drain answer, claimed while not stopping.
+	terminatorDrain
+	// terminatorExit is the exit watcher of a worker whose exit it acted on before any stop captured it.
+	terminatorExit
+	// terminatorShutdown is the supervisor's stop, for its captured worker and for a late-launched one.
+	terminatorShutdown
+)
+
+// claimShutdown makes the selection the winning decision unless one exists, and returns the decision in force and whether this call made it.
+func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
+	panic("not implemented")
+}
+
+// finishStop carries out the winning decision once, without waiting for a launch.
+func (s *shim) finishStop() {
+	panic("not implemented")
+}
+
+// claimTerminationLocked moves w's termination from none to by and reports whether it did; the caller holds mu.
+func (s *shim) claimTerminationLocked(w *workerProc, by terminator) bool {
+	panic("not implemented")
+}
+
+// noteListener records a receive of the listener's result, nil included, and keeps a non-nil result as a loss when lost is set.
+func (s *shim) noteListener(err error, lost bool) {
+	panic("not implemented")
+}
+
+// requestStop is the control route's stop callback: it claims a control stop and, when the claim wins, wakes Run without waiting.
+func (s *shim) requestStop() {
+	panic("not implemented")
+}
+
+// acknowledgeStop releases Run's wait once the winning control stop's answer was written or definitely failed, and does nothing for another winner.
+func (s *shim) acknowledgeStop() {
+	panic("not implemented")
+}
+
 // wait returns once every report reader and exit watcher has finished.
 func (s *shim) wait() {
 	s.mu.Lock()
@@ -1016,3 +1162,30 @@ func (s *shim) watchFixtureChannel() (fixtureWatch, error) {
 	}()
 	return watch, nil
 }
+
+// These references keep the shutdown decision's declarations in the build without the tests' tag until the stop is
+// rewritten to use them; the rewrite removes them.
+var (
+	_ = (*shim).claimShutdown
+	_ = (*shim).finishStop
+	_ = (*shim).claimTerminationLocked
+	_ = (*shim).noteListener
+	_ = (*shim).conclude
+	_ = (*shim).requestStop
+	_ = (*shim).acknowledgeStop
+	_ = controlStopCause
+	_ = shutdownControl
+	_ = shim{shutdown: nil, losses: nil, stopRequests: nil}
+	_ = workerProc{term: terminatorNone, waited: nil, terminated: nil}
+	_ = selection{kind: shutdownCancelled, err: nil, cause: "", listenerRead: false}
+	_ = shutdownDecision{
+		kind: shutdownSignal, err: nil, cause: "", worker: nil, ownsWorker: false, journaled: nil, released: nil,
+		listenerRead: false, listenerErr: nil, losses: nil, acknowledged: nil, ackOnce: sync.Once{},
+	}
+	_ = []shutdownKind{shutdownFatal, shutdownListener}
+	_ = []terminator{terminatorDrain, terminatorExit, terminatorShutdown}
+	_ = testHooks{
+		recording: nil, exitAwaiting: nil, exitBarriers: nil, livenessClosing: nil, waiting: nil, selected: nil,
+		stopAnswered: nil, awaitingAnswer: nil, joining: nil,
+	}
+)

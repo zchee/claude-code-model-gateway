@@ -190,6 +190,11 @@ func Run(ctx context.Context, opts Options) error {
 	return nil
 }
 
+// conclude claims the decision for sel, carries it out, tears the listener down and returns what Run returns.
+func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) error {
+	panic("not implemented")
+}
+
 func samePortError(port int) error {
 	return fmt.Errorf("model-gateway: CODEX_GATEWAY_WORKER_PORT %d is the public port; the worker needs a port of its own", port)
 }

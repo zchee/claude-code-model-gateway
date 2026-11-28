@@ -71,5 +71,5 @@ func TestGatewayFixtureHelper(t *testing.T) {
 		if line, ok := strings.CutSuffix(output.String(), "\n"); !ok || strings.Contains(line, "\n") {
 			t.Error("supervisor stdout must contain exactly one complete readiness line")
 		}
-	}})
+	}, stopTHookedHelper: stopTHookedSupervisor, stopTJoinHelper: stopTJoinedStopHelper})
 }

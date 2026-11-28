@@ -62,6 +62,8 @@ type Options struct {
 	Restart func(context.Context, []byte) error
 	// Stop synchronously inhibits worker starts and requests ordered shutdown without waiting for exit.
 	Stop func()
+	// StopAcknowledged, when set, is called once on every way out of the request whose call of Stop returned normally, after its answer was written or definitely failed.
+	StopAcknowledged func()
 	// StartupGeneration is the generation published in the supervisor's own instance record.
 	StartupGeneration string
 	// SignIdentity returns the supervisor proof for the given token, nonce and startup generation.
