@@ -879,6 +879,8 @@ type testHooks struct {
 	// acknowledging runs just before the supervisor writes its answer to a worker's drain notice; the answer is written
 	// only once it returns.
 	acknowledging func()
+	// serveEnded runs with the result of the public listener's serving loop, before Run can receive that result.
+	serveEnded func(err error)
 }
 
 // hooksKey is the private context key of a testHooks value.

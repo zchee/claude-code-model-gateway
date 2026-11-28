@@ -136,8 +136,9 @@ type orderedShim struct {
 	children chan *fixtureChild
 }
 
-// startOrderedShim runs serveshim.Run with the given settings and the ordering child as its worker.
-func startOrderedShim(t *testing.T, env map[string]string) *orderedShim {
+// startOrderedShim runs serveshim.Run with the given settings and the ordering child as its worker, under the context
+// each wrap returns, applied in order.
+func startOrderedShim(t *testing.T, env map[string]string, wraps ...func(context.Context) context.Context) *orderedShim {
 	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -221,6 +222,10 @@ func startOrderedShim(t *testing.T, env map[string]string) *orderedShim {
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	s.stop = cancel
+	runCtx := ctx
+	for _, wrap := range wraps {
+		runCtx = wrap(runCtx)
+	}
 	var watched sync.WaitGroup
 	var watchErr error
 	watched.Go(func() {
@@ -238,7 +243,7 @@ func startOrderedShim(t *testing.T, env map[string]string) *orderedShim {
 	})
 	go func() {
 		defer close(s.done)
-		s.result = serveshim.Run(ctx, serveshim.Options{
+		s.result = serveshim.Run(runCtx, serveshim.Options{
 			Environment: entries, Home: func() (string, error) { return home, nil }, Executable: launcher,
 			Version: fixtureVersion, Stdout: pw, Stderr: s.stderr,
 		})
@@ -290,7 +295,12 @@ func (s *orderedShim) awaitStop(t *testing.T) {
 	select {
 	case <-s.done:
 	case <-timer.C:
-		t.Fatalf("supervisor still running %v after it was expected to stop; stderr: %s", stopGuard, s.stderr)
+		// The bound is hang protection only: a stop that is done by now is still taken.
+		select {
+		case <-s.done:
+		default:
+			t.Fatalf("supervisor still running %v after it was expected to stop; stderr: %s", stopGuard, s.stderr)
+		}
 	}
 }
 

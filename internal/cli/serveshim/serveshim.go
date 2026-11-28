@@ -137,7 +137,13 @@ func Run(ctx context.Context, opts Options) error {
 	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopServe()
 	served := make(chan error, 1)
-	go func() { served <- supervisor.Serve(serveCtx, listener, handler) }()
+	go func() {
+		err := supervisor.Serve(serveCtx, listener, handler)
+		if hook := hooksOf(s.lifetime).serveEnded; hook != nil {
+			hook(err)
+		}
+		served <- err
+	}()
 	_, _ = fmt.Fprintf(stdout, "model-gateway shim supervisor listening on 127.0.0.1:%d\n", bound)
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
 	s.tasks.Go(s.startWorker)

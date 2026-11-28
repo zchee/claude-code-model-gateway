@@ -42,6 +42,8 @@ type Hooks struct {
 	// Acknowledging runs just before the supervisor writes its answer to a worker's drain notice; the answer is
 	// written only once it returns.
 	Acknowledging func()
+	// ServeEnded runs with the result of the public listener's serving loop, before Run can receive that result.
+	ServeEnded func(err error)
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -50,5 +52,6 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		launching: hooks.Launching, starting: hooks.Starting, published: hooks.Published, exitObserved: hooks.ExitObserved,
 		stopInhibited: hooks.StopInhibited, relayLookup: hooks.RelayLookup, launchEnded: hooks.LaunchEnded,
 		acknowledging: hooks.Acknowledging,
+		serveEnded:    hooks.ServeEnded,
 	})
 }

@@ -17,15 +17,19 @@
 package serveshim_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
+
+	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
 )
 
 // ownedFailListener makes the supervisor's public listener fail on its own, as a kernel error would: it finds the listening
@@ -128,22 +132,54 @@ func ownedListenerFailureText(public string) string {
 	return fmt.Sprintf("model-gateway: the public listener stopped: accept tcp4 %s: accept4: invalid argument", public)
 }
 
+// stopTAwaitServeFailure waits for the result the supervisor's serving loop returned, reported by its ServeEnded
+// hook on ended, and fails the test unless it is the accept failure ownedFailListener causes on public. A row calls it
+// before it lets the supervisor go on: once the stop goes on, its deliberate close of the listener could otherwise
+// overtake a failed accept that was not yet returned, and the supervisor would rightly take that close as no failure.
+func stopTAwaitServeFailure(t *testing.T, public string, ended <-chan error) {
+	t.Helper()
+	// The bound is hang protection only: a result that is ready when it passes is still taken.
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	var err error
+	select {
+	case err = <-ended:
+	case <-timer.C:
+		select {
+		case err = <-ended:
+		default:
+			t.Fatal("test infrastructure: the supervisor's serving loop did not return within 10s of the listener's failure")
+		}
+	}
+	if err == nil || "model-gateway: the public listener stopped: "+err.Error() != ownedListenerFailureText(public) {
+		t.Fatalf("the serving loop returned %v; want the accept failure, %q", err, ownedListenerFailureText(public))
+	}
+}
+
+// stopTServeEnded returns a context wrap whose ServeEnded hook sends the serving loop's result on the returned channel.
+func stopTServeEnded() (func(context.Context) context.Context, <-chan error) {
+	ended := make(chan error, 1)
+	return withHooks(serveshim.Hooks{ServeEnded: func(err error) { ended <- err }}), ended
+}
+
 // TestListenerFailureOrdering carries the listener failure ordering test under the supervisor's exclusive
 // reservation of its worker's port. It checks how a failure of the public listener decides the supervisor's outcome against a
 // worker failure and a stop request that came first. The failure that is selected first decides the exit status, and
 // a listener failure that loses is printed once as a warning, never dropped and never turned into the exit status.
 // The worker lingers after its supervisor disconnects it and ignores SIGTERM, so each stop stays in progress until the
-// test releases the worker; the listener fails inside that window, and the worker confirms that it was still running
-// afterwards.
+// test releases the worker; the listener fails inside that window, the serving loop is seen to return that failure
+// before anything is let go, and the worker confirms that it was still running afterwards.
 func TestListenerFailureOrdering(t *testing.T) {
 	tests := map[string]struct {
 		run func(t *testing.T)
 	}{
 		"error: listener failure with nothing else pending stops the supervisor with that failure": {func(t *testing.T) {
 			// This case shows that failListener produces a listener failure the supervisor sees; the other cases rely on it.
-			s := startOrderedShim(t, map[string]string{orderLingerKey: "1"})
+			wrap, ended := stopTServeEnded()
+			s := startOrderedShim(t, map[string]string{orderLingerKey: "1"}, wrap)
 			child := s.awaitReady(t)
 			ownedFailListener(t, s.public)
+			stopTAwaitServeFailure(t, s.public, ended)
 			if diff := gocmp.Diff("parent gone", child.farewell(t)); diff != "" {
 				t.Fatalf("worker's view of the listener failure (-want +got):\n%s", diff)
 			}
@@ -160,7 +196,8 @@ func TestListenerFailureOrdering(t *testing.T) {
 			// The configured worker port is free for the supervisor's own reservation, which is exclusive: a port another
 			// program holds would be refused before the child could report anything. The child only names it.
 			port := configuredPort(t)
-			s := startOrderedShim(t, map[string]string{"CODEX_GATEWAY_WORKER_PORT": strconv.Itoa(port), orderMisreportKey: "1", orderLingerKey: "1"})
+			wrap, ended := stopTServeEnded()
+			s := startOrderedShim(t, map[string]string{"CODEX_GATEWAY_WORKER_PORT": strconv.Itoa(port), orderMisreportKey: "1", orderLingerKey: "1"}, wrap)
 			child := s.awaitReady(t)
 			// The child reported another port than the configured one; the supervisor stops for it and disconnects the
 			// child before the listener fails.
@@ -168,6 +205,7 @@ func TestListenerFailureOrdering(t *testing.T) {
 				t.Fatalf("worker's view of the worker failure (-want +got):\n%s", diff)
 			}
 			ownedFailListener(t, s.public)
+			stopTAwaitServeFailure(t, s.public, ended)
 			ownedConfirmAlive(t, child)
 			ownedRelease(t, child)
 			s.awaitStop(t)
@@ -180,13 +218,15 @@ func TestListenerFailureOrdering(t *testing.T) {
 			}
 		}},
 		"success: listener failure after a stop request keeps exit status 0": {func(t *testing.T) {
-			s := startOrderedShim(t, map[string]string{orderLingerKey: "1"})
+			wrap, ended := stopTServeEnded()
+			s := startOrderedShim(t, map[string]string{orderLingerKey: "1"}, wrap)
 			child := s.awaitReady(t)
 			s.stop()
 			if diff := gocmp.Diff("parent gone", child.farewell(t)); diff != "" {
 				t.Fatalf("worker's view of the stop (-want +got):\n%s", diff)
 			}
 			ownedFailListener(t, s.public)
+			stopTAwaitServeFailure(t, s.public, ended)
 			ownedConfirmAlive(t, child)
 			ownedRelease(t, child)
 			s.awaitStop(t)
