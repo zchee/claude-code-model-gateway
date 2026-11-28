@@ -130,9 +130,15 @@ func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duratio
 		return err
 	}
 	process := cmd.Process
-	stop := context.AfterFunc(ctx, func() { _ = process.Kill() })
+	killed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		_ = process.Kill()
+	})
 	err := cmd.Wait()
 	if !stop() {
+		// The callback has started in its own goroutine; wait for it so that none outlives the call.
+		<-killed
 		return errors.Join(ctx.Err(), err)
 	}
 	return err
