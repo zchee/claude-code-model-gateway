@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -290,8 +289,12 @@ func (p *fakeProxy) sawDeparture() bool {
 	}
 }
 
-// boundNotListening holds a loopback TCP port with a socket that is bound but never listens, so that a connection to
-// it is refused and no other program can take the port while the test runs.
+// boundNotListening holds a loopback TCP port with a socket that is bound but never listens, so that nothing answers
+// on the port and no other program can take it while the test runs. What a connection to that port meets depends on
+// the kernel: Linux finds no listener for it and refuses it at once, while macOS finds the bound socket, which is in the
+// closed state, and drops the connection request without an answer (tcp_input in XNU), so the connection waits until
+// its own timeout. Both are nothing listening: the fixture requires only that the connection is not accepted, and logs
+// what the host did instead.
 func boundNotListening(t *testing.T) uint16 {
 	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
@@ -307,15 +310,13 @@ func boundNotListening(t *testing.T) uint16 {
 		t.Fatalf("getsockname: %v", err)
 	}
 	port := uint16(sa.(*syscall.SockaddrInet4).Port)
-	// The precondition, shown with the operation the probe performs: a connection to the port is refused.
+	// The precondition, shown with the operation the probe performs: a connection to the port is not accepted.
 	c, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err == nil {
 		_ = c.Close()
 		t.Fatalf("a connection to the bound, non-listening port %d was accepted", port)
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Fatalf("a connection to the bound, non-listening port %d failed with %v, not a refusal", port, err)
-	}
+	t.Logf("a connection to the bound, non-listening port %d was not accepted: %v", port, err)
 	return port
 }
 
@@ -473,9 +474,9 @@ func TestModelsProbe(t *testing.T) {
 	}
 	tests := map[string]struct {
 		route func(path string, port uint16) answer
-		// refused makes the port one that refuses connections instead of the fake proxy's.
-		refused bool
-		want    bool
+		// unlistened makes the port one where nothing listens instead of the fake proxy's.
+		unlistened bool
+		want       bool
 		// deadline makes the call one that must end at the two-second bound.
 		deadline bool
 		// observed requires that the fake proxy saw the probe leave the connection it was still answering.
@@ -511,7 +512,7 @@ func TestModelsProbe(t *testing.T) {
 		"error: a 404 is false":             {route: status(http.StatusNotFound)},
 		"error: a 500 is false":             {route: status(http.StatusInternalServerError)},
 		"error: a 503 is false":             {route: status(http.StatusServiceUnavailable)},
-		"error: nothing listening is false": {refused: true},
+		"error: nothing listening is false": {unlistened: true},
 		"error: a 200 after two and a half seconds is false at the two-second bound": {
 			route:    func(string, uint16) answer { return answer{status: http.StatusOK, delay: 2500 * time.Millisecond} },
 			deadline: true,
@@ -543,7 +544,7 @@ func TestModelsProbe(t *testing.T) {
 			var port uint16
 			var p *fakeProxy
 			abort := func() {}
-			if tt.refused {
+			if tt.unlistened {
 				port = boundNotListening(t)
 			} else {
 				p = startProxy(t, tt.route)
@@ -555,6 +556,14 @@ func TestModelsProbe(t *testing.T) {
 			}
 			if tt.deadline && (took < deadlineEarliest || took > deadlineLatest) {
 				t.Errorf("the probe took %v, want the two-second bound (%v to %v)", took, deadlineEarliest, deadlineLatest)
+			}
+			// With nothing listening the call ends by the probe's two-second bound; only that ceiling is decided. A host
+			// that refuses the connection ends the call at once and one that drops the connection request ends it at
+			// the bound: both are correct. On a host that drops, the row does not reach the probe's handling of a
+			// refusal, and without a floor it does not show that the probe waited out its bound before it gave up; on a
+			// host that refuses, it does not reach a connection that stays unanswered.
+			if tt.unlistened && took > deadlineLatest {
+				t.Errorf("with nothing listening the probe took %v, want at most %v", took, deadlineLatest)
 			}
 			if tt.observed && !p.sawDeparture() {
 				t.Errorf("the fake proxy never saw the probe leave the connection it was still answering, within %v", probeAbort)
