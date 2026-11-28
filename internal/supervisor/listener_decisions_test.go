@@ -1537,3 +1537,326 @@ func TestControlStopDeadlineRefusedByTheConnection(t *testing.T) {
 		})
 	}
 }
+
+// lsdDrainPanic is the value the drain's pre-step panics with.
+const lsdDrainPanic = "the drain's pre-step could not withdraw the generation's admission"
+
+// lsdSuccess reports whether raw, the bytes the client received, holds a success status: a parsed answer with a 2xx
+// status, or a status line of one among the bytes no answer could be parsed from.
+func lsdSuccess(raw []byte) bool {
+	answers, rest := rdParse(raw)
+	for _, a := range answers {
+		if a.Status >= 200 && a.Status <= 299 {
+			return true
+		}
+	}
+	return bytes.HasPrefix(rest, []byte("HTTP/1.1 2")) || bytes.HasPrefix(rest, []byte("HTTP/1.0 2"))
+}
+
+// lsdObservedConn is a staged connection that signals every write, close and half-close of the server, so that the
+// client's view of the exchange can be followed while the listener still runs.
+type lsdObservedConn struct {
+	*lsdConn
+	changed chan struct{}
+}
+
+func newLsdObservedConn(stream string) *lsdObservedConn {
+	return &lsdObservedConn{lsdConn: newLsdConn(stream), changed: make(chan struct{}, 1)}
+}
+
+func (c *lsdObservedConn) signal() {
+	select {
+	case c.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (c *lsdObservedConn) Write(p []byte) (int, error) {
+	defer c.signal()
+	return c.lsdConn.Write(p)
+}
+
+func (c *lsdObservedConn) Close() error {
+	defer c.signal()
+	return c.lsdConn.Close()
+}
+
+func (c *lsdObservedConn) CloseWrite() error {
+	defer c.signal()
+	return c.lsdConn.CloseWrite()
+}
+
+// view returns the bytes the client has received and whether the server has ended its side of the connection.
+func (c *lsdObservedConn) view() ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.out.Bytes()), c.closed || c.shut
+}
+
+// lsdObservedListener accepts its one observed connection and then waits for its own close.
+type lsdObservedListener struct {
+	*lsdListener
+	conn *lsdObservedConn
+}
+
+func (l lsdObservedListener) Accept() (net.Conn, error) {
+	if _, err := l.lsdListener.Accept(); err != nil {
+		return nil, err
+	}
+	return l.conn, nil
+}
+
+// lsdServeObserved serves h on the observed connection conn and returns the stop of that service, which cleanup also
+// runs. The stop cancels the listener and receives its result; when the listener has not returned within lsdGuard it
+// reports that, closes the connection and the listener, and still receives the result before it ends. The connection
+// is closed at the end of every stop.
+func lsdServeObserved(t *testing.T, conn *lsdObservedConn, h http.Handler) func() {
+	t.Helper()
+	ln := lsdObservedListener{lsdListener: newLsdListener(conn.lsdConn), conn: conn}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	done := make(chan error, 1)
+	go func() { done <- supervisor.Serve(ctx, ln, h) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		timer := time.NewTimer(lsdGuard)
+		defer timer.Stop()
+		var err error
+		select {
+		case err = <-done:
+		case <-timer.C:
+			select {
+			case err = <-done:
+			default:
+				t.Errorf("the public listener did not return within %v of its cancellation; closing its connection and listener and waiting for its return", lsdGuard)
+				_ = conn.Close()
+				_ = ln.Close()
+				err = <-done
+			}
+		}
+		if err != nil {
+			t.Errorf("public listener: %v", err)
+		}
+		_ = ln.Close()
+		_ = conn.Close()
+	})
+	t.Cleanup(stop)
+	return stop
+}
+
+// lsdErrorAnswer reports whether raw, the bytes the client has received while the server's output has not ended,
+// holds a complete answer with an error status. Only an answer that delimits itself, by Content-Length or by chunked
+// framing, can be complete then: its body is read to its framed end. An answer delimited by the connection's close is
+// never complete while the output has not ended, since the end of raw is only where the bytes received so far run
+// out; it, and anything after it, counts only once the connection reports its output ended, which the caller decides.
+func lsdErrorAnswer(raw []byte) bool {
+	br := bufio.NewReader(bytes.NewReader(raw))
+	for {
+		if _, err := br.Peek(1); err != nil {
+			return false
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			return false
+		}
+		closeDelimited := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
+		if closeDelimited {
+			_ = resp.Body.Close()
+			return false
+		}
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return false
+		}
+		if resp.StatusCode >= 400 {
+			return true
+		}
+	}
+}
+
+// TestControlStopRefusedDeadlineGetsNoSuccess repeats the staged public stop whose read deadline the connection refuses
+// while the route runs, and decides how the exchange ends for the client: it is aborted, so the client observes an
+// error status read to its framed end, or the listener ending the connection, never a success. An error answer
+// delimited by the connection's close is complete only when the listener has ended its output. As in
+// TestControlStopDeadlineRefusedByTheConnection, the entity's bytes are sent only after a refusal has been seen while
+// the route ran, a row in which none is seen records the failure and sends nothing, and a request that never reaches
+// the route is reported as not dispatched after the connection is closed and the listener joined. After the route has
+// returned the listener keeps running until the client has observed one of those ends; a success status among the
+// bytes received fails the row, and so does a watchdog that expires with neither, after a last look at what is there:
+// the listener left the client waiting. Only then is the listener stopped, the connection closed and the listener
+// joined, and every byte the client received is judged once more.
+func TestControlStopRefusedDeadlineGetsNoSuccess(t *testing.T) {
+	type answered struct {
+		// Failure names what kept the row from its decision, empty when a refusal was seen while the route ran and
+		// the route returned after it.
+		Failure string
+		// Success records a success status among the bytes the client received.
+		Success bool
+		// LeftWaiting records that the client observed neither an error answer read to its end nor the end of the
+		// connection within lsdGuard of the route's return.
+		LeftWaiting bool
+	}
+	tests := map[string]struct {
+		entity string
+	}{
+		"error: a stop whose deadline the public connection refuses gives the client no success status": {entity: "{}"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &ctlFixture{port: hbAddr.Port}
+				dispatcher, err := ctlNewGateway(t, ctlOptions(f, hbAddr.Port))
+				if err != nil {
+					t.Fatalf("NewGateway: %v", err)
+				}
+				head, found := strings.CutSuffix(ctlStopRequest(hbAddr.Port, tc.entity), tc.entity)
+				if !found {
+					t.Fatalf("the stop request does not end with its entity %q", tc.entity)
+				}
+				conn := newLsdObservedConn(head)
+				dispatched, returned := make(chan struct{}), make(chan struct{})
+				stop := lsdServeObserved(t, conn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(dispatched)
+					defer close(returned)
+					// Deadlines are refused only while the route runs, so that no refusal after its return is taken
+					// for the route's.
+					defer conn.allowDeadlines()
+					conn.refuseDeadlines()
+					dispatcher.ServeHTTP(w, r)
+				}))
+				var got answered
+				timer := time.NewTimer(lsdGuard)
+				select {
+				case <-conn.refused:
+				case <-returned:
+				case <-timer.C:
+				}
+				timer.Stop()
+				switch {
+				case !lsdIsClosed(dispatched):
+					got.Failure = "not dispatched"
+				case conn.refusalCount() == 0:
+					got.Failure = "no read deadline was refused while the route ran"
+				default:
+					// The refusal came while the route ran: deadlines are allowed again at its return.
+					conn.feed(tc.entity)
+					finished := time.NewTimer(lsdGuard)
+					select {
+					case <-returned:
+					case <-finished.C:
+						if !lsdIsClosed(returned) {
+							got.Failure = "the route did not return after the refusal"
+						}
+					}
+					finished.Stop()
+				}
+				if got.Failure == "" {
+					// The listener keeps running until the client has observed how the exchange ends.
+					observed := false
+					look := func() {
+						written, ended := conn.view()
+						got.Success = got.Success || lsdSuccess(written)
+						observed = got.Success || ended || lsdErrorAnswer(written)
+					}
+					watchdog := time.NewTimer(lsdGuard)
+					for look(); !observed; look() {
+						select {
+						case <-conn.changed:
+							continue
+						case <-watchdog.C:
+						}
+						// A last look at what is there before the watchdog's verdict.
+						if look(); !observed {
+							got.LeftWaiting = true
+						}
+						break
+					}
+					watchdog.Stop()
+				}
+				// The connection is closed before the listener is joined, so that a request that never reached the
+				// route, a route still reading, or a client left waiting ends.
+				if got.Failure != "" || got.LeftWaiting {
+					_ = conn.Close()
+				}
+				stop()
+				written, _ := conn.view()
+				got.Success = got.Success || lsdSuccess(written)
+				if diff := gocmp.Diff(answered{}, got); diff != "" {
+					t.Errorf("end of a stop whose deadline the connection refuses (-want +got):\n%s\nwritten: %q; Stop invoked %d times", diff, written, f.stops.Load())
+				}
+			})
+		})
+	}
+}
+
+// lsdAwaitClosed waits for ch to be closed and reports whether it was within hcGuard, taking a close that is there
+// by then first.
+func lsdAwaitClosed(ch <-chan struct{}) bool {
+	if lsdIsClosed(ch) {
+		return true
+	}
+	timer := time.NewTimer(hcGuard)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return lsdIsClosed(ch)
+	}
+}
+
+// TestPublicDrainPreStepPanic sends an authenticated public drain whose pre-step panics after the fixture's source has
+// handed over the lease reserved for the drain. The panic ends the request as a panicking handler does in this
+// listener, and must not leave that lease open: once the listener has recovered, which the client sees as the end of
+// its connection, the lease is closed. No byte is written on it and the worker receives nothing.
+func TestPublicDrainPreStepPanic(t *testing.T) {
+	type panicked struct {
+		// ClientEnded records that the client's read ended, in order or by a reset, within hcEndBound.
+		ClientEnded bool
+		// LeaseClosed records that the lease the source handed over for the drain was closed within hcGuard of the
+		// client's end.
+		LeaseClosed      bool
+		BytesToTheWorker int64
+		WorkerRequests   int32
+		PreSteps         int32
+		Acquires         int32
+	}
+	tests := map[string]struct {
+		request string
+	}{
+		"error: a drain whose pre-step panics leaves no reserved lease open": {request: lsdDrain},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			log := &hcLog{}
+			worker := startHCWorker(t, "a", log, hcPending)
+			gen := newHCGen("a", worker, true)
+			src := newLsdSource(newHCSource(log, gen))
+			var preSteps atomic.Int32
+			public, h := lsdServe(t, src, src.teardown, lsdRelay{beforeDrain: func(workerlink.Lease) error {
+				preSteps.Add(1)
+				panic(lsdDrainPanic)
+			}})
+			conn := hcDial(t, public)
+			br := bufio.NewReader(conn)
+			if _, err := io.WriteString(conn, hcRequest(public, tc.request)); err != nil {
+				t.Fatal(err)
+			}
+			received, end := hcReadEnd(conn, br, hcEndBound)
+			got := panicked{ClientEnded: end == hcOrderly || end == "reset"}
+			lsdAwait(t, h.returned, h, "the handler's return")
+			lease := src.last()
+			if lease == nil {
+				t.Fatalf("the source handed over no lease; the client ended %q after %q", end, received)
+			}
+			got.LeaseClosed = lsdAwaitClosed(lease.closed)
+			got.BytesToTheWorker = lease.written.Load()
+			got.WorkerRequests = worker.requests.Load()
+			got.PreSteps, got.Acquires = preSteps.Load(), src.acquires.Load()
+			want := panicked{ClientEnded: true, LeaseClosed: true, PreSteps: 1, Acquires: 1}
+			if diff := gocmp.Diff(want, got); diff != "" {
+				t.Errorf("public drain whose pre-step panics (-want +got):\n%s\nthe client received %q and its read ended %q", diff, received, end)
+			}
+		})
+	}
+}
