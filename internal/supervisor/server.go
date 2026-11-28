@@ -50,11 +50,17 @@ import (
 // both cases the connection is closed without response bytes.
 //
 // Once a request body has been read to its end, the connection is watched. A connection that fails, a reset among
-// others, is the client's departure: the request context ends. An orderly end of input is the client's half-close, as
-// the measured source answers it (docs/port/baseline-node.md, "Half-close after a complete request"): the listener
-// ends its own side of the connection at once and sends nothing further, while the handler runs on. What the
-// half-close does to the request depends on its delivery, which the relay's lease source reports through the request
-// context (see delivery): no exchange is committed after the half-close, and one committed before it runs to its end.
+// others, is the client's departure: the request context ends. The first expiry of a handler's read deadline that the
+// connection refused to remove at the body's end is not; the watch goes on without that deadline, or under one of its
+// own when the connection refuses the removal again, and stops observing only when the connection refuses that too:
+// a client that left after that is noticed only when the answer's write fails. Such a connection answers with
+// Connection: close and carries no further request. An orderly end of input is the client's half-close, as the
+// measured source answers it (docs/port/baseline-node.md, "Half-close after a complete request"): the listener ends
+// its own side of the connection at once and sends nothing further, while the handler runs on; only a final write
+// already admitted on a connection whose watch could not be interrupted (see serveOne) is still completed before the
+// connection closes. What the half-close does to the request depends on its delivery, which the relay's lease source
+// reports through the request context (see delivery): no exchange is committed after the half-close, and one
+// committed before it runs to its end.
 
 const (
 	// headTimeout and idleTimeout are the source's server settings; a request has no overall time limit
@@ -253,9 +259,34 @@ type conn struct {
 	cancel context.CancelFunc
 
 	watch    chan struct{}
-	stopped  atomic.Bool
 	departed atomic.Bool
-	// halfClosed records the client's half-close; the listener has then ended its own side of the connection.
+	// watchMu orders the departure watch with stopWatch. stopWatch publishes under it that a stop is requested
+	// (stopRequested) and, only when the connection accepted it, that its interrupt is installed (interruptSet); the
+	// watch classifies a deadline error of its read under it (excuseTimeout), so it sees what stopWatch published, and
+	// makes its own read deadline changes under it, so they never undo the interrupt; and the watch publishes
+	// watchDone under it before it returns, so stopWatch interrupts only a watch that has not finished. It is held only
+	// across those deadline calls, never across a read, a write, a close or the join, and never with admitMu.
+	watchMu       sync.Mutex
+	watchDone     bool // Guarded by watchMu.
+	stopRequested bool // Guarded by watchMu.
+	interruptSet  bool // Guarded by watchMu.
+	// admitMu orders the admission of a response's final write after an interrupt the connection refused (admitted)
+	// with the departure watch's publication of a departure or a half-close: whichever comes first under it decides.
+	// It is held only across those decisions and the recording of the departure or half-close, never across a write, a
+	// close or the join, and never with watchMu.
+	admitMu  sync.Mutex
+	admitted bool // Guarded by admitMu; never reset, as the connection is closed after an admitted final write.
+	// uncleared records that the connection refused to remove the handler's read deadline at the framed end of a
+	// request body. It is never reset and decides only reuse: every response head sent after it says Connection: close
+	// and the connection carries no further request, and when stopWatch cannot interrupt such a connection's watch it
+	// lets serveOne complete a response that would be sent, under the closing write bound, before it closes the
+	// connection.
+	uncleared atomic.Bool
+	// staleDeadline is set with uncleared and consumed by the first read deadline expiry the departure watch sees,
+	// which is then not the client's departure; only that one expiry is excused.
+	staleDeadline atomic.Bool
+	// halfClosed records the client's half-close; the listener has then ended its own side of the connection, unless a
+	// final write was admitted before it (admitted).
 	halfClosed atomic.Bool
 }
 
@@ -266,10 +297,10 @@ func newConn(s *server, rwc net.Conn) *conn {
 	return c
 }
 
-// clientWriter is the write side of the client connection. After the client's half-close it takes every byte and
-// drops it, so that nothing further reaches the client while the handler runs to its end and a relayed answer is still
-// read from the worker to its end; a write that fails because it raced the listener's own end of the connection is
-// dropped the same way.
+// clientWriter is the write side of the client connection. Once ended is set, after the client's half-close unless a
+// final write was admitted before it (conn.admitted), it takes every byte and drops it, so that nothing further
+// reaches the client while the handler runs to its end and a relayed answer is still read from the worker to its end;
+// a write that fails because it raced the listener's own end of the connection is dropped the same way.
 type clientWriter struct {
 	conn  net.Conn
 	ended atomic.Bool
@@ -339,8 +370,12 @@ func (c *conn) awaitHead(first bool) bool {
 // when it cannot, whether it lingers. For dispatched requests, only a closing response that was completed after the
 // handler returned normally, on a connection still usable, without a half-close, a departure or a write failure,
 // lingers, and not even that one when the handler reported an oversized upload it read to its framed end
-// (OversizeDrainEnded): that connection is closed at once. A parser refusal of a complete head lingers once it was
-// written successfully, without any handler running.
+// (OversizeDrainEnded): that connection is closed at once. A connection that refused to remove the handler's read
+// deadline at the body's end carries no further request: the response head says Connection: close, and a response
+// that is sent is completed and lingers like every other closing response, except when the departure watch's wait
+// cannot be interrupted: the response is then completed under the closing write bound if it is admitted before the
+// watch publishes a departure or a half-close, and the connection is closed without a linger. A parser refusal of a complete head lingers once it was written successfully, without any handler
+// running.
 func (c *conn) serveOne() (keep, linger bool) {
 	_ = c.rwc.SetReadDeadline(time.Now().Add(headTimeout))
 	c.budget.remain, c.budget.ended, c.budget.exhausted = max(maxHeadBytes-int64(c.br.Buffered()), 0), false, false
@@ -382,16 +417,42 @@ func (c *conn) serveOne() (keep, linger bool) {
 	c.answered = false
 	w := &response{c: c, req: req, body: body, header: make(http.Header), length: -1}
 	aborted := c.dispatch(w, req)
-	// The watch has ended after this, so what it observed is final.
-	usable := c.stopWatch()
-	// A handler that set no status for a client that departed, or for a body that ended early or failed, wrote
-	// nothing for it; a success is never made up in its place. The context is read before it is cancelled below.
-	abandoned := w.status == 0 && (ctx.Err() != nil || c.departed.Load() || body.failed())
+	// unsent reports a response that is not sent. A handler that set no status for a client that departed, or for a
+	// body that ended early or failed, wrote nothing for it; a success is never made up in its place. After a
+	// half-close or a departure published before the response's rest was sent or admitted, that rest is not sent
+	// either: the client's end is honoured.
+	unsent := func() bool {
+		abandoned := w.status == 0 && (ctx.Err() != nil || c.departed.Load() || body.failed())
+		return aborted || abandoned || c.halfClosed.Load() || c.departed.Load()
+	}
+	// The watch has ended after this, so what it observed is final. On a connection that is not reused and whose
+	// watch cannot be interrupted, the response is completed here, before the close that ends the watch's wait: the
+	// closing write bound is installed first (a bound that cannot be installed fails the response, so nothing is
+	// written), and then, under admitMu, the response is admitted only when it would be sent; a departure or a
+	// half-close the watch publishes before that admission keeps it unsent, and one published after it no longer
+	// stops it. An admitted response is finished once, under the bound; one that is not gets its bound released and
+	// nothing written.
+	usable := c.stopWatch(func() {
+		if !w.bindWrites(time.Now().Add(closingWriteTimeout)) {
+			return
+		}
+		c.admitMu.Lock()
+		// The handler has returned, and bindWrites found no failure, so failed is read here by its only writer left.
+		c.admitted = !unsent() && w.failed == nil
+		admitted := c.admitted
+		c.admitMu.Unlock()
+		if admitted {
+			w.finish()
+		} else {
+			w.releaseWrites()
+		}
+	})
+	// The context is read before it is cancelled below.
+	skip := unsent()
 	cancel()
 	// Nothing reads the body after this, so the connection's reader is free for the next head.
 	_ = body.Close()
-	if aborted || abandoned || c.halfClosed.Load() || c.departed.Load() || !usable {
-		// After a half-close or a departure the response's rest is not sent either: the client's end is honoured.
+	if skip || !usable {
 		return false, false
 	}
 	w.finish()
@@ -429,52 +490,148 @@ func (c *conn) dispatch(w *response, req *http.Request) (aborted bool) {
 // and ends the request context. An orderly end of input is the client's half-close: the listener drops every later
 // response byte and records the half-close in d, which fences the delivery, and only then ends its own side of the
 // connection, so the client cannot see that end before the fence holds. A connection that cannot half-close its output
-// is closed instead. The timeout that stopWatch uses to interrupt the wait is the one result the watch ignores: an end
-// of input or a failure is acted on also while the watch is being stopped.
+// is closed instead. Both are published under admitMu: after a final write was admitted (serveOne) they are still
+// recorded, with the same effect on d and on the request context, but the admitted response is neither dropped nor
+// cut by the listener's end of the connection; its writes end by their own bound or error.
+//
+// A timeout is a failure like any other, also when it reports an end of input as well, except the three that
+// excuseTimeout excuses: the interrupt stopWatch installed; once, the first expiry after the connection refused to
+// remove the handler's read deadline at the body's end (conn.staleDeadline); and the expiry of a read deadline the
+// watch installed itself, once that deadline has been reached. After either of the last two the watch waits again
+// unless a stop is requested: it removes the deadline the first time, and installs one of its own, headTimeout ahead,
+// when the removal is refused and at every expiry of its own. A stop that is requested but whose interrupt the
+// connection refused excuses no timeout. When the connection refuses the deadline of its own as well, the watch stops
+// observing without a departure: the request context stays live, the answer is still written, with Connection: close,
+// a client that left in the meantime is noticed only when that write fails, and the connection is not reused. An end
+// of input or a failure is acted on also while the watch is being stopped. The watch publishes under watchMu that it
+// has finished before it returns.
 func (c *conn) watchDeparture(d *delivery) {
 	if c.watch != nil {
 		return
 	}
-	c.stopped.Store(false)
+	c.watchMu.Lock()
+	c.watchDone, c.stopRequested, c.interruptSet = false, false, false
+	c.watchMu.Unlock()
 	watch := make(chan struct{})
 	c.watch = watch
 	go func() {
 		defer close(watch)
-		// A pipelined next request stays buffered; only an error ends the wait.
-		_, err := c.br.Peek(1)
-		switch {
-		case err == nil:
-		case c.stopped.Load() && errors.Is(err, os.ErrDeadlineExceeded):
-		case errors.Is(err, io.EOF):
+		defer func() {
+			c.watchMu.Lock()
+			c.watchDone = true
+			c.watchMu.Unlock()
+		}()
+		// own is the read deadline the watch installed itself, or the zero time.
+		var own time.Time
+		for {
+			// A pipelined next request stays buffered; only an error ends the wait.
+			_, err := c.br.Peek(1)
+			if err == nil {
+				return
+			}
+			timedOut := errors.Is(err, os.ErrDeadlineExceeded)
+			if timedOut {
+				var resume, excused bool
+				if own, resume, excused = c.excuseTimeout(own); resume {
+					continue
+				}
+				if excused {
+					return
+				}
+			}
+			c.admitMu.Lock()
+			admitted := c.admitted
+			// A deadline error that was not excused is a failure, also when it reports an end of input as well.
+			if timedOut || !errors.Is(err, io.EOF) {
+				c.departed.Store(true)
+				d.cancel()
+				c.admitMu.Unlock()
+				return
+			}
 			c.halfClosed.Store(true)
-			c.out.ended.Store(true)
+			if !admitted {
+				c.out.ended.Store(true)
+			}
 			d.halfClose()
+			c.admitMu.Unlock()
+			if admitted {
+				// The admitted response is still being written; the connection is closed after it.
+				return
+			}
 			cw, ok := c.rwc.(interface{ CloseWrite() error })
 			if !ok || cw.CloseWrite() != nil {
 				// Input has ended and output is dropped, so nothing is lost by closing; a committed exchange runs on.
 				_ = c.rwc.Close()
 			}
-		default:
-			c.departed.Store(true)
-			d.cancel()
+			return
 		}
 	}()
 }
 
-// stopWatch ends the departure watch and reports whether the connection can still carry a response and another
-// request. A connection whose wait cannot be interrupted is closed, which ends the wait, and is never used again.
-func (c *conn) stopWatch() bool {
+// excuseTimeout classifies, under watchMu, a deadline error of the departure watch's read, so that it sees what
+// stopWatch has published about its interrupt. own is the read deadline the watch installed itself, or the zero time.
+// It returns the watch's own deadline from then on, whether the watch waits again (resume), and whether it ends without
+// a departure (excused); a timeout that is neither is a failure. In order: the installed interrupt is excused; the
+// first expiry after a refused removal at the body's end consumes conn.staleDeadline, and the watch removes the
+// deadline; a deadline of the watch's own that has been reached is excused, and the watch installs a new one, as it
+// does when that removal is refused. A requested stop ends the watch instead of letting it wait again, and the watch
+// stops observing when the connection refuses every deadline it tries.
+func (c *conn) excuseTimeout(own time.Time) (next time.Time, resume, excused bool) {
+	c.watchMu.Lock()
+	defer c.watchMu.Unlock()
+	switch {
+	case c.interruptSet:
+		return own, false, true
+	case c.staleDeadline.CompareAndSwap(true, false):
+		if c.stopRequested {
+			return own, false, true
+		}
+		if c.rwc.SetReadDeadline(time.Time{}) == nil {
+			return time.Time{}, true, false
+		}
+	case !own.IsZero() && !time.Now().Before(own):
+		if c.stopRequested {
+			return own, false, true
+		}
+	default:
+		return own, false, false
+	}
+	own = time.Now().Add(headTimeout)
+	if c.rwc.SetReadDeadline(own) != nil {
+		return time.Time{}, false, true
+	}
+	return own, true, false
+}
+
+// stopWatch ends the departure watch, joins it, and reports whether the connection can still carry a response and
+// another request. Under watchMu it decides from what the watch published: a watch that has finished gets no interrupt,
+// and nothing is closed for it; otherwise it publishes that a stop is requested and, when the connection accepts the
+// interrupt, that the interrupt is installed. A connection whose wait cannot be interrupted is closed, which ends the
+// wait, and is never used again; when it is not reused anyway (conn.uncleared), complete runs first, without either
+// lock, so that serveOne can complete a response that would be sent before that close.
+func (c *conn) stopWatch(complete func()) bool {
 	if c.watch == nil {
 		return true
 	}
-	c.stopped.Store(true)
-	usable := c.rwc.SetReadDeadline(time.Unix(1, 0)) == nil
+	c.watchMu.Lock()
+	finished := c.watchDone
+	interrupted := false
+	if !finished {
+		c.stopRequested = true
+		interrupted = c.rwc.SetReadDeadline(time.Unix(1, 0)) == nil
+		c.interruptSet = interrupted
+	}
+	c.watchMu.Unlock()
+	usable := finished || interrupted
 	if !usable {
+		if c.uncleared.Load() {
+			complete()
+		}
 		_ = c.rwc.Close()
 	}
 	<-c.watch
 	c.watch = nil
-	if usable {
+	if interrupted {
 		_ = c.rwc.SetReadDeadline(time.Time{})
 	}
 	return usable
@@ -596,8 +753,10 @@ func (l *handedLease) Close() error {
 	return err
 }
 
-// linger flushes and half-closes the connection, then reads what the client still sends for a short while, so that the
-// client receives the response before the connection ends.
+// linger flushes and half-closes the connection, then reads what the client still sends, for at most lingerTimeout and
+// maxDiscard bytes, so that the client receives the response before the connection ends. When the connection refuses
+// the read deadline that bounds that read, it reads nothing: the response is out and the output has ended, and an
+// unbounded read could wait on a silent client for ever.
 func (c *conn) linger() {
 	c.wmu.Lock()
 	_ = c.rwc.SetWriteDeadline(time.Now().Add(closingWriteTimeout))
@@ -606,7 +765,9 @@ func (c *conn) linger() {
 	if cw, ok := c.rwc.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
 	}
-	_ = c.rwc.SetReadDeadline(time.Now().Add(lingerTimeout))
+	if c.rwc.SetReadDeadline(time.Now().Add(lingerTimeout)) != nil {
+		return
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(c.rwc, maxDiscard))
 }
 
@@ -839,7 +1000,9 @@ type requestBody struct {
 
 	// deadlineMu orders the handler's read deadline with the end of the body and with the trailer's own limit, without
 	// being held across a read: a deadline set once the body has ended is not applied, and the end removes one set
-	// before it, so that the handler's deadline never bounds the departure watch or the next request's head. deadline is
+	// before it, so that the handler's deadline does not bound the departure watch or the next request's head. When the
+	// connection refuses that removal, the connection carries no next request (conn.uncleared) and the watch does not
+	// take the first expiry it sees for a departure (conn.staleDeadline). deadline is
 	// the handler's current one and trailerLimit the trailer section's limit while it is read; the connection is given
 	// the earlier of the two that is set, recomputed at every change of either.
 	deadlineMu   sync.Mutex
@@ -960,20 +1123,27 @@ func (b *requestBody) readTrailer() error {
 	return io.EOF
 }
 
-// end records that the body has been read to its framed end and removes the handler's read deadline from the
-// connection.
+// end removes the handler's read deadline from the connection and records that the body has been read to its framed
+// end. When the connection refuses the removal it marks the connection (conn.uncleared and conn.staleDeadline) before
+// it records the end, so that a response head sent once the end is recorded says Connection: close, and before the
+// departure watch starts.
 func (b *requestBody) end() {
 	b.deadlineMu.Lock()
 	defer b.deadlineMu.Unlock()
-	b.done.Store(true)
 	if !b.deadline.IsZero() {
 		b.deadline = time.Time{}
-		_ = b.c.rwc.SetReadDeadline(time.Time{})
+		if b.c.rwc.SetReadDeadline(time.Time{}) != nil {
+			b.c.uncleared.Store(true)
+			b.c.staleDeadline.Store(true)
+		}
 	}
+	b.done.Store(true)
 }
 
 // setDeadline applies the handler's read deadline to the connection while the body has not ended; while the trailer
-// section is read, its own limit still applies when it is the earlier.
+// section is read, its own limit still applies when it is the earlier. Once the body has ended it touches nothing,
+// also when the end could not remove the earlier deadline, so a later call neither makes the connection reusable again
+// nor moves the deadline under which the departure watch waits.
 func (b *requestBody) setDeadline(d time.Time) error {
 	b.deadlineMu.Lock()
 	defer b.deadlineMu.Unlock()
@@ -1081,7 +1251,9 @@ func (w *response) sendHead() {
 	default:
 		w.close = true
 	}
-	if w.close || w.req.Close || !w.body.done.Load() || headerHasToken(h["Connection"], "close") || w.c.srv.isStopping() {
+	// A connection that refused to remove the handler's read deadline at the body's end is marked before the end is
+	// recorded, so a head that sees the end also sees the mark.
+	if w.close || w.req.Close || !w.body.done.Load() || w.c.uncleared.Load() || headerHasToken(h["Connection"], "close") || w.c.srv.isStopping() {
 		// The rest of an unread body is not read away: the connection ends after this response.
 		w.close, w.closing = true, true
 		h.Set("Connection", "close")
