@@ -14,10 +14,163 @@
 
 package modeldata
 
-import "encoding/json/jsontext"
+import (
+	"encoding/json/jsontext"
+	"errors"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+)
 
 // Read returns the normalized native catalog object and update timestamp, or a regular-file I/O error.
-func Read(path string) (jsontext.Value, float64, error) { panic("not implemented") }
+// A missing file or invalid catalog content gives the empty snapshot and no error; any other failure to
+// open, stat, read or close the file, and a file that is not regular, gives a nil object, zero and the error.
+func Read(path string) (jsontext.Value, float64, error) {
+	empty := jsontext.Value(`{"data":[],"updatedAt":0}`)
+	// O_NONBLOCK keeps the open from waiting for a writer when the path names a FIFO; Windows does not
+	// interpret the flag.
+	f, err := openInput(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return empty, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	// The deferred close runs only on a return that already carries an I/O error, which stays the one
+	// returned; once the read has succeeded the handle is closed below and a failed close is the error.
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, errors.New("modeldata: not a regular file")
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return nil, 0, err
+	}
+	obj, err := jsonx.DecodeWire(data)
+	if err != nil {
+		return empty, 0, nil
+	}
+	rows, err := validRows(field(obj, "data"))
+	if err != nil {
+		return empty, 0, nil
+	}
+	stamp, ok := numberInput(field(obj, "updatedAt"))
+	if !ok {
+		return empty, 0, nil
+	}
+	n := config.JSNumber(stamp)
+	if math.IsNaN(n) || n == 0 {
+		n = 0
+	}
+	obj.Members = append(obj.Members, member("data", rows), member("updatedAt", jsonx.WireValue{Kind: '0', Number: n}))
+	encoded, err := jsonx.EncodeWire(obj)
+	if err != nil {
+		return empty, 0, nil
+	}
+	return encoded, n, nil
+}
+
+func member(name string, value jsonx.WireValue) jsonx.Member {
+	return jsonx.Member{Name: utf16.Encode([]rune(name)), Value: value}
+}
+
+func field(obj jsonx.WireValue, name string) jsonx.WireValue {
+	key := utf16.Encode([]rune(name))
+	for _, m := range obj.Members {
+		if slices.Equal(m.Name, key) {
+			return m.Value
+		}
+	}
+	return jsonx.WireValue{}
+}
+
+// idString returns the text of a string value, refusing one with an unpaired surrogate.
+func idString(v jsonx.WireValue) (string, bool) {
+	if v.Kind != '"' {
+		return "", false
+	}
+	for i := 0; i < len(v.Text); i++ {
+		u := rune(v.Text[i])
+		if !utf16.IsSurrogate(u) {
+			continue
+		}
+		i++
+		if i == len(v.Text) || utf16.DecodeRune(u, rune(v.Text[i])) == '�' {
+			return "", false
+		}
+	}
+	return string(utf16.Decode(v.Text)), true
+}
+
+// validRows keeps, in order, the rows whose id is a lowercase Claude ID and whose display_name is a
+// string.
+func validRows(rows jsonx.WireValue) (jsonx.WireValue, error) {
+	if rows.Kind != '[' {
+		return jsonx.WireValue{}, errors.New("invalid catalog data")
+	}
+	rows.Elements = slices.DeleteFunc(rows.Elements, func(row jsonx.WireValue) bool {
+		id, ok := idString(field(row, "id"))
+		rest, prefixed := strings.CutPrefix(id, "claude-")
+		if !ok || !prefixed || rest == "" || field(row, "display_name").Kind != '"' {
+			return true
+		}
+		return strings.ContainsFunc(rest, func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("._-", r)
+		})
+	})
+	return rows, nil
+}
+
+// numberInput converts only the timestamp to config.JSNumber's decoded JSON types.
+// A JSON object that shadows toString has no callable primitive conversion.
+func numberInput(v jsonx.WireValue) (any, bool) {
+	switch v.Kind {
+	case '"':
+		return string(utf16.Decode(v.Text)), true
+	case '0':
+		return v.Number, true
+	case 't', 'f':
+		return v.Kind == 't', true
+	case '{':
+		return map[string]any{}, field(v, "toString").Kind == 0
+	case '[':
+		a := make([]any, len(v.Elements))
+		for i, el := range v.Elements {
+			var ok bool
+			if a[i], ok = numberInput(el); !ok {
+				return nil, false
+			}
+		}
+		return a, true
+	default:
+		return nil, true
+	}
+}
 
 // Version contains the lowercased family and numeric fields of a concrete model ID.
 type Version struct {
@@ -26,10 +179,77 @@ type Version struct {
 }
 
 // ParseVersion parses a canonical pin, treating an omitted minor as zero.
-func ParseVersion(id string) (Version, bool) { panic("not implemented") }
+func ParseVersion(id string) (Version, bool) {
+	if !utf8.ValidString(id) {
+		return Version{}, false
+	}
+	rest, ok := strings.CutPrefix(strings.TrimSuffix(id, "[1m]"), "claude-")
+	family, fields, hasMajor := strings.Cut(rest, "-")
+	if !ok || !hasMajor {
+		return Version{}, false
+	}
+	major, minor, hasMinor := strings.Cut(fields, "-")
+	// Longer decimal integers stringify in exponential notation, so none round-trip.
+	if len(major) > 21 || len(minor) > 21 || strings.ContainsRune(minor, '-') {
+		return Version{}, false
+	}
+	if !hasMinor {
+		minor = "0"
+	}
+	v := Version{Family: cases.Lower(language.Und).String(family), Major: config.JSParseInt(major, 10), Minor: config.JSParseInt(minor, 10)}
+	if numberText(v.Major) != major || numberText(v.Minor) != minor {
+		return Version{}, false
+	}
+	return v, true
+}
+
+func numberText(n float64) string {
+	if math.IsNaN(n) {
+		return "NaN"
+	}
+	if math.IsInf(n, 1) {
+		return "Infinity"
+	}
+	return string(jsontext.AppendFloat(nil, n, 64))
+}
 
 // Compare returns the sign of a version difference for comparable IDs.
-func Compare(first, second string) (float64, bool) { panic("not implemented") }
+// It returns false for invalid IDs and for IDs of different families. Unicode lowercasing uses
+// bounded context: for long families or runs of combining marks after a capital sigma, spellings
+// JavaScript equates may compare as unrelated. When the majors are equal or their difference is NaN
+// and the minor difference is NaN, the result is NaN and true.
+func Compare(first, second string) (float64, bool) {
+	a, ok := ParseVersion(first)
+	b, valid := ParseVersion(second)
+	if !ok || !valid || a.Family != b.Family {
+		return 0, false
+	}
+	diff := a.Major - b.Major
+	if diff == 0 || math.IsNaN(diff) {
+		diff = a.Minor - b.Minor
+	}
+	if diff == 0 || math.IsNaN(diff) {
+		return diff, true
+	}
+	return math.Copysign(1, diff), true
+}
 
 // DisplayName formats a concrete model number, retaining an explicit zero minor.
-func DisplayName(id string) string { panic("not implemented") }
+// An ID that does not parse or has an empty family is returned unchanged.
+func DisplayName(id string) string {
+	v, ok := ParseVersion(id)
+	if !ok || v.Family == "" {
+		return id
+	}
+	r, size := utf8.DecodeRuneInString(v.Family)
+	family := v.Family
+	// JavaScript indexes the first UTF-16 unit, not the first code point.
+	if r <= 0xffff {
+		family = cases.Upper(language.Und).String(family[:size]) + family[size:]
+	}
+	name := family + " " + numberText(v.Major)
+	if strings.Count(id, "-") == 3 {
+		name += "." + numberText(v.Minor)
+	}
+	return name
+}
