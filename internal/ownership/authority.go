@@ -75,6 +75,13 @@ type Owner struct {
 	// Record is the stored record that classified the holder as Ours, as it was read for that classification; it is
 	// the zero record for every other class.
 	Record procinfo.Record
+	// Root is the install root that a Foreign or LegacyNode holder's command line names, as Legacy returned it; it is
+	// empty for every other class.
+	Root string
+	// Cause is the short reason an Unknown or PortOwned holder could not be established, as the source spells it:
+	// "timeout", "unidentified" or "unreadable-command" from the final finding's kind, and always "unidentified" for
+	// PortOwned; it is empty for every other class.
+	Cause string
 }
 
 // Authority resolves port owners and stops recorded processes of one state root.
