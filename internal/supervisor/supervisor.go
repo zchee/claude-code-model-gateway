@@ -248,9 +248,14 @@ func validToken(token string) bool {
 	return true
 }
 
+// requestTarget returns the request target as received, or, for a request supplied without one, the target of its
+// parsed URL; a request with neither has the empty target, which names no route.
 func requestTarget(r *http.Request) string {
-	if r.RequestURI != "" {
+	switch {
+	case r.RequestURI != "":
 		return r.RequestURI
+	case r.URL == nil:
+		return ""
 	}
 	return r.URL.RequestURI()
 }
@@ -263,17 +268,10 @@ func refuse(w http.ResponseWriter) {
 // unauthenticated /restart or /drain, and /restart, which needs the worker process owner. It returns the request's
 // path and whether the request goes on to the relay.
 func admitPublic(w http.ResponseWriter, r *http.Request, publicPort int, token string) (string, bool) {
-	port := strconv.Itoa(publicPort)
-	if !controlauth.LocalRequestAllowed(r, []string{"127.0.0.1:" + port, "localhost:" + port}) {
+	pathOnly, _, _ := strings.Cut(requestTarget(r), "?")
+	if !publicRequestAdmitted(r, publicPort, token, pathOnly == "/restart" || pathOnly == "/drain") {
 		refuse(w)
 		return "", false
-	}
-	pathOnly, _, _ := strings.Cut(requestTarget(r), "?")
-	if pathOnly == "/restart" || pathOnly == "/drain" {
-		if !controlauth.Authenticated(r, token, []int{publicPort}, false) {
-			refuse(w)
-			return "", false
-		}
 	}
 	if pathOnly == "/restart" {
 		// Replacing the worker on request needs the worker process owner, which this handler does not hold.
@@ -281,6 +279,19 @@ func admitPublic(w http.ResponseWriter, r *http.Request, publicPort int, token s
 		return "", false
 	}
 	return pathOnly, true
+}
+
+// publicRequestAdmitted is the Host, Origin and token decision of the public listener, made from the request head
+// alone, before any body byte is read. Every request needs this listener's Host, numeric or localhost with the bound
+// port, and no Origin. A lifecycle request, /restart or /drain, must also be authenticated by controlauth: a POST
+// from the numeric loopback Host with the bound port, without Origin, with exactly the JSON content type and this
+// root's token. admitPublic and the dispatcher's restart route both decide through it.
+func publicRequestAdmitted(r *http.Request, publicPort int, token string, lifecycle bool) bool {
+	port := strconv.Itoa(publicPort)
+	if !controlauth.LocalRequestAllowed(r, []string{"127.0.0.1:" + port, "localhost:" + port}) {
+		return false
+	}
+	return !lifecycle || controlauth.Authenticated(r, token, []int{publicPort}, false)
 }
 
 // clientDeparted reports whether a body read failed because the client went away, as the source distinguishes it
