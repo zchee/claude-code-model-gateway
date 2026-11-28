@@ -15,7 +15,10 @@
 package workerproc
 
 import (
+	json "encoding/json/v2"
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
@@ -70,5 +73,55 @@ type BirthParent struct {
 // device and inode. The result copies both argv slices, so a later change to the caller's slices does not change it,
 // and it is returned only when it is a valid birth of stateRoot.
 func NewBirth(worker, parent procinfo.Identity, stateRoot, generation string, l Launch) (Birth, error) {
-	panic("not implemented")
+	if worker.ParentPID != parent.PID {
+		return Birth{}, fmt.Errorf("%w: worker %d has parent %d, not the supervisor %d", ErrBirth, worker.PID, worker.ParentPID, parent.PID)
+	}
+	if !l.valid() {
+		return Birth{}, fmt.Errorf("%w: worker %d has no valid launch", ErrBirth, worker.PID)
+	}
+	if worker.Birth.IsZero() || parent.Birth.IsZero() {
+		return Birth{}, fmt.Errorf("%w: worker %d or its supervisor %d has no sampled birth", ErrBirth, worker.PID, parent.PID)
+	}
+	// Correlated image evidence neither proves nor contradicts that the worker runs the launched file; only evidence
+	// read directly from the executable can refuse it.
+	if contradictsImage(worker.Image, l.Image()) {
+		return Birth{}, fmt.Errorf("%w: worker %d does not run the launched executable %q", ErrBirth, worker.PID, l.Image().Path)
+	}
+	b := Birth{
+		SchemaVersion: 1,
+		PID:           worker.PID,
+		Argv:          slices.Clone(worker.Argv),
+		StartedAt:     procinfo.LegacyStart(worker.Birth),
+		StartToken:    worker.StartToken,
+		StateRoot:     stateRoot,
+		Generation:    generation,
+		Version:       l.Version(),
+		Image:         l.Image(),
+		Parent: BirthParent{
+			PID:        parent.PID,
+			Argv:       slices.Clone(parent.Argv),
+			StartedAt:  procinfo.LegacyStart(parent.Birth),
+			StartToken: parent.StartToken,
+		},
+	}
+	if _, err := encodeBirth(b, stateRoot); err != nil {
+		return Birth{}, err
+	}
+	return b, nil
+}
+
+// maxBirthEncoding is the largest encoding of a valid birth, in bytes.
+const maxBirthEncoding = 65_536
+
+// encodeBirth returns the encoding of b, or an error matching ErrBirth when b is not a valid birth of stateRoot.
+func encodeBirth(b Birth, stateRoot string) ([]byte, error) {
+	// The orphan decision holds the one statement of what makes a birth valid; the store and NewBirth judge by it too.
+	if !(OrphanRule{Root: stateRoot}).validBirth(b) {
+		return nil, fmt.Errorf("%w: worker %d is not a complete, storable birth of state root %q", ErrBirth, b.PID, stateRoot)
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode worker %d: %w", ErrBirth, b.PID, err)
+	}
+	return data, nil
 }

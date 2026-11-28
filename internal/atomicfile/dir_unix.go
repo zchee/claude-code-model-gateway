@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -166,6 +167,18 @@ func (d *Dir) readFile(name string, beforeOpen func()) ([]byte, error) {
 	if d.root.handle == nil {
 		return nil, fs.ErrClosed
 	}
+	f, err := d.openRegular(name, beforeOpen)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+// openRegular opens the regular file name relative to the open held directory for reading and returns it unread. The
+// kind is judged by lstat relative to the held descriptor, then by fstat of the opened file; an open that meets a link
+// put at name after the lstat is refused as nonregular. beforeOpen, when not nil, runs between the lstat and the open.
+func (d *Dir) openRegular(name string, beforeOpen func()) (*os.File, error) {
 	st, err := d.root.lstatRetry(name)
 	if err != nil {
 		return nil, err
@@ -174,7 +187,9 @@ func (d *Dir) readFile(name string, beforeOpen func()) ([]byte, error) {
 		return nil, &NonRegularError{d.root.path(name)}
 	}
 	// The entry may have changed since lstat. Never follow a new link or
-	// wait for a FIFO writer, and check the opened file before reading it.
+	// wait for a FIFO writer, and check the opened file before returning it.
+	// ELOOP is the one open error read here: O_NOFOLLOW met a link put at name
+	// after the lstat.
 	if beforeOpen != nil {
 		beforeOpen()
 	}
@@ -185,15 +200,15 @@ func (d *Dir) readFile(name string, beforeOpen func()) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = &NonRegularError{d.root.path(name)}
+	}
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, &NonRegularError{d.root.path(name)}
-	}
-	return io.ReadAll(f)
+	return f, nil
 }
 
 // WriteFile replaces a single named entry using the same semantics as WriteFile.
@@ -258,14 +273,27 @@ func (d *Dir) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error
 // The listing holds every entry name except "." and "..", each once, in no promised order. A symbolic link is listed
 // by its own name and never followed.
 func (d *Dir) Names() ([]string, error) {
-	panic("not implemented")
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	names, err := d.root.entryNames()
+	if err != nil {
+		if _, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, err
+		}
+		return nil, &os.PathError{Op: "list", Path: d.root.handle.Name(), Err: err}
+	}
+	return names, nil
 }
 
 // Stat returns the file information of the held directory itself.
 //
 // It reports fstat of the held descriptor, so its Sys value is a *syscall.Stat_t carrying the owner and the POSIX mode.
 func (d *Dir) Stat() (fs.FileInfo, error) {
-	panic("not implemented")
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	return d.root.handle.Stat()
 }
 
 // OpenChildDir opens the directory name, one path component, relative to the held directory and returns it as its own
@@ -276,7 +304,23 @@ func (d *Dir) Stat() (fs.FileInfo, error) {
 // An invalid name is refused with a [DestinationError]. The mode and owner of the directory opened are neither judged
 // nor changed; Stat of the returned Dir shows them. The returned Dir stays usable after d is closed.
 func (d *Dir) OpenChildDir(name string, create bool, perm fs.FileMode) (*Dir, error) {
-	panic("not implemented")
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	if !validBase(name) || strings.ContainsRune(name, 0) {
+		return nil, &DestinationError{name}
+	}
+	// Relative to the held descriptor, an existing entry is opened as the kernel resolves it; a missing one is made
+	// with mkdirat and then opened without following a link, so a link put at name meanwhile is never followed.
+	fd, err := openDirectoryAt(int(d.root.handle.Fd()), name, create, perm)
+	runtime.KeepAlive(d)
+	if err != nil {
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			pathErr.Path = d.root.path(name)
+		}
+		return nil, err
+	}
+	return &Dir{root: directory{os.NewFile(uintptr(fd), d.root.path(name))}}, nil
 }
 
 // OpenRegular opens the regular file name, one path component, relative to the held directory for reading, without
@@ -284,8 +328,15 @@ func (d *Dir) OpenChildDir(name string, create bool, perm fs.FileMode) (*Dir, er
 // It reads nothing. The caller must close the returned file.
 //
 // The kind is judged by descriptor-relative metadata of name taken without following a link, then by fstat of the
-// opened file, never from the error of an open. An invalid name is refused with a [DestinationError], and a missing
-// name gives an error matching fs.ErrNotExist.
+// opened file. The one open error it reads is ELOOP, which says that a symbolic link was put at name after the
+// metadata was read, and it is refused as nonregular; no other kind is inferred from the error of an open. An invalid
+// name is refused with a [DestinationError], and a missing name gives an error matching fs.ErrNotExist.
 func (d *Dir) OpenRegular(name string) (*os.File, error) {
-	panic("not implemented")
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	if strings.ContainsRune(name, 0) {
+		return nil, &DestinationError{name}
+	}
+	return d.openRegular(name, nil)
 }
