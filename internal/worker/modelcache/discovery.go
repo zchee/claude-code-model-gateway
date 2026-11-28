@@ -107,27 +107,52 @@ func (c *Cache) SyncDiscoveryCache(force bool) (DiscoverySyncResult, error) {
 	if err != nil {
 		return result, err
 	}
-	// Like the Anthropic catalog, the discovery cache is rebuilt from the catalogs, so it is not
-	// synced, and a reader may watch its directory, so it is staged out of that view and renamed in.
-	opts := []atomicfile.WriteOption{atomicfile.SkipSync(), atomicfile.PrivateStaging()}
-	if dir := filepath.Dir(c.discoveryPath); !exists(dir) {
-		// A missing directory has no watcher yet, so this write creates it with its staging
-		// subdirectory, and writes through the handle it prepared; an existing directory got that
-		// subdirectory when the cache was created.
-		d, err := atomicfile.OpenDirCreateStaging(dir, 0o777)
-		if err != nil {
-			return result, err
-		}
-		defer func() { _ = d.Close() }()
-		err = d.WriteFile(filepath.Base(c.discoveryPath), data, 0o600, opts...)
-		if err != nil {
-			return result, err
-		}
-	} else if err := atomicfile.WriteFile(c.discoveryPath, data, 0o600, opts...); err != nil {
+	if err := writeDiscoveryFile(c.discoveryPath, data); err != nil {
 		return result, err
 	}
 	result.State = "wrote"
 	return result, nil
+}
+
+// writeDiscoveryFile replaces the discovery cache at path with data. Like the Anthropic catalog,
+// the discovery cache is rebuilt from the catalogs, so it is not synced, and a reader may watch
+// its directory, so it is staged out of that view and renamed in. The path is split, not
+// cleaned, so a symbolic link followed by .. names the directory the kernel resolves, the one a
+// read of path sees. A path that splitDiscoveryPath refuses fails before anything is touched.
+func writeDiscoveryFile(path string, data []byte) error {
+	dir, name, err := splitDiscoveryPath(path)
+	if err != nil {
+		return err
+	}
+	opts := []atomicfile.WriteOption{atomicfile.SkipSync(), atomicfile.PrivateStaging()}
+	if exists(dir) {
+		// An existing directory must already hold its private staging subdirectory for a write
+		// to succeed: creating it now would be a change a watcher of the directory sees. WriteFile
+		// splits path into this same directory and name.
+		return atomicfile.WriteFile(path, data, 0o600, opts...)
+	}
+	// A missing directory has no watcher yet, so this write creates it with its staging
+	// subdirectory, and writes through the handle it prepared.
+	d, err := atomicfile.OpenDirCreateStaging(dir, 0o777)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.WriteFile(name, data, 0o600, opts...)
+}
+
+// splitDiscoveryPath splits path into its directory and file name without cleaning it. A path
+// without a directory names the current one; a file name that is empty, . or .. is refused, so a
+// caller checks this before it reads, opens or creates anything at path.
+func splitDiscoveryPath(path string) (dir, name string, err error) {
+	dir, name = filepath.Split(path)
+	if name == "" || name == "." || name == ".." {
+		return "", "", &atomicfile.DestinationError{Path: path}
+	}
+	if dir == "" {
+		dir = "."
+	}
+	return dir, name, nil
 }
 
 // exists reports whether path names an existing file system entry, following symlinks.

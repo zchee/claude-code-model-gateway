@@ -16,11 +16,42 @@ package modelcache
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/policy"
 )
 
 // WriteDiscoveryRows writes precomposed picker rows using the supplied resolver and timestamp.
+// It shares the discovery document, the row filter, the comparison and the file replacement with
+// the worker's SyncDiscoveryCache, which checks its own path, composes its own rows and reads its
+// own clock instead of calling this function.
 func WriteDiscoveryRows(path, baseURL string, rows jsontext.Value, resolver policy.Resolver, fetchedAt int64, force bool) (DiscoverySyncResult, error) {
-	panic("not implemented")
+	result := DiscoverySyncResult{CachePath: path}
+	if path == "" {
+		return result, errors.New("modelcache: the discovery cache path is unavailable")
+	}
+	if _, _, err := splitDiscoveryPath(path); err != nil {
+		return result, err
+	}
+	models, err := discoveryModels(rows, resolver)
+	if err != nil {
+		return result, err
+	}
+	result.ModelCount = len(models)
+	if !force {
+		if existing, err := readSmallFile(path); err == nil && sameDiscoveryModels(existing, models) {
+			result.State = "unchanged"
+			return result, nil
+		}
+	}
+	data, err := jsonx.EncodeState(discoveryDocument(baseURL, fetchedAt, models))
+	if err != nil {
+		return result, err
+	}
+	if err := writeDiscoveryFile(path, data); err != nil {
+		return result, err
+	}
+	result.State = "wrote"
+	return result, nil
 }
