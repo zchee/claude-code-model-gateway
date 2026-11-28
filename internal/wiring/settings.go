@@ -500,6 +500,9 @@ func (s Store) isOwnedSocket(v jsonx.WireValue, ok bool) bool {
 // returns an error naming the file, while a secondary shared file aliasing the user file during
 // "project" removal is left untouched and returns nil. A project file that is a symbolic link to
 // some other regular file is edited through the link, matching the source.
+//
+// A write that would add the readiness hook names the absolute gateway binary; with a relative gateway home that
+// write returns an error and is not made. Removal does not need an absolute gateway home.
 func (s Store) WriteEnv(scope, mode string, remove bool) error {
 	if !remove && mode == "compat" {
 		return errors.New("the remote-control compatibility mode is not supported; wire the default gateway URL")
@@ -760,10 +763,112 @@ func userAliasState(targetInfo fs.FileInfo, userFile string) bool {
 	}
 }
 
+// mayBeUserSettings reports whether a settings write that commits an entry of the directory parent may publish
+// through the user settings name userFile; current is the file now at that entry, or nil when there is none. Only
+// the kernel's lookups and the file identities it reports decide; names are never compared. An existing entry is
+// decided by userAliasState on current: the file the user settings name resolves to, or one whose identity cannot be
+// established, counts as user settings. For an entry that does not exist yet, the user settings name is followed
+// through every symbolic link (see userDestination). A terminal destination that exists is another entry, because
+// the lookup that found the writer's entry missing would otherwise have found it. A missing terminal destination
+// counts as user settings when its parent directory is parent, whatever either name is, and as another entry when
+// its parent is an established different directory. A user settings name that is not a link and whose own parent
+// directory does not exist is another entry. A destination that cannot be resolved as far as its parent, or a nil
+// parent, counts as user settings.
+func mayBeUserSettings(parent, current fs.FileInfo, userFile string) bool {
+	if current != nil {
+		return userAliasState(current, userFile)
+	}
+	if parent == nil {
+		return true
+	}
+	userParent, state := userDestination(userFile)
+	switch state {
+	case destinationExists, destinationWithoutParent:
+		return false
+	case destinationUnknown:
+		return true
+	}
+	return sameFile(parent, userParent)
+}
+
+// editTargetMayBeUserSettings is mayBeUserSettings for the file an edit attempt of the settings replacement opened
+// (info), or, when info is nil, for the entry the replacement creates in the directory part of file exactly as
+// written ("." when empty), which the kernel resolves without ".." being cleaned away, as the replacement does. A
+// directory part that cannot be looked up counts as user settings.
+func editTargetMayBeUserSettings(file string, info fs.FileInfo, userFile string) bool {
+	if info != nil {
+		return mayBeUserSettings(nil, info, userFile)
+	}
+	dir, _ := filepath.Split(file)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := os.Stat(dir)
+	if err != nil {
+		return true
+	}
+	return mayBeUserSettings(parent, nil, userFile)
+}
+
+type destinationState int
+
+const (
+	destinationMissing destinationState = iota
+	destinationExists
+	destinationWithoutParent
+	destinationUnknown
+)
+
+// userDestination follows userFile through symbolic links, at most 40 of them, to the entry it designates. A
+// relative link target is joined to the directory part of the link's own path without cleaning, so the kernel
+// resolves every "..". The result is destinationExists when that entry exists, destinationMissing with the parent
+// directory's info when only the entry is missing, destinationWithoutParent when userFile itself is
+// not a link and its parent directory does not exist either, and destinationUnknown for a link whose destination
+// cannot be resolved as far as its parent directory, any other lookup failure, or too many links. A missing path
+// component and a component that is not a directory both count as not existing.
+func userDestination(userFile string) (fs.FileInfo, destinationState) {
+	absent := func(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) }
+	name := userFile
+	for hops := range 41 {
+		info, err := os.Lstat(name)
+		switch {
+		case err == nil && info.Mode()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(name)
+			if err != nil {
+				return nil, destinationUnknown
+			}
+			if !filepath.IsAbs(target) {
+				dir, _ := filepath.Split(name)
+				target = dir + target
+			}
+			name = target
+			continue
+		case err == nil:
+			return nil, destinationExists
+		case !absent(err):
+			return nil, destinationUnknown
+		}
+		dir, _ := filepath.Split(name)
+		if dir == "" {
+			dir = "."
+		}
+		parent, err := os.Stat(dir)
+		switch {
+		case err == nil:
+			return parent, destinationMissing
+		case absent(err) && hops == 0:
+			return nil, destinationWithoutParent
+		}
+		return nil, destinationUnknown
+	}
+	return nil, destinationUnknown
+}
+
 // SyncMode migrates eligible settings and verifies a mode change against the supplied health observations.
 // The port has no remote-control compatibility listener, so it never switches a project between the gateway URL
 // and the compatibility URL (the source's lib/commands.js:1226-1253): it runs the automatic legacy migration and
-// reports the observed mode unchanged. Requiring the "compat" mode is an error.
+// reports the observed mode unchanged. Requiring the "compat" mode is an error. With a relative gateway home, a
+// migration write that would add the readiness hook returns an error and is not made.
 func (s Store) SyncMode(health *Health, required string) (ModeResult, error) {
 	var compat Health
 	if health != nil {
@@ -790,7 +895,8 @@ func (s Store) SyncMode(health *Health, required string) (ModeResult, error) {
 // It is the automatic migration: shared settings wired to the compatibility URL are left untouched,
 // and no edit is made if moving entries would change the effective base URL or if source and destination alias.
 // Migration executes as two separate single-file atomic replacements (copy to local, then delete from shared),
-// not a two-file transaction.
+// not a two-file transaction. With a relative gateway home, a write that would add the readiness hook returns an
+// error and is not made.
 func (s Store) MigrateLegacy() (bool, error) {
 	return s.migrateLegacy(false)
 }
@@ -1145,7 +1251,8 @@ func removeEnvKeys(doc *document, keys []string) error {
 
 // CleanLegacyEnv migrates legacy wiring and removes the stale compact-window key from gateway settings.
 // When automatic migration declines to edit in order to preserve the effective endpoint or avoid an alias,
-// CleanLegacyEnv stops without modifying any settings file in that run.
+// CleanLegacyEnv stops without modifying any settings file in that run. With a relative gateway home, a write that
+// would add the readiness hook returns an error and is not made.
 func (s Store) CleanLegacyEnv() error {
 	_, declined, err := s.migrateLegacyStatus(false)
 	if err != nil || declined {
@@ -1196,7 +1303,9 @@ func (s Store) RetireModeConfig() bool {
 	return err == nil && syscall.Unlink(file) == nil
 }
 
-// SyncReadinessHooks edits only the owned hook entries in the supplied settings document.
+// SyncReadinessHooks edits only the owned hook entries in the supplied settings document. An emitted hook names the
+// absolute gateway binary with the readiness-gate argument; when enabled would emit one and the gateway home is
+// relative, it returns an error and no document. Removing owned hooks does not need an absolute gateway home.
 func (s Store) SyncReadinessHooks(document []byte, enabled bool) ([]byte, error) {
 	forms, err := s.hookForms()
 	if err != nil {
@@ -1229,7 +1338,8 @@ func (s Store) ReadinessHookPresent(document []byte) bool {
 	return err == nil && forms.present(doc.root)
 }
 
-// MigrateReadinessHooks updates registered settings and existing wired user settings.
+// MigrateReadinessHooks updates registered settings and existing wired user settings. With a relative gateway home,
+// the first file that would receive the readiness hook makes it return an error before that file is written.
 func (s Store) MigrateReadinessHooks() error {
 	wirings, _, err := s.report(false)
 	if err != nil {
@@ -1383,7 +1493,38 @@ func windowSkipReason(current jsonx.WireValue) string {
 	return "autoCompactWindow is not gateway-owned"
 }
 
-// SyncWindow updates only a missing or previously owned cap. Nil next selects the full window.
+// SyncWindow updates only a missing or previously owned cap in each of files, in input order. Nil next selects the
+// full window. Each file ends in exactly one of these ways:
+//   - Skipped at the initial read: a file that cannot be read or parsed (other than for exceeding the size bound),
+//     or that holds a cap matching neither owned nor next, is reported as a Skipped entry and the next file is
+//     processed.
+//   - Already satisfied: a file whose cap already is next, or that has none when next is nil, is left alone after its
+//     gateway keys are checked for duplicates and is reported neither as changed nor as skipped.
+//   - Refused: a file that may be the user settings file, or whose cap stopped matching owned or next before the
+//     write, is reported as a Skipped entry, left as it is, and the next file is processed.
+//   - An error: an oversized file or duplicated gateway keys at the initial read, or any failure of the replacement
+//     (including a readiness hook that cannot be written and a refusal joined with a failure to remove the staged
+//     file), ends the call with that error and the changes made so far.
+//   - Changed: the file is written and listed in Changed.
+//
+// A cap is never written to user settings as far as the kernel's lookups and file identities show. Whether a file may
+// be the user settings file is decided on every edit attempt from the file the replacement opened, and again at the
+// final check before every commit attempt, including a retry of the same staged rename, from the directory and file the
+// replacement verified there; each decision looks the user settings name up anew and follows it through every symbolic
+// link to its terminal destination. No two file names are ever compared. A file that exists is refused when it is the
+// same file (device and inode) as that destination, or when the destination's identity cannot be established (a lookup
+// failure other than not existing, or a destination that is not a regular file). A file to be created is written when
+// the destination exists, when the destination is missing in a directory established to be a different one from the
+// directory the file is created in, or when the user settings name is not a link and its own directory does not exist;
+// it is refused when the destination is missing in that same directory, or when the destination cannot be resolved as
+// far as its directory. The cost: while the user settings file, or the destination its name links to, does not exist
+// yet in some directory, SyncWindow creates no settings file in that directory and reports it as skipped, because no
+// lookup can tell which new name would become that file. The guarantee rests on the lookups and file identities the
+// kernel reports for the directories the writer holds: two mount views of one backing store that report different
+// identities, or a client whose cached lookup disagrees with its server, are outside it. It also ends at the final
+// check: a relink of the user settings name by another process after it is not detected, and no lock is taken. A file
+// left wired to the gateway also gets the readiness hook unless the document disables all hooks, so with a relative
+// gateway home such a write returns an error and leaves the file unchanged.
 func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 	var r Changes
 	for _, file := range files {
@@ -1406,9 +1547,28 @@ func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 		if !windowChanges(current, has, next) {
 			continue
 		}
+		userFile, err := s.settingsPath("user")
+		if err != nil {
+			return r, err
+		}
 		var skipped *Skipped
-		changed, err := s.writeSettings(file, func(doc *document) error {
+		refuse := func() error {
+			skipped = &Skipped{File: file, Reason: "may be the user settings file, which never receives autoCompactWindow"}
+			return errUnchanged
+		}
+		// Decided on every edit attempt from the file it opened, and again at the final check before every commit
+		// attempt from the target the replacement verified; the user settings name is looked up anew each time.
+		veto := func(parent fs.FileInfo, _ string, current fs.FileInfo) error {
+			if mayBeUserSettings(parent, current, userFile) {
+				return refuse()
+			}
+			return nil
+		}
+		changed, err := s.writeSettingsChecked(file, func(doc *document, info fs.FileInfo) error {
 			skipped = nil
+			if editTargetMayBeUserSettings(file, info, userFile) {
+				return refuse()
+			}
 			current, has := member(doc.root, "autoCompactWindow")
 			if has && !windowMatches(current, owned) && !windowMatches(current, next) {
 				skipped = &Skipped{File: file, Reason: windowSkipReason(current)}
@@ -1425,7 +1585,7 @@ func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 				return err
 			}
 			return doc.edit(e)
-		})
+		}, veto)
 		if err != nil {
 			return r, err
 		}

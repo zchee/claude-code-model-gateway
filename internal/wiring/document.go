@@ -179,7 +179,8 @@ var errUnchanged = errors.New("settings unchanged")
 const missingDocument = "{}"
 
 // testSeamInfo derives existence and identity when a caller overrides Store.Replace, whose signature carries
-// only bytes. Production writes take the atomicfile.ReplaceSettingsInfo path directly with no extra lookup.
+// only bytes. Production writes take the atomicfile.ReplaceSettingsInfo or atomicfile.ReplaceSettingsInfoChecked path
+// directly with no extra lookup.
 func testSeamInfo(file string, old []byte) (fs.FileInfo, bool, error) {
 	info, err := os.Stat(file)
 	if err == nil {
@@ -206,7 +207,12 @@ func testSeamInfo(file string, old []byte) (fs.FileInfo, bool, error) {
 // as the source writes settings, JSON.stringify(settings, null, 2) followed by one newline
 // (lib/settings-wiring.js:107-112). Production writes get existence directly from atomicfile.ReplaceSettingsInfo
 // on the same opened target that the replacement verifies before commit.
-func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) error) (bool, error) {
+//
+// A non-nil veto is passed to atomicfile.ReplaceSettingsInfoChecked, which calls it at the final check before
+// every commit attempt; it is not called when a test seam replaces the production replacement. errUnchanged, from
+// change or from veto, reports an unwritten file without error only when nothing else failed: joined with a
+// failure to remove the staged file, it is returned as an error.
+func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) error, veto func(fs.FileInfo, string, fs.FileInfo) error) (bool, error) {
 	apply := func(old []byte, info fs.FileInfo, existed bool) ([]byte, error) {
 		doc, err := parseDocument(old)
 		if err != nil {
@@ -232,8 +238,13 @@ func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) erro
 	var err error
 	if s.Replace == nil {
 		replaceFn := atomicfile.ReplaceSettingsInfo
-		if s.replaceSettingsInfo != nil {
+		switch {
+		case s.replaceSettingsInfo != nil:
 			replaceFn = s.replaceSettingsInfo
+		case veto != nil:
+			replaceFn = func(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
+				return atomicfile.ReplaceSettingsInfoChecked(path, edit, veto)
+			}
 		}
 		err = replaceFn(file, func(old []byte, info fs.FileInfo) ([]byte, error) {
 			return apply(old, info, info != nil)
@@ -247,7 +258,8 @@ func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) erro
 			return apply(old, info, existed)
 		})
 	}
-	if errors.Is(err, errUnchanged) {
+	var cleanup *atomicfile.StageCleanupError
+	if errors.Is(err, errUnchanged) && !errors.As(err, &cleanup) {
 		return false, nil
 	}
 	return err == nil, err
@@ -266,6 +278,12 @@ func (s Store) writeSettings(file string, change func(*document) error) (bool, e
 }
 
 func (s Store) writeSettingsInfo(file string, change func(*document, fs.FileInfo) error) (bool, error) {
+	return s.writeSettingsChecked(file, change, nil)
+}
+
+// writeSettingsChecked is writeSettingsInfo with a veto for the final check before every commit attempt (see
+// replaceInfo).
+func (s Store) writeSettingsChecked(file string, change func(*document, fs.FileInfo) error, veto func(fs.FileInfo, string, fs.FileInfo) error) (bool, error) {
 	forms, err := s.hookForms()
 	if err != nil {
 		return false, err
@@ -282,7 +300,7 @@ func (s Store) writeSettingsInfo(file string, change func(*document, fs.FileInfo
 			return fmt.Errorf("%s: %w", file, err)
 		}
 		return doc.edit(edits...)
-	})
+	}, veto)
 }
 
 func decodeRawKey(raw []byte) (string, bool) {

@@ -35,7 +35,8 @@ type Pins struct {
 // Store resolves project and user settings without consulting the process environment.
 // Replace is a byte-only test seam: when non-nil, it wraps the settings replacement operation and
 // derives existence and file identity on its own. Production writes leave Replace nil and call
-// atomicfile.ReplaceSettingsInfo directly on the opened target.
+// atomicfile.ReplaceSettingsInfo, or atomicfile.ReplaceSettingsInfoChecked when a write vetoes at the final check,
+// directly on the opened target.
 type Store struct {
 	Paths               paths.Resolver
 	Project             string

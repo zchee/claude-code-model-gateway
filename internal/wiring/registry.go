@@ -323,7 +323,9 @@ func applyPins(doc *document, stale []Entry) error {
 	return doc.edit(edits...)
 }
 
-// SyncPins updates registered projects without replacing user-owned pins or choices.
+// SyncPins updates registered projects without replacing user-owned pins or choices. A file it writes stays wired
+// and so gets the readiness hook unless the document disables all hooks; with a relative gateway home such a write
+// returns an error and is not made.
 func (s Store) SyncPins() (Changes, error) {
 	wirings, pruned, err := s.report(false)
 	if err != nil {

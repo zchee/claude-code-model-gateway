@@ -86,6 +86,9 @@ type writer struct {
 	// stage is the opened staging subdirectory of a [PrivateStaging] write; nil stages beside
 	// the destination.
 	stage *directory
+	// settingsVeto, when set, ends the final check of a settings replacement; see
+	// [ReplaceSettingsInfoChecked].
+	settingsVeto func(parent fs.FileInfo, leaf string, current fs.FileInfo) error
 }
 
 // StagingDirName names the private subdirectory, inside a destination's directory, in which a
@@ -141,4 +144,18 @@ func ReplaceSettings(path string, edit func([]byte) ([]byte, error)) error {
 // and passes the file's [fs.FileInfo] from the opened target, or nil when the file did not exist.
 func ReplaceSettingsInfo(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
 	return newWriter().replaceSettingsInfo(path, edit, nil)
+}
+
+// ReplaceSettingsInfoChecked behaves like [ReplaceSettingsInfo] and also calls veto at the end of the
+// final check made before every commit attempt, including each retry of the same staged rename,
+// and of the final verification made when an edit changes nothing, once that check has verified
+// the target. veto receives the [fs.FileInfo] of the directory the
+// replacement holds, the resolved leaf name in it, and the [fs.FileInfo] of the file now at that
+// name, or nil when there is none. A non-nil result ends the replacement without publishing: any
+// staged file is removed and the result is returned, joined with a [StageCleanupError] when that
+// removal fails. A nil veto behaves exactly as [ReplaceSettingsInfo].
+func ReplaceSettingsInfoChecked(path string, edit func([]byte, fs.FileInfo) ([]byte, error), veto func(parent fs.FileInfo, leaf string, current fs.FileInfo) error) error {
+	w := newWriter()
+	w.settingsVeto = veto
+	return w.replaceSettingsInfo(path, edit, nil)
 }

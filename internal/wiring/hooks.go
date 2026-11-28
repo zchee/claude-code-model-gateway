@@ -32,8 +32,15 @@ const readinessArg = "readiness-gate"
 
 // hookForms holds the two spellings of the gateway's readiness hook: the stable binary with separate arguments,
 // which is written, and the Node launcher command string an earlier install wrote, which is still recognized.
-type hookForms struct{ bin, legacy string }
+// noEmit, when set, is why bin cannot be written: a hook names the binary absolutely, so a relative gateway home
+// is recognized and removed as spelled but never emitted.
+type hookForms struct {
+	bin, legacy string
+	noEmit      error
+}
 
+// hookForms derives both spellings from the gateway home. A relative home is kept as it is, never resolved
+// against the working directory, and marks the forms as not emittable.
 func (s Store) hookForms() (hookForms, error) {
 	home, err := s.Paths.GatewayHome()
 	if err != nil {
@@ -42,10 +49,14 @@ func (s Store) hookForms() (hookForms, error) {
 	if !utf8.ValidString(home) {
 		return hookForms{}, fmt.Errorf("gateway home %q is not valid UTF-8", home)
 	}
-	return hookForms{
+	forms := hookForms{
 		bin:    filepath.Join(home, "bin", "model-gateway"),
 		legacy: `node "` + filepath.Join(home, "model-gateway.js") + `" ` + readinessArg,
-	}, nil
+	}
+	if !filepath.IsAbs(forms.bin) {
+		forms.noEmit = fmt.Errorf("gateway home %q is not absolute; the readiness hook must name the absolute gateway binary", home)
+	}
+	return forms, nil
 }
 
 // owned reports whether a hook is the gateway's readiness gate. The command-string form is owned only without an
@@ -97,10 +108,15 @@ func sameValue(a, b jsonx.WireValue) bool {
 
 // sync returns the edits that remove every owned readiness hook from both events and, when enabled and hooks
 // are not disabled, append one fresh group per event (lib/readiness-hooks.js:13-46). An event whose last group
-// already is the fresh group keeps it, which yields the same document without rewriting its bytes.
+// already is the fresh group keeps it, which yields the same document without rewriting its bytes. When a hook
+// would be emitted and the forms cannot be emitted, sync returns that error and no edit; removal alone never
+// fails for that reason.
 func (h hookForms) sync(root jsonx.WireValue, enabled bool) ([]jsonx.Edit, error) {
 	if disabled, ok := member(root, "disableAllHooks"); ok && disabled.Kind == 't' {
 		enabled = false
+	}
+	if enabled && h.noEmit != nil {
+		return nil, h.noEmit
 	}
 	hooks, present := member(root, "hooks")
 	if hooks.Kind != '{' {
