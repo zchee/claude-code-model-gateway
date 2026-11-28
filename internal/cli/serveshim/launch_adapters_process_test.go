@@ -726,9 +726,11 @@ func ladTReadVersionCases(t *testing.T) {
 		spec   ladTRowSpec
 		// want is the exact standard output of a call that must succeed.
 		want []byte
-		// wantErr marks a call that must fail; ctxEnd, when set, is "canceled" or "deadline": how the caller's
-		// context must have ended when the call returned and the context error the failure must match. status marks
-		// the row whose failure must name the stand-in's exit status.
+		// wantErr marks a call that must fail; ctxEnd, when set, is "canceled" or "deadline": the context error the
+		// failure must match and how the caller's context ended. A cancelled context must have ended by the time the
+		// call returned; for a deadline the call must have returned at or after it, since a correct call can see the
+		// deadline pass on the clock before the context's own timer has run. status marks the row whose failure must
+		// name the stand-in's exit status.
 		wantErr bool
 		ctxEnd  string
 		status  bool
@@ -831,8 +833,11 @@ func ladTReadVersionCases(t *testing.T) {
 					t.Errorf("readVersion error %q does not name the exit status %d", res.Err, status)
 				}
 			}
-			if tt.ctxEnd != "" && res.CtxEnd != tt.ctxEnd {
-				t.Errorf("when readVersion returned, the caller's context had ended as %q, want %q", res.CtxEnd, tt.ctxEnd)
+			switch {
+			case tt.ctxEnd == "canceled" && res.CtxEnd != "canceled":
+				t.Errorf("when readVersion returned, the caller's context had ended as %q, want %q", res.CtxEnd, "canceled")
+			case tt.ctxEnd == "deadline" && res.SinceEndNS < 0:
+				t.Errorf("readVersion returned %v before the caller's deadline", -time.Duration(res.SinceEndNS))
 			}
 			if res.Children != "none" {
 				t.Errorf("as readVersion returned, its command was %q: it was not ended and reaped", res.Children)
