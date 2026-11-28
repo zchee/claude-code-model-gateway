@@ -29,8 +29,8 @@ import (
 // BodyLimit is the largest request body, inclusive, the relay buffers for the worker (lib/commands.js:2302).
 const BodyLimit = 64 << 20
 
-// OversizeGrace bounds how long the relay keeps reading an oversized upload after its 413 head was flushed
-// (lib/commands.js:2289).
+// OversizeGrace bounds how long the relay keeps reading an oversized upload, counted from the overflow, when the byte
+// past BodyLimit has been read, so that the 413's flush spends the same grace (lib/commands.js:2289).
 const OversizeGrace = 250 * time.Millisecond
 
 // Lost describes a request a worker generation took and never answered.

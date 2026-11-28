@@ -133,22 +133,31 @@ func writeUnreadable(ctx context.Context, w http.ResponseWriter) {
 // longer than OversizeGrace: an upload that ends within the grace finishes the 413 normally, and one that is still
 // running when it ends breaks the connection by http.ErrAbortHandler, without any linger of its own.
 //
-// The grace is a read deadline on the client connection, set through http.ResponseController, and the drain reads in
-// this goroutine, so no read of the body is in progress once the handler ends: the public listener forbids reading the
-// body after that. A response that cannot carry a read deadline gets the flushed 413 and the abort at once, since its
-// drain could neither be bounded nor be joined.
+// The grace is one absolute deadline, taken at the overflow, when the byte past the bound has been read, and before
+// the head is written, as the source arms its timer before it writes the head. It bounds the writing and flushing of
+// the head (flushBy) and then the drain, as a read deadline on the client connection set through
+// http.ResponseController, so that a client that does not read cannot shift the grace or hold the drain past it. A
+// flush operation that fails, by the deadline, by a deadline that cannot be set or removed, or because the response
+// cannot flush at all, breaks the connection at once: nothing is read and nothing is reported after it. The drain
+// reads in this goroutine, so no read of the body is in progress once the handler ends: the public listener forbids
+// reading the body after that. A response that cannot carry a read deadline gets the flushed 413 and the abort at
+// once, since its drain could neither be bounded nor be joined. A drain that reaches the body's framed end is reported
+// to the response (drainEnded), so that the connection is closed without lingering.
 func refuseOversize(w http.ResponseWriter, r *http.Request) {
+	deadline := time.Now().Add(OversizeGrace)
 	h := w.Header()
 	h.Set("Connection", "close")
 	h.Set("Content-Length", "0")
 	h.Set("X-Should-Retry", "false")
-	w.WriteHeader(http.StatusRequestEntityTooLarge)
 	rc := http.NewResponseController(w)
-	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		// The head did not reach the client; there is nothing left to read the upload for.
+	if err := flushBy(w, deadline, func() error {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return flushOutermost(w)
+	}); err != nil {
+		// The flush operation failed, whether or not the head reached the client; the upload is not read for it.
 		panic(http.ErrAbortHandler)
 	}
-	if err := rc.SetReadDeadline(time.Now().Add(OversizeGrace)); err != nil {
+	if err := rc.SetReadDeadline(deadline); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 	buf := make([]byte, copyBuffer)
@@ -158,10 +167,96 @@ func refuseOversize(w http.ResponseWriter, r *http.Request) {
 			// The grace no longer applies once the upload has ended; a deadline left armed would cut what the
 			// listener still does on this connection.
 			_ = rc.SetReadDeadline(time.Time{})
+			drainEnded(w)
 			return
 		}
 		if err != nil {
 			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// errNoFlush is the failure of a flush operation on a response that has no flush method at all.
+var errNoFlush = errors.New("model-gateway: the response cannot flush")
+
+// flushBy runs op, which writes the response head through w and flushes it, with the socket writes op causes bounded
+// by deadline. A writer in w's chain that offers a bounded operation (the public listener's response) runs op under
+// its own bound, which covers every write of its connection while op runs. Otherwise a write deadline setter is looked
+// for by its method, as http.ResponseController looks for it: one that is found must accept the deadline, and any
+// error it returns, http.ErrNotSupported included, is returned without running op; the deadline it installed is
+// removed once op has ended, also when op panics, and a failure to remove it is returned when op succeeded. A chain
+// without any setter runs op unbounded.
+func flushBy(w http.ResponseWriter, deadline time.Time, op func() error) (err error) {
+	if b, ok := capability[interface {
+		FlushBy(time.Time, func() error) error
+	}](w); ok {
+		return b.FlushBy(deadline, op)
+	}
+	setter, ok := capability[interface{ SetWriteDeadline(time.Time) error }](w)
+	if !ok {
+		return op()
+	}
+	if serr := setter.SetWriteDeadline(deadline); serr != nil {
+		return serr
+	}
+	// The removal is deferred, so that op's panic, which a recovering middleware may outlive, leaves no bound behind
+	// either; op's error or panic stands, and the removal's error is returned only when op succeeded.
+	defer func() {
+		if cerr := setter.SetWriteDeadline(time.Time{}); err == nil {
+			err = cerr
+		}
+	}()
+	return op()
+}
+
+// capability returns the outermost writer of w's chain, w included, that implements T, following Unwrap as
+// http.ResponseController does, and false when none does.
+func capability[T any](w http.ResponseWriter) (T, bool) {
+	for {
+		if t, ok := w.(T); ok {
+			return t, true
+		}
+		inner, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			var none T
+			return none, false
+		}
+		w = inner.Unwrap()
+	}
+}
+
+// flushOutermost flushes the outermost writer of w's chain that can flush, as http.ResponseController's Flush does, and
+// returns its error; a chain in which no writer can flush returns errNoFlush, so that no flush is taken for done.
+func flushOutermost(w http.ResponseWriter) error {
+	for {
+		switch t := w.(type) {
+		case interface{ FlushError() error }:
+			return t.FlushError()
+		case http.Flusher:
+			t.Flush()
+			return nil
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return errNoFlush
+		}
+	}
+}
+
+// drainEnded tells the response, or a response it wraps, that the refused upload was read to its framed end within the
+// grace, as http.ResponseController finds the capabilities it uses; a response without the capability is told nothing.
+// The request's own bytes have then all been read, and no further teardown read is started for bytes the client sent
+// after them; the departure watch's existing peek may already hold one of them.
+func drainEnded(w http.ResponseWriter) {
+	for {
+		switch t := w.(type) {
+		case interface{ OversizeDrainEnded() }:
+			t.OversizeDrainEnded()
+			return
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return
 		}
 	}
 }

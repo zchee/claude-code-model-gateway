@@ -80,6 +80,7 @@ const (
 var (
 	errHeadTooLarge     = errors.New("model-gateway: request head too large")
 	errMalformedTrailer = errors.New("model-gateway: malformed request trailer")
+	errBoundActive      = errors.New("model-gateway: a bounded flush is already in progress")
 )
 
 type server struct {
@@ -243,6 +244,9 @@ type conn struct {
 	bw     *bufio.Writer
 	// answered records, under wmu, that the response head is out; a 100 Continue after it would be out of order.
 	answered bool
+	// bounded and bound record, under wmu, the write deadline of the bounded flush in progress (response.FlushBy).
+	bounded bool
+	bound   time.Time
 
 	// Guarded by srv.mu.
 	active bool
@@ -332,7 +336,11 @@ func (c *conn) awaitHead(first bool) bool {
 }
 
 // serveOne reads, dispatches and completes one request. It reports whether the connection can carry another one and,
-// when it cannot, whether a complete closing response head was written, after which the connection lingers.
+// when it cannot, whether it lingers. For dispatched requests, only a closing response that was completed after the
+// handler returned normally, on a connection still usable, without a half-close, a departure or a write failure,
+// lingers, and not even that one when the handler reported an oversized upload it read to its framed end
+// (OversizeDrainEnded): that connection is closed at once. A parser refusal of a complete head lingers once it was
+// written successfully, without any handler running.
 func (c *conn) serveOne() (keep, linger bool) {
 	_ = c.rwc.SetReadDeadline(time.Now().Add(headTimeout))
 	c.budget.remain, c.budget.ended, c.budget.exhausted = max(maxHeadBytes-int64(c.br.Buffered()), 0), false, false
@@ -345,7 +353,8 @@ func (c *conn) serveOne() (keep, linger bool) {
 	}
 	if parsed == nil {
 		// A head the stream cut off is not refused, whatever its partial last line looks like: the client never
-		// finished it, so the connection closes without response bytes.
+		// finished it, so the connection closes without response bytes. A complete head that cannot be parsed or
+		// framed gets its refusal, and the connection lingers after it when the refusal was written.
 		return false, status != 0 && !ended && c.writeRefusal(status)
 	}
 	_ = c.rwc.SetReadDeadline(time.Time{})
@@ -390,7 +399,10 @@ func (c *conn) serveOne() (keep, linger bool) {
 	case w.failed != nil:
 		return false, false
 	case w.close || c.srv.isStopping():
-		return false, w.closing
+		// An oversized upload that the relay read to its framed end is closed at once, as the source ends the 413
+		// when the upload ends; bytes the client sent after that end are not read away. Every other closing
+		// response lingers after its head.
+		return false, w.closing && (!w.drainEnded || !body.done.Load())
 	}
 	// A head sent before the body ended says Connection: close, so a response that kept the connection followed a
 	// body read to its end.
@@ -615,9 +627,20 @@ func (c *conn) writeContinue() error {
 	if c.answered {
 		return nil
 	}
-	// The response that follows is written without a deadline, so this one is cleared again.
-	_ = c.rwc.SetWriteDeadline(time.Now().Add(closingWriteTimeout))
-	defer func() { _ = c.rwc.SetWriteDeadline(time.Time{}) }()
+	// The response that follows is written without a deadline of this write's own, so the one in force before it, a
+	// bounded flush's or none, is restored; a bounded flush's earlier deadline also bounds this write.
+	limit := time.Now().Add(closingWriteTimeout)
+	if c.bounded && c.bound.Before(limit) {
+		limit = c.bound
+	}
+	_ = c.rwc.SetWriteDeadline(limit)
+	defer func() {
+		restore := time.Time{}
+		if c.bounded {
+			restore = c.bound
+		}
+		_ = c.rwc.SetWriteDeadline(restore)
+	}()
 	if _, err := c.bw.WriteString("HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
 		return err
 	}
@@ -856,7 +879,14 @@ func (b *requestBody) read(p []byte) (int, error) {
 	if b.chunked {
 		n, err = b.reader.Read(p)
 		if errors.Is(err, io.EOF) {
-			err = b.readTrailer()
+			if n > 0 {
+				// The payload bytes reach the handler before anything waits for the trailer section, so that a
+				// handler that judges them, the relay's size bound among others, does so first. The decoder's end
+				// is sticky: the next read finds it again and reads the trailer then.
+				err = nil
+			} else {
+				err = b.readTrailer()
+			}
 		}
 	} else {
 		if int64(len(p)) > b.remain {
@@ -1000,6 +1030,9 @@ type response struct {
 	closing  bool // The head carried Connection: close.
 	failed   error
 	finished bool
+	// drainEnded records that the handler reported an oversized upload read to its framed end (OversizeDrainEnded).
+	// Like status, it is set by the handler's goroutine and read after the handler returned.
+	drainEnded bool
 }
 
 func (w *response) Header() http.Header { return w.header }
@@ -1137,17 +1170,71 @@ func (w *response) Write(p []byte) (int, error) {
 // and a later read fails with the same error. Once the body has been read to its end the call has no effect.
 func (w *response) SetReadDeadline(d time.Time) error { return w.body.setDeadline(d) }
 
-// Flush sends the response head and the buffered body bytes to the client.
-func (w *response) Flush() {
+// FlushBy runs op, the handler's own writing of the response head and its flush through the outermost writer that
+// wraps this response, with every socket write of the connection bounded by deadline while op runs: the deadline is
+// installed on the socket before op and removed after it, both under c.wmu, which is not held while op runs. Only the
+// response writes to the socket during a request, and an interim 100 Continue keeps the earlier deadline and restores
+// it, so no write that op causes escapes the bound and the bound outlives no write of op. A bounded flush already in
+// progress, a nested one included, is refused before op runs, as is a response that has failed. It returns op's error,
+// or else the response's first recorded failure: a write the deadline ends, and a deadline that could not be installed
+// or removed, fail the response, so that its connection is not reused.
+func (w *response) FlushBy(deadline time.Time, op func() error) (err error) {
+	c := w.c
+	c.wmu.Lock()
+	switch {
+	case w.failed != nil:
+		c.wmu.Unlock()
+		return w.failed
+	case c.bounded:
+		c.wmu.Unlock()
+		return errBoundActive
+	}
+	if err := c.rwc.SetWriteDeadline(deadline); err != nil {
+		w.fail(err)
+		c.wmu.Unlock()
+		return err
+	}
+	c.bounded, c.bound = true, deadline
+	c.wmu.Unlock()
+	defer func() {
+		c.wmu.Lock()
+		defer c.wmu.Unlock()
+		c.bounded, c.bound = false, time.Time{}
+		if cerr := c.rwc.SetWriteDeadline(time.Time{}); cerr != nil {
+			w.fail(cerr)
+		}
+		if err == nil {
+			err = w.failed
+		}
+	}()
+	return op()
+}
+
+// OversizeDrainEnded records that the handler refused an oversized upload and then read it to its framed end within
+// its grace: the connection, which the refusal closes, is closed without a linger once the response is complete.
+func (w *response) OversizeDrainEnded() { w.drainEnded = true }
+
+// FlushError sends the response head and the buffered body bytes to the client, and returns the write failure the
+// response has recorded, this flush's or an earlier one's, so that http.ResponseController's Flush reports it.
+func (w *response) FlushError() error {
 	w.c.wmu.Lock()
 	defer w.c.wmu.Unlock()
+	return w.flushLocked()
+}
+
+// Flush is FlushError for callers that assert http.Flusher.
+func (w *response) Flush() { _ = w.FlushError() }
+
+// flushLocked sends the head and the buffered bytes and returns the recorded write failure, the first one; the caller
+// holds c.wmu.
+func (w *response) flushLocked() error {
 	w.sendHead()
-	if w.failed != nil {
-		return
+	if w.failed == nil {
+		if err := w.c.bw.Flush(); err != nil {
+			w.fail(err)
+		}
 	}
-	if err := w.c.bw.Flush(); err != nil {
-		w.fail(err)
-	}
+	return w.failed
 }
 
 // finish completes a response whose handler returned normally.
