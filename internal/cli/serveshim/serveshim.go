@@ -31,6 +31,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
@@ -56,9 +57,12 @@ type Options struct {
 // on Stdout and starts the worker with the report and liveness pipes and the listener and drain channel it reserved
 // for the worker's generation; the relay reaches the worker only through that listener. SIGTERM, SIGINT and, under the test guard,
 // the fixture channel's shutdown message stop it in order: the stop is recorded, the worker is disconnected and
-// awaited, then the listener closes (lib/commands.js:2547-2575,2895-2905). Run returns nil after an orderly stop and an
-// error when the supervisor stops with exit status 1. It prints only non-fatal diagnostics on Stderr; the caller
-// reports the returned error.
+// awaited, then the listener closes (lib/commands.js:2547-2575,2895-2905). The supervisor answers its identity proof
+// and an authenticated stop on the public listener itself; such a stop is the same ordered stop, and the listener
+// closes only once the stop's answer was written or failed. Every reason to stop competes for one decision: the
+// first claim decides the records and the exit status, and a failure that lost is printed once. Run returns nil after
+// an orderly stop and an error when the supervisor stops with exit status 1. It prints only non-fatal diagnostics on
+// Stderr; the caller reports the returned error.
 func Run(ctx context.Context, opts Options) error {
 	env := newEnvironment(opts.Environment)
 	stdout, stderr := writerOr(opts.Stdout), writerOr(opts.Stderr)
@@ -94,12 +98,21 @@ func Run(ctx context.Context, opts Options) error {
 	if workerPort != 0 && workerPort == publicPort {
 		return samePortError(workerPort)
 	}
+	// The one startup generation, for the supervisor's pid record and its identity proofs, is chosen and validated
+	// before anything is bound or published.
+	startupGeneration, err := startupGenerationOf(env)
+	if err != nil {
+		return err
+	}
 
 	s := &shim{
 		lifetime: context.WithoutCancel(ctx), env: env, state: state, executable: executable, version: opts.Version, stderr: stderr,
 		pid: os.Getpid(), startedAt: isoNow(), files: lifecycle.Files{StateDir: state},
-		configuredPort: workerPort, fatal: make(chan error, 1),
+		configuredPort: workerPort, fatal: make(chan error, 1), startupGeneration: startupGeneration,
+		stopRequests: make(chan struct{}, 1),
 	}
+	// The stop notice exists before the first task, so that every launch prepares under it.
+	s.preparation()
 	s.files.Record("supervisor-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt})
 	exitCode := 1
 	defer func() {
@@ -129,6 +142,14 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	// The control routes are answered by the supervisor itself, outermost; every other request reaches the relay.
+	gateway, err := supervisor.NewGateway(supervisor.Options{
+		PublicPort: bound, Token: token, Relay: handler, Stop: s.requestStop, StopAcknowledged: s.acknowledgeStop,
+		StartupGeneration: s.startupGeneration, SignIdentity: controlauth.SignSupervisorIdentity,
+	})
+	if err != nil {
+		return err
+	}
 	if err := s.publishSelf(ctx, bound); err != nil {
 		// A supervisor that cannot publish its own record does not serve untracked.
 		return fmt.Errorf("model-gateway: shim supervisor could not publish its pid record: %w", err)
@@ -138,7 +159,7 @@ func Run(ctx context.Context, opts Options) error {
 	defer stopServe()
 	served := make(chan error, 1)
 	go func() {
-		err := supervisor.Serve(serveCtx, listener, handler)
+		err := supervisor.Serve(serveCtx, listener, gateway)
 		if hook := hooksOf(s.lifetime).serveEnded; hook != nil {
 			hook(err)
 		}
@@ -148,51 +169,101 @@ func Run(ctx context.Context, opts Options) error {
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
 	s.tasks.Go(s.startWorker)
 
-	var stopErr error
-	signalName := ""
-	listenerDone := false
+	var sel selection
 	for waiting := true; waiting; {
+		if hook := hooksOf(s.lifetime).waiting; hook != nil {
+			hook()
+		}
 		select {
 		case <-ctx.Done():
-			waiting = false
+			sel, waiting = selection{kind: shutdownCancelled}, false
 		case sig := <-signals:
-			signalName, waiting = signalLabel(sig), false
+			sel, waiting = selection{kind: shutdownSignal, cause: signalLabel(sig)}, false
 		case stop := <-fixture.result:
 			if stop {
-				signalName, waiting = "fixture-shutdown", false
+				sel, waiting = selection{kind: shutdownSignal, cause: "fixture-shutdown"}, false
 			}
 		case err := <-served:
-			listenerDone = true
-			stopErr, waiting = listenerStopped(err), false
+			sel, waiting = selection{kind: shutdownListener, err: listenerStopped(err), listenerRead: true}, false
 		case err := <-s.fatal:
-			stopErr, waiting = err, false
+			sel, waiting = selection{kind: shutdownFatal, err: err}, false
+		case <-s.stopRequests:
+			sel, waiting = selection{kind: shutdownControl, cause: controlStopCause}, false
 		}
 	}
-	s.stop(signalName)
-	stopServe()
-	// A failure that was not the reason to stop is not returned; it is printed once so that it is not lost. The
-	// chosen stop path alone decides the exit status and the records.
-	if !listenerDone {
-		if err := <-served; err != nil {
-			s.warnFatal(listenerStopped(err))
-		}
+	if hook := hooksOf(s.lifetime).selected; hook != nil {
+		hook()
 	}
-	s.wait()
-	select {
-	case err := <-s.fatal:
-		s.warnFatal(err)
-	default:
-	}
-	if stopErr != nil {
-		return stopErr
+	if err := s.conclude(sel, served, stopServe); err != nil {
+		return err
 	}
 	exitCode = 0
 	return nil
 }
 
 // conclude claims the decision for sel, carries it out, tears the listener down and returns what Run returns.
+//
+// The decision is the first claim's, whichever reason Run took: a reason that lost is kept and printed once and decides
+// nothing. The listener's result is received exactly once, by the wait or here after the teardown, and a failure in it
+// that lost is printed once. A winning control stop's answer is awaited, without a timer of Run's own, before the
+// listener is torn down. Only the winner's error is returned.
 func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) error {
-	panic("not implemented")
+	d, won := s.claimShutdown(sel)
+	switch {
+	case !won && sel.err != nil:
+		// The reason Run took lost: it is kept and printed once and decides nothing.
+		if sel.listenerRead {
+			s.noteListener(sel.err, true)
+		} else {
+			s.mu.Lock()
+			s.keepLossLocked(sel.err)
+			s.mu.Unlock()
+		}
+		s.warnFatal(sel.err)
+	case !won && sel.listenerRead:
+		s.noteListener(nil, true)
+	}
+	s.finishStop()
+	if d.acknowledged != nil {
+		if hook := hooksOf(s.lifetime).awaitingAnswer; hook != nil {
+			hook()
+		}
+		<-d.acknowledged
+	}
+	stopServe()
+	if !sel.listenerRead {
+		// The one receive from served that the wait did not make, nil included.
+		var err error
+		if got := <-served; got != nil {
+			err = listenerStopped(got)
+		}
+		s.noteListener(err, true)
+		if err != nil {
+			s.warnFatal(err)
+		}
+	}
+	s.wait()
+	select {
+	case err := <-s.fatal:
+		s.mu.Lock()
+		s.keepLossLocked(err)
+		s.mu.Unlock()
+		s.warnFatal(err)
+	default:
+	}
+	return d.err
+}
+
+// startupGenerationOf returns the startup generation the environment supplies, or a fresh one, and refuses a supplied value that is not valid UTF-8.
+func startupGenerationOf(env environment) (string, error) {
+	g := env.startupGeneration()
+	if g == nil || *g == "" {
+		return newGeneration(), nil
+	}
+	if !utf8.ValidString(*g) {
+		return "", errors.New("model-gateway: MODEL_GATEWAY_STARTUP_GENERATION is not valid UTF-8")
+	}
+	return *g, nil
 }
 
 func samePortError(port int) error {

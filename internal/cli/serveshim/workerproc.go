@@ -105,6 +105,8 @@ type shim struct {
 	// a launch at a barrier of their own.
 	startCmd func(*exec.Cmd) error
 
+	// startupGeneration is the generation Run chooses once, before the bind, for the supervisor's record and proofs.
+	startupGeneration string
 	// shutdown is the winning shutdown decision, set with stopped in one critical section of mu, or nil.
 	shutdown *shutdownDecision
 	// losses are the failures printed by a task before any decision existed, moved to the decision by its claim; guarded by mu.
@@ -125,8 +127,9 @@ type workerProc struct {
 	report    *os.File
 	// ending is set once the supervisor observed the worker's exit and is about to end its generation.
 	ending atomic.Bool
+	// exited is closed once the exit watcher has finished acting on the exit.
 	exited chan struct{}
-	// liveOnce closes live once, from whichever of the stop, a failed drain acknowledgment or the exit comes first.
+	// liveOnce closes live once, for the one action that owns the worker's end.
 	liveOnce sync.Once
 	// drain is the generation's drain state; guarded by the shim's mu.
 	drain drainState
@@ -138,6 +141,108 @@ type workerProc struct {
 	waited chan struct{}
 	// terminated is closed once the action that owns this worker's end has finished it.
 	terminated chan struct{}
+	// sigMu serializes every signal to the worker with the start of its reap, so that no signal is sent once the reap
+	// has begun.
+	sigMu sync.Mutex
+	// reaping is set by the exit watcher, the worker's only reaper, before it reaps; guarded by sigMu.
+	reaping bool
+	// evidenceOnce captures the worker's identity evidence for its pid record once: the spawn captures it while the
+	// started child is still pinned, before its exit watcher exists, and every publication reads the same values.
+	evidenceOnce sync.Once
+	// image, birth and evidenceErr are that evidence, immutable once captured.
+	image       procinfo.Image
+	birth       time.Time
+	evidenceErr error
+}
+
+// workerEvidence returns w's identity evidence, the executable's image and the kernel's birth time of its process,
+// capturing it on the first call only. No later call inspects the process number again.
+func (s *shim) workerEvidence(w *workerProc) (procinfo.Image, time.Time, error) {
+	w.evidenceOnce.Do(func() { w.image, w.birth, w.evidenceErr = s.evidence(s.lifetime, w.pid, s.executable) })
+	return w.image, w.birth, w.evidenceErr
+}
+
+// errNotOwnChild is the result of observeExit when the kernel shows that the pid is no longer this process's child,
+// which disproves the supervisor's ownership of the number.
+var errNotOwnChild = errors.New("the process is not this supervisor's child")
+
+// reap is w's final reap, made only by its exit watcher, which is the only reaper of the worker. It observes the exit
+// without reaping it, then closes the signal gate under sigMu, and only then calls Wait, which returns at once for the
+// exited child: a signal either was sent before the gate closed, to a child whose unreaped exit still pins its pid, or
+// is never sent. No lock is held across a wait.
+//
+// An observation that fails is no proof of exit. When it shows that the pid is no longer this process's child, the
+// gate is closed at once, so the number is never signalled, and that is reported as its own failure. When the exit
+// cannot be observed while the child is still this process's, the failure is reported and the supervisor's ordered
+// stop is requested; the child stays unreaped and its gate open until the action that owns the worker's end has
+// finished its escalation, and only then is the gate closed and the child reaped.
+func (s *shim) reap(w *workerProc) error {
+	pid := w.cmd.Process.Pid
+	switch err := observeExit(pid); {
+	case err == nil:
+		w.closeSignals()
+	case errors.Is(err, errNotOwnChild):
+		// The gate closes first, before anything is reported, so that a termination under way sends nothing more to
+		// a number that is no longer this process's child.
+		w.closeSignals()
+		s.observationFailed(fmt.Errorf("model-gateway: the shim worker %d is no longer this supervisor's child, so it is not signalled: %w", pid, err))
+	default:
+		s.observationFailed(fmt.Errorf("model-gateway: could not observe the exit of the shim worker %d; the supervisor stops and ends it by escalation: %w", pid, err))
+		// The stop captures the worker, or a drain already owns its end: either owner escalates to SIGKILL, with each
+		// step bounded, and reports the end here. The child stays unreaped and signalable until then.
+		<-w.terminated
+		w.closeSignals()
+	}
+	return w.cmd.Wait()
+}
+
+// closeSignals closes w's signal gate under sigMu: no signal is sent to w after it returns.
+func (w *workerProc) closeSignals() {
+	w.sigMu.Lock()
+	w.reaping = true
+	w.sigMu.Unlock()
+}
+
+// observationFailed reports a failed observation of a worker's exit once and requests the supervisor's ordered stop:
+// before the stop it is handed to Run, which stops for it and returns it; once the stop is decided it is kept as a
+// loss and printed at once.
+func (s *shim) observationFailed(err error) {
+	s.mu.Lock()
+	if s.stopped {
+		s.keepLossLocked(err)
+		s.mu.Unlock()
+		s.warnFatal(err)
+		return
+	}
+	warn := s.failLocked(err)
+	s.mu.Unlock()
+	warn()
+}
+
+// signal sends sig to the worker under sigMu unless its reap has begun. A signal that fails is not retried: the
+// bounded wait that follows it decides what comes next.
+func (w *workerProc) signal(sig os.Signal) {
+	w.sigMu.Lock()
+	defer w.sigMu.Unlock()
+	if w.reaping {
+		return
+	}
+	_ = w.cmd.Process.Signal(sig)
+}
+
+// exitKnown reports whether the worker's exit is known: its Wait returned, its exit watcher finished, or its reap
+// has begun.
+func (w *workerProc) exitKnown() bool {
+	select {
+	case <-w.waited:
+		return true
+	case <-w.exited:
+		return true
+	default:
+	}
+	w.sigMu.Lock()
+	defer w.sigMu.Unlock()
+	return w.reaping
 }
 
 // drainState is what the supervisor decided about one generation's drain: whether its notice was validated, whether
@@ -148,10 +253,6 @@ type drainState struct {
 	armed                   uint64
 	timer                   *time.Timer
 }
-
-// disconnectLive closes the supervisor's end of the worker's liveness pipe, which the worker takes as its parent's
-// departure.
-func (w *workerProc) disconnectLive() { w.liveOnce.Do(func() { _ = w.live.Close() }) }
 
 // registry returns the supervisor's worker registry, creating it on first use.
 func (s *shim) registry() *workerlink.Registry {
@@ -256,12 +357,17 @@ func (s *shim) armDrainRecovery(w *workerProc) {
 		}
 		w.drain.expired = true
 		w.drain.timer = nil
+		// The expiry ends the worker only as the one owner of its end; an end another action claimed is left to it.
+		if !s.claimTerminationLocked(w, terminatorDrain) {
+			s.mu.Unlock()
+			return
+		}
 		s.tasks.Add(1)
 		s.mu.Unlock()
 		defer s.tasks.Done()
 		// The worker's stop is requested first (its liveness ended, then signals, each with a bounded wait for its exit);
 		// the line follows, so that a stderr that blocks cannot keep it running.
-		s.disconnect(w)
+		s.terminate(w)
 		s.logf("model-gateway: the shim worker did not announce the public drain within %v; requested its stop\n", drainRecoveryBound)
 	})
 }
@@ -294,26 +400,30 @@ func (s *shim) logf(format string, args ...any) {
 }
 
 // fail hands a fatal error to Run, which holds one. A failure that arrives while another one is pending is not the
-// one Run returns, so it is printed here as a warning instead of being lost. It is called from a task that Run awaits,
-// without mu held; a caller holding mu uses failLocked.
+// one Run returns, so it is kept once as a loss and printed here as a warning instead of being lost. It is called from
+// a task that Run awaits, without mu held; a caller holding mu uses failLocked.
 func (s *shim) fail(err error) {
 	select {
 	case s.fatal <- err:
 	default:
+		s.mu.Lock()
+		s.keepLossLocked(err)
+		s.mu.Unlock()
 		s.warnFatal(err)
 	}
 }
 
 // failLocked hands a fatal error to Run while mu is held and the supervisor is not stopped, so the hand-over is decided
 // before Run looks at the inbox for the last time. Nothing is written while mu is held: when another failure is
-// pending, the returned function prints err as a warning and the caller runs it after releasing mu. Run's final wait
-// covers that write.
+// pending, err is kept once as a loss and the returned function prints it as a warning, which the caller runs after
+// releasing mu. Run's final wait covers that write.
 func (s *shim) failLocked(err error) (warn func()) {
 	select {
 	case s.fatal <- err:
 		return func() {}
 	default:
 	}
+	s.keepLossLocked(err)
 	s.tasks.Add(1)
 	return func() {
 		defer s.tasks.Done()
@@ -371,24 +481,17 @@ func causeText(err error, prefix string) string {
 	return msg
 }
 
-// publishSelf writes the supervisor's own pid record before it reports ready.
+// publishSelf writes the supervisor's own pid record, with the startup generation Run chose, before it reports ready.
 func (s *shim) publishSelf(ctx context.Context, publicPort int) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	generation := ""
-	if g := s.env.startupGeneration(); g != nil {
-		generation = *g
-	}
-	if generation == "" {
-		generation = newGeneration()
-	}
 	image, birth, err := s.evidence(ctx, s.pid, exe)
 	if err != nil {
 		return err
 	}
-	return s.writeRecord("guardian", "supervisor", s.pid, strings.Join(os.Args, " "), generation, publicPort, image, birth)
+	return s.writeRecord("guardian", "supervisor", s.pid, strings.Join(os.Args, " "), s.startupGeneration, publicPort, image, birth)
 }
 
 // evidence identifies a process for its pid record: the executable's image and the kernel's birth time of pid.
@@ -483,14 +586,15 @@ func (s *shim) startWorker() {
 		s.files.Record("worker-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "child": map[string]any{"component": "worker", "pid": w.pid}})
 	}
 	if s.stopped {
-		// The start was under way when the stop came: the process exists, so it is disconnected and awaited.
+		// The start was admitted before the stop: the process exists, never becomes current or eligible, and is ended
+		// by the stop once shutdown-owned disconnects are released.
+		s.claimTerminationLocked(w, terminatorShutdown)
+		d := s.shutdown
 		s.tasks.Go(func() { s.awaitExit(w) })
-		s.tasks.Go(func() { s.disconnect(w) })
+		// Liveness first, then the report pipe, so that the worker sees its parent's end before its report could fail.
+		s.tasks.Go(func() { s.endShutdownOwned(w, d, true) })
 		s.mu.Unlock()
 		recordStart()
-		// Liveness first, so that the worker sees its parent's end before its report could fail.
-		w.disconnectLive()
-		_ = w.report.Close()
 		return
 	}
 	s.current = w
@@ -574,8 +678,9 @@ func (s *shim) spawn() (*workerProc, error) {
 		}
 	}()
 	transfer[1] = liveR
-	// The worker's lifetime is ended by the ordered stop, never by cancelling the command's context.
-	cmd := exec.CommandContext(s.lifetime, s.executable, "serve-worker")
+	// The worker's lifetime is ended by the ordered stop, never by cancelling the command's context: a context that
+	// cannot be cancelled gives os/exec no watcher of its own that could signal the worker.
+	cmd := exec.CommandContext(context.WithoutCancel(s.lifetime), s.executable, "serve-worker")
 	cmd.Env = s.env.workerEnvironment(int(res.Port()), generation)
 	cmd.Stdout, cmd.Stderr = log, log
 	// The child's ends become descriptors 3 to 6: the report writer, the liveness reader, the listener and the drain
@@ -587,7 +692,12 @@ func (s *shim) spawn() (*workerProc, error) {
 		return nil, err
 	}
 	ok = true
-	return &workerProc{cmd: cmd, pid: cmd.Process.Pid, generation: generation, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{})}, nil
+	w := &workerProc{cmd: cmd, pid: cmd.Process.Pid, generation: generation, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
+	// The child's identity evidence is captured now, while its pid is still pinned: nothing has reaped it, because its
+	// only reaper, the exit watcher, starts only once the spawn returned. A failed capture is kept: the worker's
+	// publications then fail with it, so it never becomes eligible, and nothing probes the number again.
+	_, _, _ = s.workerEvidence(w)
+	return w, nil
 }
 
 // startUnderFence starts cmd while it holds the state root's start fence, unless the supervisor is stopping or the
@@ -667,10 +777,11 @@ func (s *shim) isCurrent(w *workerProc) bool {
 }
 
 // publish writes w's pid record with port while w is still the current worker and, when eligible is set, then
-// publishes w's generation for relay. The identity evidence is gathered first, outside every lock. A generation that
-// was retired by a drain before this point stays out of relay: its late publication is refused and is no failure.
+// publishes w's generation for relay. The identity evidence is the one the spawn captured while the child was pinned,
+// read outside every lock; a capture that failed fails the publication. A generation that was retired by a drain
+// before this point stays out of relay: its late publication is refused and is no failure.
 func (s *shim) publish(w *workerProc, port int, eligible bool) error {
-	image, birth, err := s.evidence(s.lifetime, w.pid, s.executable)
+	image, birth, err := s.workerEvidence(w)
 	if err != nil {
 		if !s.isCurrent(w) {
 			return nil
@@ -681,6 +792,9 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 	defer s.publishMu.Unlock()
 	if !s.isCurrent(w) {
 		return nil
+	}
+	if hook := hooksOf(s.lifetime).recording; hook != nil {
+		hook(w.pid, port)
 	}
 	if err := s.writeRecord("shim", "worker", w.pid, s.executable+" serve-worker", w.generation, port, image, birth); err != nil {
 		return err
@@ -758,12 +872,27 @@ func (s *shim) reportExpired(epoch uint64) {
 // Until the supervisor acts on the exit it keeps the generation's listener, so no other program can take its port
 // meanwhile. Then the worker stops being current and its generation is ended, which withdraws its admission, ends the
 // relay's waits on it and releases its listener and drain channel, before the exit is journaled.
+//
+// The observation of the exit (waited) comes first and is distinct from the end of the watcher's work (exited). The
+// section that detaches the worker orders its exit against a stop's capture: a stop that captured the worker first
+// makes the exit record wait for the stop's records and keeps the worker's end; otherwise the watcher owns that end
+// and closes the worker's liveness itself.
 func (s *shim) awaitExit(w *workerProc) {
-	err := w.cmd.Wait()
+	if hook := hooksOf(s.lifetime).exitAwaiting; hook != nil {
+		hook(w.pid)
+	}
+	err := s.reap(w)
+	close(w.waited)
 	holdExitObservation(s.lifetime, w.pid)
 	w.ending.Store(true)
 	s.endDrainRecovery(w, false)
 	s.mu.Lock()
+	// Every journal barrier the exit record must follow is collected here and waited for after the unlock.
+	var before []<-chan struct{}
+	if d := s.shutdown; d != nil && d.worker == w {
+		before = append(before, d.journaled)
+	}
+	ownsLiveness := s.claimTerminationLocked(w, terminatorExit)
 	if s.current == w {
 		s.current = nil
 	}
@@ -771,6 +900,9 @@ func (s *shim) awaitExit(w *workerProc) {
 		s.eligible = nil
 	}
 	s.mu.Unlock()
+	if hook := hooksOf(s.lifetime).exitBarriers; hook != nil {
+		hook(w.pid, len(before))
+	}
 	if endErr := w.res.End(); endErr != nil {
 		s.logf("model-gateway: could not release the shim worker's listener: %v\n", endErr)
 	}
@@ -779,8 +911,14 @@ func (s *shim) awaitExit(w *workerProc) {
 	if w.startRecorded != nil {
 		<-w.startRecorded
 	}
+	for _, barrier := range before {
+		<-barrier
+	}
 	s.files.Record("worker-exit", fields)
-	w.disconnectLive()
+	if ownsLiveness {
+		s.closeLiveness(w)
+		close(w.terminated)
+	}
 	close(w.exited)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -843,9 +981,17 @@ func (s *shim) readDrain(w *workerProc) {
 			if w.ending.Load() {
 				return
 			}
+			// Only the one owner of the worker's end acts: a stop or another action that claimed it first ends it, and
+			// this answer then neither disconnects it nor reports a stop it did not request.
+			s.mu.Lock()
+			owned := !s.stopped && s.claimTerminationLocked(w, terminatorDrain)
+			s.mu.Unlock()
+			if !owned {
+				return
+			}
 			// The worker's stop is requested first (its liveness ended, then signals, each with a bounded wait for its
 			// exit); the line follows, so that a stderr that blocks cannot keep it running.
-			s.disconnect(w)
+			s.terminate(w)
 			s.logf("model-gateway: could not answer the shim worker's drain notice; requested its stop: %v\n", err)
 			return
 		}
@@ -853,18 +999,26 @@ func (s *shim) readDrain(w *workerProc) {
 }
 
 // disconnect stops one worker: it closes the worker's liveness pipe and waits for its exit, signalling it only if it
-// does not exit (lib/commands.js:2537-2575).
+// does not exit (lib/commands.js:2537-2575). Each wait ends once the exit was observed. An escalation is neither
+// announced nor sent once the exit is known, checked before the escalating hook and again, under the worker's signal
+// gate, before the signal, which the gate refuses once the exit watcher began to reap. Only the action that owns the
+// worker's end calls it, through terminate.
 func (s *shim) disconnect(w *workerProc) {
-	w.disconnectLive()
+	s.closeLiveness(w)
 	for _, sig := range []os.Signal{nil, syscall.SIGTERM, syscall.SIGKILL} {
-		if sig != nil {
+		// The wait may have timed out just as the exit became known; then no escalation follows, and the bounded wait
+		// below ends once the exit is observed.
+		if sig != nil && !w.exitKnown() {
 			if hook := hooksOf(s.lifetime).escalating; hook != nil {
 				hook(w.pid)
 			}
-			_ = w.cmd.Process.Signal(sig)
+			w.signal(sig)
 		}
 		timer := time.NewTimer(exitWait)
 		select {
+		case <-w.waited:
+			timer.Stop()
+			return
 		case <-w.exited:
 			timer.Stop()
 			return
@@ -900,7 +1054,7 @@ type testHooks struct {
 	acknowledging func()
 	// recording runs under publishMu, after the current-worker check, immediately before a worker's pid record is written.
 	recording func(pid, port int)
-	// exitAwaiting runs in the exit watcher immediately before it calls the worker's Wait.
+	// exitAwaiting runs in the exit watcher immediately before it waits for the worker's exit and reaps it.
 	exitAwaiting func(pid int)
 	// exitBarriers runs in the exit watcher once it has collected the barriers its exit record waits for, before it waits.
 	exitBarriers func(pid, count int)
@@ -956,58 +1110,20 @@ func exitStatus(state *os.ProcessState, err error) (any, any) {
 	return state.ExitCode(), nil
 }
 
-// stop records the request, withdraws the worker's admission, disconnects the worker and waits for it to exit,
-// signalling it only if it does not (lib/commands.js:2537-2575). A launch under way is not waited for: it starts no
-// process once the stop is recorded, and a process whose start was already under way is disconnected by the launch.
+// stop claims a signal stop, or a cancellation when signal is empty, and then runs finishStop. Run concludes through
+// conclude instead; stop is the same claim and completion for a caller that holds no selection of its own.
 func (s *shim) stop(signal string) {
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return
-	}
-	s.stopped = true
-	w := s.current
-	s.eligible = nil
-	// The inhibition withdraws the stopping worker's admission at once, before anything is journaled: from here on
-	// no new lease is given for it.
-	if w != nil && w.res != nil {
-		w.res.Retire()
-	}
-	for _, t := range []*time.Timer{s.respawn, s.reportTimer} {
-		if t != nil {
-			t.Stop()
-		}
-	}
-	s.reportTimer = nil
-	s.reportEpoch++
-	if w != nil {
-		w.drain.armed++
-		if w.drain.timer != nil {
-			w.drain.timer.Stop()
-			w.drain.timer = nil
-		}
-	}
-	s.mu.Unlock()
-	// A launch that is still preparing or waits for the start fence ends now.
-	s.cancelPreparation()
-	if hook := hooksOf(s.lifetime).stopInhibited; hook != nil {
-		hook()
-	}
-	// The stop is journaled after the current worker's start, whose line its launch writes after releasing the lock.
-	if w != nil && w.startRecorded != nil {
-		<-w.startRecorded
-	}
+	kind := shutdownCancelled
 	if signal != "" {
-		s.files.Record("supervisor-stop-requested", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "signal": signal})
-		if w != nil {
-			s.files.Record("worker-stop-requested", map[string]any{"component": "supervisor", "pid": s.pid, "child": map[string]any{"component": "worker", "pid": w.pid}, "signal": signal})
-		}
+		kind = shutdownSignal
 	}
-	if w == nil {
-		return
-	}
-	s.disconnect(w)
+	s.claimShutdown(selection{kind: kind, cause: signal})
+	s.finishStop()
 }
+
+// The package's own tests stop a supervisor they built without Run through stop; this reference keeps it in the
+// build that leaves those tests out.
+var _ = (*shim).stop
 
 // shutdownKind names what decided the supervisor's stop.
 type shutdownKind int
@@ -1063,6 +1179,10 @@ type shutdownDecision struct {
 	acknowledged chan struct{}
 	// ackOnce closes acknowledged at most once.
 	ackOnce sync.Once
+	// finishing reports that a caller of finishStop runs the completion; guarded by mu.
+	finishing bool
+	// completed is closed once the completion has returned.
+	completed chan struct{}
 }
 
 // controlStopCause is the journalled cause of a stop requested on the control route.
@@ -1083,33 +1203,201 @@ const (
 )
 
 // claimShutdown makes the selection the winning decision unless one exists, and returns the decision in force and whether this call made it.
+//
+// The winner's critical section freezes the cause, the error and the current worker, claims that worker's end unless
+// another action owns it, inhibits every later start, eligibility, lease and drain, stops the timers, and ends the stop
+// notice. Nothing in it writes a file or the journal.
 func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
-	panic("not implemented")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdown != nil {
+		return s.shutdown, false
+	}
+	d := &shutdownDecision{
+		kind: sel.kind, err: sel.err, cause: sel.cause, worker: s.current,
+		journaled: make(chan struct{}), released: make(chan struct{}), completed: make(chan struct{}),
+	}
+	if d.worker != nil {
+		d.ownsWorker = s.claimTerminationLocked(d.worker, terminatorShutdown)
+	}
+	if sel.listenerRead {
+		d.listenerRead, d.listenerErr = true, sel.err
+	}
+	if sel.kind == shutdownControl {
+		d.acknowledged = make(chan struct{})
+	}
+	d.losses, s.losses = s.losses, nil
+	s.shutdown, s.stopped = d, true
+	s.eligible = nil
+	// The inhibition withdraws the stopping worker's admission at once, before anything is journaled: from here on
+	// no new lease is given for it.
+	if w := d.worker; w != nil && w.res != nil {
+		w.res.Retire()
+	}
+	for _, t := range []*time.Timer{s.respawn, s.reportTimer} {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	s.reportTimer = nil
+	s.reportEpoch++
+	if w := d.worker; w != nil {
+		w.drain.armed++
+		if w.drain.timer != nil {
+			w.drain.timer.Stop()
+			w.drain.timer = nil
+		}
+	}
+	// A launch that is still preparing or waits for the start fence ends now; whoever sees the notice ended finds the
+	// decision under mu.
+	s.cancelPreparation()
+	return d, true
 }
 
 // finishStop carries out the winning decision once, without waiting for a launch.
+//
+// The first caller runs the completion on its own goroutine: the stop records, the join of an admitted pid-record
+// publication outside mu, the release of shutdown-owned disconnects, and then the end of the captured worker, or the
+// wait for the end its owner reports or for its observed exit. Any later caller waits until that completion returned.
 func (s *shim) finishStop() {
-	panic("not implemented")
+	s.mu.Lock()
+	d := s.shutdown
+	if d == nil {
+		s.mu.Unlock()
+		return
+	}
+	if d.finishing {
+		s.mu.Unlock()
+		if hook := hooksOf(s.lifetime).joining; hook != nil {
+			hook()
+		}
+		<-d.completed
+		return
+	}
+	d.finishing = true
+	s.mu.Unlock()
+	defer close(d.completed)
+	if hook := hooksOf(s.lifetime).stopInhibited; hook != nil {
+		hook()
+	}
+	w := d.worker
+	// The stop is journaled after the captured worker's start, whose line its launch writes after releasing the lock.
+	if w != nil && w.startRecorded != nil {
+		<-w.startRecorded
+	}
+	if d.cause != "" {
+		s.files.Record("supervisor-stop-requested", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "signal": d.cause})
+		if w != nil {
+			s.files.Record("worker-stop-requested", map[string]any{"component": "supervisor", "pid": s.pid, "child": map[string]any{"component": "worker", "pid": w.pid}, "signal": d.cause})
+		}
+	}
+	close(d.journaled)
+	// A publication admitted before the claim holds publishMu until its record is written; every later one finds the
+	// stop and writes nothing. Taking the lock once joins it.
+	s.publishMu.Lock()
+	s.publishMu.Unlock() //nolint:staticcheck // The empty critical section is the join of an admitted publication.
+	close(d.released)
+	if w == nil {
+		return
+	}
+	if d.ownsWorker {
+		s.endShutdownOwned(w, d, false)
+		return
+	}
+	s.awaitTermination(w)
 }
 
 // claimTerminationLocked moves w's termination from none to by and reports whether it did; the caller holds mu.
 func (s *shim) claimTerminationLocked(w *workerProc, by terminator) bool {
-	panic("not implemented")
+	if w.term != terminatorNone {
+		return false
+	}
+	w.term = by
+	return true
+}
+
+// terminate is the owning action's end of w: its disconnect, then the report of the outcome.
+func (s *shim) terminate(w *workerProc) {
+	s.disconnect(w)
+	close(w.terminated)
+}
+
+// endShutdownOwned waits until d releases shutdown-owned disconnects and then terminates w, closing w's report pipe after its liveness pipe when closeReport is set.
+func (s *shim) endShutdownOwned(w *workerProc, d *shutdownDecision, closeReport bool) {
+	<-d.released
+	s.closeLiveness(w)
+	if closeReport {
+		_ = w.report.Close()
+	}
+	s.terminate(w)
+}
+
+// awaitTermination waits for w's observed exit or for the end its owning action reports, without acting on w.
+func (s *shim) awaitTermination(w *workerProc) {
+	select {
+	case <-w.waited:
+	case <-w.terminated:
+	}
+}
+
+// closeLiveness closes the supervisor's end of w's liveness pipe once, which the worker takes as its parent's departure.
+func (s *shim) closeLiveness(w *workerProc) {
+	w.liveOnce.Do(func() {
+		if hook := hooksOf(s.lifetime).livenessClosing; hook != nil {
+			hook(w.pid)
+		}
+		_ = w.live.Close()
+	})
+}
+
+// keepLossLocked keeps err once as a failure that did not decide the stop, in the decision or, before one exists, in the shim; the caller holds mu.
+func (s *shim) keepLossLocked(err error) {
+	if d := s.shutdown; d != nil {
+		d.losses = append(d.losses, err)
+		return
+	}
+	s.losses = append(s.losses, err)
 }
 
 // noteListener records a receive of the listener's result, nil included, and keeps a non-nil result as a loss when lost is set.
 func (s *shim) noteListener(err error, lost bool) {
-	panic("not implemented")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := s.shutdown; d != nil {
+		d.listenerRead = true
+		if err != nil {
+			d.listenerErr = err
+		}
+	}
+	if err != nil && lost {
+		s.keepLossLocked(err)
+	}
 }
 
 // requestStop is the control route's stop callback: it claims a control stop and, when the claim wins, wakes Run without waiting.
 func (s *shim) requestStop() {
-	panic("not implemented")
+	if _, won := s.claimShutdown(selection{kind: shutdownControl, cause: controlStopCause}); won {
+		select {
+		case s.stopRequests <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // acknowledgeStop releases Run's wait once the winning control stop's answer was written or definitely failed, and does nothing for another winner.
 func (s *shim) acknowledgeStop() {
-	panic("not implemented")
+	s.mu.Lock()
+	d := s.shutdown
+	s.mu.Unlock()
+	if d == nil || d.acknowledged == nil {
+		return
+	}
+	d.ackOnce.Do(func() {
+		if hook := hooksOf(s.lifetime).stopAnswered; hook != nil {
+			hook()
+		}
+		close(d.acknowledged)
+	})
 }
 
 // wait returns once every report reader and exit watcher has finished.
@@ -1162,30 +1450,3 @@ func (s *shim) watchFixtureChannel() (fixtureWatch, error) {
 	}()
 	return watch, nil
 }
-
-// These references keep the shutdown decision's declarations in the build without the tests' tag until the stop is
-// rewritten to use them; the rewrite removes them.
-var (
-	_ = (*shim).claimShutdown
-	_ = (*shim).finishStop
-	_ = (*shim).claimTerminationLocked
-	_ = (*shim).noteListener
-	_ = (*shim).conclude
-	_ = (*shim).requestStop
-	_ = (*shim).acknowledgeStop
-	_ = controlStopCause
-	_ = shutdownControl
-	_ = shim{shutdown: nil, losses: nil, stopRequests: nil}
-	_ = workerProc{term: terminatorNone, waited: nil, terminated: nil}
-	_ = selection{kind: shutdownCancelled, err: nil, cause: "", listenerRead: false}
-	_ = shutdownDecision{
-		kind: shutdownSignal, err: nil, cause: "", worker: nil, ownsWorker: false, journaled: nil, released: nil,
-		listenerRead: false, listenerErr: nil, losses: nil, acknowledged: nil, ackOnce: sync.Once{},
-	}
-	_ = []shutdownKind{shutdownFatal, shutdownListener}
-	_ = []terminator{terminatorDrain, terminatorExit, terminatorShutdown}
-	_ = testHooks{
-		recording: nil, exitAwaiting: nil, exitBarriers: nil, livenessClosing: nil, waiting: nil, selected: nil,
-		stopAnswered: nil, awaitingAnswer: nil, joining: nil,
-	}
-)

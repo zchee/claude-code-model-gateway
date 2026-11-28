@@ -183,7 +183,9 @@ func (d *controlDispatcher) serveIdentity(w http.ResponseWriter, r *http.Request
 // response supports one; a response that does not is read without a bound, and one whose deadline cannot be set gets
 // no answer, no read and no stop: the public listener's request is aborted, and a direct caller's returns. Filling the buffer is an empty 413; an entity that cannot be read, one that stalls
 // past the deadline included, gets an empty 400 unless its client departed, which gets nothing; anything other than one
-// empty JSON object is an empty 400. If Stop failed on an earlier request, the answer is an empty 500.
+// empty JSON object is an empty 400. If Stop failed on an earlier request, the answer is an empty 500. The request whose
+// call of Stop returned normally gets a bounded answer and, on every way out after that call, StopAcknowledged; a
+// repeated stop is answered without either.
 func (d *controlDispatcher) serveStop(w http.ResponseWriter, r *http.Request) {
 	if !controlauth.Authenticated(r, d.o.Token, []int{d.o.PublicPort}, false) {
 		w.WriteHeader(http.StatusForbidden)
@@ -221,11 +223,43 @@ func (d *controlDispatcher) serveStop(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if !d.stop() {
+	made, ok := d.stop()
+	if !ok {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	if !made {
+		writeControlJSON(w, http.StatusAccepted, []byte(stopAcknowledgment))
+		return
+	}
+	if d.o.StopAcknowledged != nil {
+		defer d.o.StopAcknowledged()
+	}
+	answerWinningStop(w)
+}
+
+// answerWinningStop writes the acknowledgment of the request that made the one call of Stop, bounded on the server's own connection.
+//
+// One absolute write deadline is armed before any byte of the answer; a deadline that cannot be armed fails the
+// response, which then closes its connection without writing anything. The complete answer is written and flushed
+// under that deadline, which is then cleared, so that the connection stays reusable; a failed write, flush or clear
+// ends the connection.
+func answerWinningStop(w http.ResponseWriter) {
+	r, ok := w.(*response)
+	if !ok {
+		// A writer that is not the server's own, a direct test's, has no connection to bound.
+		writeControlJSON(w, http.StatusAccepted, []byte(stopAcknowledgment))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
+	if !r.bindWrites(time.Now().Add(closingWriteTimeout)) {
+		return
+	}
 	writeControlJSON(w, http.StatusAccepted, []byte(stopAcknowledgment))
+	r.Flush()
+	r.releaseWrites()
 }
 
 // readDeadlineSetter finds the read deadline setter of w, or of a writer it wraps, as http.ResponseController looks for
@@ -262,17 +296,17 @@ func readStopBody(body io.Reader, buf *[maxStopBody + 1]byte) (int, error) {
 	return n, nil
 }
 
-// stop calls Stop at most once for the life of the dispatcher and reports whether that call returned normally.
+// stop calls Stop at most once for the life of the dispatcher and reports whether this request made that call and whether it returned normally.
 // Concurrent and later accepted stops wait for that call instead of repeating the shutdown request, so every
 // acknowledgment follows the inhibition. A Stop that does not return normally (it panics) is recorded as failed by a
 // deferred assignment before the panic leaves the dispatcher; the panic then propagates to the server unchanged. That
 // Stop may already have set the inhibition or requested shutdown, so it is never called again, and every later
 // accepted stop is answered with an empty 500 instead of an acknowledgment.
-func (d *controlDispatcher) stop() bool {
+func (d *controlDispatcher) stop() (made, ok bool) {
 	d.stopMu.Lock()
 	defer d.stopMu.Unlock()
 	if d.stopState != stopPending {
-		return d.stopState == stopDone
+		return false, d.stopState == stopDone
 	}
 	returned := false
 	defer func() {
@@ -283,7 +317,7 @@ func (d *controlDispatcher) stop() bool {
 	d.o.Stop()
 	returned = true
 	d.stopState = stopDone
-	return true
+	return true, true
 }
 
 // writeControlJSON writes a complete, self-delimited control answer that no cache may keep.

@@ -1237,11 +1237,42 @@ func (w *response) flushLocked() error {
 	return w.failed
 }
 
-// finish completes a response whose handler returned normally.
+// bindWrites arms one absolute write deadline on the response's connection and reports whether it holds, failing the response when it cannot be armed.
+func (w *response) bindWrites(deadline time.Time) bool {
+	w.c.wmu.Lock()
+	defer w.c.wmu.Unlock()
+	if w.failed != nil {
+		return false
+	}
+	if err := w.c.rwc.SetWriteDeadline(deadline); err != nil {
+		w.fail(err)
+		return false
+	}
+	return true
+}
+
+// releaseWrites clears the connection's write deadline after a bounded answer, failing the response when it cannot be cleared.
+func (w *response) releaseWrites() {
+	w.c.wmu.Lock()
+	defer w.c.wmu.Unlock()
+	if w.failed != nil {
+		// The connection ends after a failed answer; its deadline no longer matters.
+		return
+	}
+	if err := w.c.rwc.SetWriteDeadline(time.Time{}); err != nil {
+		w.fail(err)
+	}
+}
+
+// finish completes a response whose handler returned normally. A response that already failed writes nothing more:
+// its connection is closed.
 func (w *response) finish() {
 	w.c.wmu.Lock()
 	defer w.c.wmu.Unlock()
 	w.finished = true
+	if w.failed != nil {
+		return
+	}
 	w.sendHead()
 	if w.failed != nil {
 		return
