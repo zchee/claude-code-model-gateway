@@ -1,0 +1,12 @@
+{
+  "name": "claude-code-model-gateway",
+  "owner": {
+    "name": "zchee"
+  },
+  "plugins": [
+    {
+      "name": "model-gateway",
+      "source": "./plugin"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "model-gateway",
+  "version": "0.57.0",
+  "description": "Use a local model gateway with Claude Code."
+}
