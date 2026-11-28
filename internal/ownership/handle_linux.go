@@ -19,6 +19,8 @@ package ownership
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"math"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -40,7 +42,13 @@ var pidfdSendSignal = unix.PidfdSendSignal
 // pidfd_open answering ENOSYS gets the numeric signal and its residual race. That happens on a kernel before Linux
 // 5.3, and also on a newer kernel whose system-call filter (a seccomp profile of a container runtime, for example)
 // refuses pidfd_open with ENOSYS; nothing else falls back.
+//
+// A pid above math.MaxInt32 is refused before anything is opened: the kernel's process number is 32 bits, and the
+// call would narrow it to a different process number.
 func openProcess(pid int) (processHandle, error) {
+	if pid > math.MaxInt32 {
+		return nil, fmt.Errorf("open a handle on process %d: the system's process number is 32 bits: %w", pid, fs.ErrInvalid)
+	}
 	for {
 		fd, err := pidfdOpen(pid, 0)
 		switch {

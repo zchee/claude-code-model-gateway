@@ -16,8 +16,22 @@
 
 package ownership
 
+import (
+	"fmt"
+	"io/fs"
+	"math"
+)
+
 // openProcess returns the numeric handle: macOS offers no process handle that an unrelated process can open and
 // signal through. A process that exits after the second sample of a decision can have its number reused before the
 // signal arrives, and the signal then reaches the new process; the two samples taken immediately before the signal
 // only narrow that window.
-func openProcess(pid int) (processHandle, error) { return numericProcess(pid), nil }
+//
+// A pid above math.MaxInt32 is refused before a handle is made: the system's process number is 32 bits, and kill would
+// narrow it to a different process number or to a process group.
+func openProcess(pid int) (processHandle, error) {
+	if pid > math.MaxInt32 {
+		return nil, fmt.Errorf("open a handle on process %d: the system's process number is 32 bits: %w", pid, fs.ErrInvalid)
+	}
+	return numericProcess(pid), nil
+}

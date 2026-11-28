@@ -14,7 +14,14 @@
 
 package ownership
 
-import "sync"
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"sync"
+	"syscall"
+)
 
 // Handle names one process for its lifetime where the system can, for one terminate request.
 //
@@ -35,12 +42,28 @@ type Handle struct {
 // OpenHandle opens a handle on the positive process number pid.
 //
 // A pid that is not positive is refused with an error matching fs.ErrInvalid on every platform, before anything is
-// opened. On a platform without Unix signals a positive pid is refused with an error matching errors.ErrUnsupported.
-// Where the handle is a pidfd and pidfd_open reports that the process no longer exists (ESRCH), the error matches
-// os.ErrProcessDone. A numeric handle is opened without looking at the process, so a successful open alone establishes
-// no liveness. No handle is returned beside an error.
+// opened. On Linux, macOS and the BSDs a pid the system's 32-bit process number cannot hold (above math.MaxInt32) is
+// refused the same way, before anything is opened, since it would narrow to a different process number. On a
+// platform without Unix signals a positive pid is refused with an error matching errors.ErrUnsupported. Where the
+// handle is a pidfd and pidfd_open reports that the process no longer exists (ESRCH), the error matches
+// os.ErrProcessDone. No handle is returned beside an error.
+//
+// A successful open proves neither that the process is alive nor that it is ours: a numeric handle is opened without
+// looking at the process, and a pidfd names whichever process held the number when it was opened. The caller
+// revalidates the holder against its accepted ownership record after opening and before Terminate, and closes the
+// handle also when that revalidation fails.
 func OpenHandle(pid int) (*Handle, error) {
-	panic("not implemented")
+	if pid <= 0 {
+		return nil, fmt.Errorf("open a handle on process %d: %w", pid, fs.ErrInvalid)
+	}
+	process, err := openProcess(pid)
+	if errors.Is(err, errProcessGone) {
+		return nil, fmt.Errorf("open a handle on process %d: %w", pid, os.ErrProcessDone)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Handle{process: process}, nil
 }
 
 // Terminate sends SIGTERM through the handle.
@@ -48,7 +71,16 @@ func OpenHandle(pid int) (*Handle, error) {
 // A process that is gone is reported with an error matching os.ErrProcessDone. A zero or closed handle sends nothing
 // and returns an error matching os.ErrClosed. No other signal is offered.
 func (h *Handle) Terminate() error {
-	panic("not implemented")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.process == nil {
+		return fmt.Errorf("terminate through the process handle: %w", os.ErrClosed)
+	}
+	err := h.process.signal(syscall.SIGTERM)
+	if errors.Is(err, errProcessGone) {
+		return fmt.Errorf("terminate through the process handle: %w", os.ErrProcessDone)
+	}
+	return err
 }
 
 // Close releases the handle.
@@ -56,5 +88,13 @@ func (h *Handle) Terminate() error {
 // A Close that races a Terminate in flight waits for it, so a released descriptor is never signalled through. A second
 // Close returns nil and releases nothing twice; Close of the zero Handle returns nil.
 func (h *Handle) Close() error {
-	panic("not implemented")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.process == nil {
+		return nil
+	}
+	// The reference is dropped before it is released, so that a release that fails is still never tried again.
+	process := h.process
+	h.process = nil
+	return process.close()
 }

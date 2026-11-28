@@ -44,6 +44,8 @@ type finding struct {
 	image  string
 	kind   unknownKind
 	reason string
+	// record is the stored record an Ours classification compared; the zero record for every other class.
+	record procinfo.Record
 }
 
 // resolver inspects one port within one deadline, fixed when Resolve starts: the caller's, or the probe's platform
@@ -216,7 +218,7 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 	}
 	if err == nil && record.PID == id.PID {
 		if contradiction(record, id) == "" && record.Port == r.port {
-			return finding{class: Ours, pid: id.PID, image: id.Image.Path}
+			return finding{class: Ours, pid: id.PID, image: id.Image.Path, record: record}
 		}
 		return unknown
 	}
@@ -238,7 +240,7 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 // owner renders a finding. A cancelled context is reported as an error beside the refusal; a deadline is the
 // budget's end and is reported only in the refusal text.
 func (r *resolver) owner(f finding) (Owner, error) {
-	o := Owner{Class: f.class, PID: f.pid, Image: f.image, Reason: f.reason}
+	o := Owner{Class: f.class, PID: f.pid, Image: f.image, Reason: f.reason, Record: f.record}
 	switch f.class {
 	case Unknown:
 		o.Reason = r.unknownReason(f)
