@@ -17,6 +17,7 @@ package modeldata
 import (
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -34,9 +35,13 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
 
+// maxInputBytes bounds the catalog file Read accepts.
+const maxInputBytes = 16 << 20
+
 // Read returns the normalized native catalog object and update timestamp, or a regular-file I/O error.
 // A missing file or invalid catalog content gives the empty snapshot and no error; any other failure to
-// open, stat, read or close the file, and a file that is not regular, gives a nil object, zero and the error.
+// open, stat, read or close the file, a file that is not regular, and a file larger than 16 MiB give a nil object,
+// zero and the error.
 func Read(path string) (jsontext.Value, float64, error) {
 	empty := jsontext.Value(`{"data":[],"updatedAt":0}`)
 	// O_NONBLOCK keeps the open from waiting for a writer when the path names a FIFO; Windows does not
@@ -63,9 +68,14 @@ func Read(path string) (jsontext.Value, float64, error) {
 	if !info.Mode().IsRegular() {
 		return nil, 0, errors.New("modeldata: not a regular file")
 	}
-	data, err := io.ReadAll(f)
+	// At most maxInputBytes are accepted; one byte more is read only to detect a larger file, which is
+	// an error reported before any parsing.
+	data, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(data) > maxInputBytes {
+		return nil, 0, fmt.Errorf("modeldata: catalog larger than %d bytes", maxInputBytes)
 	}
 	closed = true
 	if err := f.Close(); err != nil {
