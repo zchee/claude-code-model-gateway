@@ -15,8 +15,14 @@
 package launch
 
 import (
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
 	"time"
 
+	"github.com/zchee/claude-code-model-gateway/internal/install"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
 )
 
@@ -67,24 +73,76 @@ type Plan struct {
 
 // Admit returns the refusal of a start that may not read the shim at all, or the empty string when it may.
 func Admit(req StartRequest, stopped, proxyInstalled bool) string {
-	panic("not implemented")
+	// The stop marker is decided first: a start it refuses never names the proxy binary.
+	if stopped && !req.ResumeIntent {
+		return "gateway intentionally stopped; run start to resume"
+	}
+	if !proxyInstalled {
+		return "proxy binary missing (run setup)"
+	}
+	return ""
 }
 
 // Choose decides what a start does with the settled reading s of the public port, for this CLI's installed version.
 func Choose(req StartRequest, s shimstate.Shim, installed string, port int) Plan {
-	panic("not implemented")
+	// The rows are evaluated in this order and the first that applies decides. A holder this state root cannot claim
+	// is always refused, whatever its health and whatever the request.
+	if s.State == shimstate.RunningForeign {
+		switch s.Owner.Class {
+		case ownership.Foreign:
+			return Plan{Action: Refuse, Reason: fmt.Sprintf("PID %d owns :%d from a different install root (%s)", s.PID, port, s.Image)}
+		case ownership.LegacyNode:
+			return Plan{Action: Refuse, Reason: s.Owner.Reason}
+		}
+		op := req.Operation
+		if op == "" {
+			op = "start"
+		}
+		return Plan{Action: Refuse, Reason: s.Owner.Reason, OwnerUnknownEvent: op + "-owner-unknown"}
+	}
+	if shimstate.ServingCurrentVersion(s, installed) {
+		// Every running reading has a holder of this state root, so its orphaned workers are always swept.
+		return Plan{Action: KeepRunning, ReapOrphans: true, AwaitReadiness: req.PreserveRunning}
+	}
+	if s.State == shimstate.Starting && req.PreserveRunning {
+		return Plan{Action: WaitForRunning}
+	}
+	return Plan{Action: Replace, StopFirst: s.State != shimstate.Stopped}
 }
 
 // StartupLimit returns how long a start waits for readiness: 12 s when quiet, otherwise the larger of 12 s and the
 // drain timeout in milliseconds plus 12 s, saturated at the largest duration.
 func StartupLimit(quiet bool, drainTimeoutMS float64) time.Duration {
-	panic("not implemented")
+	const allowance = 12 * time.Second
+	// A negative or zero drain timeout, minus infinity and NaN never lengthen the wait.
+	if quiet || math.IsNaN(drainTimeoutMS) || drainTimeoutMS <= 0 {
+		return allowance
+	}
+	// The milliseconds are summed as the source sums them, in float64; the product with 1e6 is then exact, so that
+	// truncating it toward zero rounds nothing first. 128 bits hold every such product.
+	ms := drainTimeoutMS + float64(allowance/time.Millisecond)
+	ns := new(big.Float).SetPrec(128).SetFloat64(ms)
+	ns.Mul(ns, new(big.Float).SetPrec(128).SetInt64(int64(time.Millisecond)))
+	if ns.Cmp(new(big.Float).SetPrec(128).SetInt64(math.MaxInt64)) >= 0 {
+		return time.Duration(math.MaxInt64)
+	}
+	n, _ := ns.Int64()
+	return time.Duration(n)
 }
 
 // StaleSessionNotice returns the notice for a session whose installed version is older than the serving supervisor's,
 // or the empty string.
 func StaleSessionNotice(installed string, h *shimstate.Health) string {
-	panic("not implemented")
+	serving := ""
+	if h != nil {
+		serving = h.ServingVersion
+	}
+	running, servingOK := install.ParseVersion(serving)
+	current, installedOK := install.ParseVersion(installed)
+	if !servingOK || !installedOK || !install.Older(current, running) {
+		return ""
+	}
+	return "model-gateway: this session loaded " + installed + ", but the serving shim is newer (" + serving + "). Reload plugins with /reload-plugins or restart Claude Code; the newer shim was left running."
 }
 
 // Outcome is what one start reports to its command.
@@ -109,10 +167,34 @@ type Outcome struct {
 // Finish maps the readiness result of the wait for the supervisor pid to the start's outcome; limit is the wait's
 // limit and logs is the logs directory named by an unhealthy outcome's text.
 func Finish(r ReadyResult, started []string, pid int, limit time.Duration, logs string, quiet bool) Outcome {
-	panic("not implemented")
+	switch {
+	case r.Ready:
+		return Outcome{OK: true, Started: started}
+	case r.Reason != "":
+		// The failure record's message is copied as it is, a product prefix included; the command adds none twice.
+		return Outcome{Reason: r.Reason}
+	case r.TimedOut:
+		// The waited seconds are the ceiling of the limit, computed on integers so that no limit is rounded.
+		seconds := limit / time.Second
+		if limit%time.Second > 0 {
+			seconds++
+		}
+		waited := strconv.FormatInt(int64(seconds), 10) + "s"
+		if r.StillStarting {
+			return Outcome{Reason: "still starting after " + waited + "; supervisor pid " + strconv.Itoa(pid) + " is running", Started: started, StillStarting: true, SupervisorPID: pid, WaitCutShort: quiet}
+		}
+		return Outcome{Reason: "not healthy after " + waited + " (check logs in " + logs + ")", Started: started, WaitCutShort: quiet}
+	}
+	return Outcome{}
 }
 
 // RecoveryOutcome returns the outcome field of the start's recovery-finished event: ready, starting or failed.
 func (o Outcome) RecoveryOutcome() string {
-	panic("not implemented")
+	switch {
+	case o.OK:
+		return "ready"
+	case o.StillStarting:
+		return "starting"
+	}
+	return "failed"
 }

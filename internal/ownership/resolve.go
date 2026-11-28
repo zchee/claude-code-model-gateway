@@ -46,6 +46,8 @@ type finding struct {
 	reason string
 	// record is the stored record an Ours classification compared; the zero record for every other class.
 	record procinfo.Record
+	// root is the install root Legacy returned for a Foreign or LegacyNode holder.
+	root string
 }
 
 // resolver inspects one port within one deadline, fixed when Resolve starts: the caller's, or the probe's platform
@@ -231,10 +233,10 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 		return unknown
 	case ours:
 		reason := fmt.Sprintf("refusing to stop PID %d on :%d; it is the Node model-gateway of this install, not this gateway; stop it with its own command; left the listener untouched", id.PID, r.port)
-		return finding{class: LegacyNode, pid: id.PID, image: id.Image.Path, reason: reason}
+		return finding{class: LegacyNode, pid: id.PID, image: id.Image.Path, reason: reason, root: root}
 	}
 	reason := fmt.Sprintf("refusing to stop PID %d on :%d; it belongs to a different install root (%s), not %s", id.PID, r.port, root, current)
-	return finding{class: Foreign, pid: id.PID, image: id.Image.Path, reason: reason}
+	return finding{class: Foreign, pid: id.PID, image: id.Image.Path, reason: reason, root: root}
 }
 
 // owner renders a finding. A cancelled context is reported as an error beside the refusal; a deadline is the
@@ -242,15 +244,30 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 func (r *resolver) owner(f finding) (Owner, error) {
 	o := Owner{Class: f.class, PID: f.pid, Image: f.image, Reason: f.reason, Record: f.record}
 	switch f.class {
+	case Foreign, LegacyNode:
+		o.Root = f.root
 	case Unknown:
 		o.Reason = r.unknownReason(f)
+		o.Cause = f.kind.cause()
 	case PortOwned:
 		o.Reason = r.unknownReason(finding{kind: unidentified})
+		o.Cause = unidentified.cause()
 	}
 	if err := r.ctx.Err(); errors.Is(err, context.Canceled) {
 		return o, err
 	}
 	return o, nil
+}
+
+// cause is the source's short spelling of the kind.
+func (k unknownKind) cause() string {
+	switch k {
+	case timedOut:
+		return "timeout"
+	case hiddenCommand:
+		return "unreadable-command"
+	}
+	return "unidentified"
 }
 
 func (r *resolver) unknownReason(f finding) string {
