@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
@@ -43,6 +44,10 @@ const (
 	controlTokenHeader = "X-Model-Gateway-Control-Token"
 	// stopAcknowledgment acknowledges that worker starts are inhibited; it does not confirm that any process exited.
 	stopAcknowledgment = `{"ok":true,"stopping":true}`
+	// stopReadTimeout bounds the read of the stop entity, a few kilobytes at most, by the time a request head may
+	// take, so that a client that stalls inside the entity cannot hold the stop route. The source sets no such bound
+	// (its server's requestTimeout is 0, lib/commands.js:2869).
+	stopReadTimeout = headTimeout
 )
 
 // Options supplies the bound public listener's relay, lifecycle actions and supervisor identity.
@@ -171,9 +176,12 @@ func (d *controlDispatcher) serveIdentity(w http.ResponseWriter, r *http.Request
 // controlauth's constant-time token comparison with the bound port; a refusal is an empty 403 written before the
 // entity is read, so an unauthenticated client cannot make the supervisor read its body. An authenticated stop that
 // announces more than maxStopBody bytes is an empty 413 at once, before any body byte is read and so without a
-// 100 Continue. Otherwise the entity, chunked or not, is read into one fixed buffer of maxStopBody+1 bytes: filling
-// it is an empty 413, and anything other than one empty JSON object is an empty 400. If Stop failed on an earlier
-// request, the answer is an empty 500.
+// 100 Continue. Otherwise the entity, chunked or not, is read into one fixed buffer of maxStopBody+1 bytes. The read is
+// bounded by a read deadline of stopReadTimeout set through the response's controller before the first read, when the
+// response supports one; a response that does not is read without a bound, and one whose deadline cannot be set gets
+// no answer, no read and no stop: the public listener's request is aborted, and a direct caller's returns. Filling the buffer is an empty 413; an entity that cannot be read, one that stalls
+// past the deadline included, gets an empty 400 unless its client departed, which gets nothing; anything other than one
+// empty JSON object is an empty 400. If Stop failed on an earlier request, the answer is an empty 500.
 func (d *controlDispatcher) serveStop(w http.ResponseWriter, r *http.Request) {
 	if !controlauth.Authenticated(r, d.o.Token, []int{d.o.PublicPort}, false) {
 		w.WriteHeader(http.StatusForbidden)
@@ -182,6 +190,18 @@ func (d *controlDispatcher) serveStop(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > maxStopBody {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
+	}
+	// A response writer without a read deadline reads the entity unbounded, as the source does. One that has a setter
+	// and refuses the deadline leaves its connection unfit to read from, whatever error the setter returned: neither a
+	// read, a stop nor an answer follows. A request the public listener dispatched is aborted, so that the listener
+	// sends nothing in its place; a direct caller gets a normal return with nothing written.
+	if setter, ok := readDeadlineSetter(w); ok {
+		if err := setter.SetReadDeadline(time.Now().Add(stopReadTimeout)); err != nil {
+			if deliveryOf(r.Context()) != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 	}
 	var buf [maxStopBody + 1]byte
 	n, err := readStopBody(r.Body, &buf)
@@ -204,6 +224,21 @@ func (d *controlDispatcher) serveStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeControlJSON(w, http.StatusAccepted, []byte(stopAcknowledgment))
+}
+
+// readDeadlineSetter finds the read deadline setter of w, or of a writer it wraps, as http.ResponseController looks for
+// it; false means the writer has no such capability.
+func readDeadlineSetter(w http.ResponseWriter) (interface{ SetReadDeadline(time.Time) error }, bool) {
+	for {
+		switch t := w.(type) {
+		case interface{ SetReadDeadline(time.Time) error }:
+			return t, true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return nil, false
+		}
+	}
 }
 
 // readStopBody reads the stop entity into buf until buf is full or a read returns an error, and returns the number of

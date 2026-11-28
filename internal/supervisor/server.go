@@ -27,11 +27,14 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
 
 // The public listener is served by this connection loop rather than by net/http's server. net/http replaces
@@ -45,14 +48,21 @@ import (
 // a complete request head that cannot be parsed or framed. A head cut off by the end of the stream gets no refusal, and
 // a request whose client departed, or whose body ended early or failed, gets no answer the handler did not write: in
 // both cases the connection is closed without response bytes.
+//
+// Once a request body has been read to its end, the connection is watched. A connection that fails, a reset among
+// others, is the client's departure: the request context ends. An orderly end of input is the client's half-close, as
+// the measured source answers it (docs/port/baseline-node.md, "Half-close after a complete request"): the listener
+// ends its own side of the connection at once and sends nothing further, while the handler runs on. What the
+// half-close does to the request depends on its delivery, which the relay's lease source reports through the request
+// context (see delivery): no exchange is committed after the half-close, and one committed before it runs to its end.
 
 const (
 	// headTimeout and idleTimeout are the source's server settings; a request has no overall time limit
 	// (lib/commands.js:2867-2871).
 	headTimeout = 120 * time.Second
 	idleTimeout = 75 * time.Second
-	// maxHeadBytes bounds the bytes read from the connection while one request head or trailer section is parsed,
-	// as net/http bounds them by its default header limit plus its read slack.
+	// maxHeadBytes bounds the raw bytes of one request head or trailer section, its closing empty line included, as
+	// net/http bounds them by its default header limit plus its read slack.
 	maxHeadBytes = http.DefaultMaxHeaderBytes + 4096
 	// maxHeaderFields bounds the field lines of one request head or trailer section. Node's server keeps at most
 	// 2000 header fields; a head with more is refused here rather than cut short.
@@ -191,13 +201,17 @@ func (s *server) isStopping() bool {
 	return s.stopping
 }
 
-// budgetReader limits the bytes read from the connection while a head or trailer section is parsed. The budget counts
-// the bytes actually read, so a head is judged the same however the network splits it. It also records whether the
-// stream ended during the parse, because bufio returns a cut-off last line without the end-of-stream error.
+// budgetReader limits the bytes read from the connection while a head or trailer section is parsed. A parse starts
+// with a budget from which the bytes the connection's reader already holds are taken: if the section ends among them
+// no further read is needed, and otherwise every one of them belongs to the section. A read never asks for more than
+// the rest of the budget, so a section fits exactly when its raw size is within maxHeadBytes, however the network
+// splits it. It also records whether the stream ended, and whether the budget ran out, during the parse, because bufio
+// returns a cut-off last line without the error that cut it, and the parser may then judge that line instead.
 type budgetReader struct {
-	r      io.Reader
-	remain int64 // Negative when no parse is in progress.
-	ended  bool  // The stream ended while a section was parsed.
+	r         io.Reader
+	remain    int64 // Negative when no parse is in progress.
+	ended     bool  // The stream ended while a section was parsed.
+	exhausted bool  // The budget ran out while a section was parsed.
 }
 
 func (b *budgetReader) Read(p []byte) (int, error) {
@@ -205,6 +219,7 @@ func (b *budgetReader) Read(p []byte) (int, error) {
 		return b.r.Read(p)
 	}
 	if b.remain == 0 {
+		b.exhausted = true
 		return 0, errHeadTooLarge
 	}
 	if int64(len(p)) > b.remain {
@@ -224,6 +239,7 @@ type conn struct {
 	budget *budgetReader
 	br     *bufio.Reader
 	wmu    sync.Mutex // Serializes writes of an interim 100 Continue with the response.
+	out    *clientWriter
 	bw     *bufio.Writer
 	// answered records, under wmu, that the response head is out; a 100 Continue after it would be out of order.
 	answered bool
@@ -235,13 +251,35 @@ type conn struct {
 	watch    chan struct{}
 	stopped  atomic.Bool
 	departed atomic.Bool
+	// halfClosed records the client's half-close; the listener has then ended its own side of the connection.
+	halfClosed atomic.Bool
 }
 
 func newConn(s *server, rwc net.Conn) *conn {
-	c := &conn{srv: s, rwc: rwc, budget: &budgetReader{r: rwc, remain: -1}}
+	c := &conn{srv: s, rwc: rwc, budget: &budgetReader{r: rwc, remain: -1}, out: &clientWriter{conn: rwc}}
 	c.br = bufio.NewReader(c.budget)
-	c.bw = bufio.NewWriter(rwc)
+	c.bw = bufio.NewWriter(c.out)
 	return c
+}
+
+// clientWriter is the write side of the client connection. After the client's half-close it takes every byte and
+// drops it, so that nothing further reaches the client while the handler runs to its end and a relayed answer is still
+// read from the worker to its end; a write that fails because it raced the listener's own end of the connection is
+// dropped the same way.
+type clientWriter struct {
+	conn  net.Conn
+	ended atomic.Bool
+}
+
+func (w *clientWriter) Write(p []byte) (int, error) {
+	if w.ended.Load() {
+		return len(p), nil
+	}
+	n, err := w.conn.Write(p)
+	if err != nil && w.ended.Load() {
+		return len(p), nil
+	}
+	return n, err
 }
 
 func (c *conn) serve() {
@@ -297,10 +335,14 @@ func (c *conn) awaitHead(first bool) bool {
 // when it cannot, whether a complete closing response head was written, after which the connection lingers.
 func (c *conn) serveOne() (keep, linger bool) {
 	_ = c.rwc.SetReadDeadline(time.Now().Add(headTimeout))
-	c.budget.remain, c.budget.ended = maxHeadBytes, false
+	c.budget.remain, c.budget.ended, c.budget.exhausted = max(maxHeadBytes-int64(c.br.Buffered()), 0), false, false
 	parsed, status := c.readRequest()
 	ended := c.budget.ended
 	c.budget.remain = -1
+	if c.budget.exhausted {
+		// The head has more bytes than the budget, whatever the parser made of the line the budget cut off.
+		parsed, status = nil, http.StatusRequestHeaderFieldsTooLarge
+	}
 	if parsed == nil {
 		// A head the stream cut off is not refused, whatever its partial last line looks like: the client never
 		// finished it, so the connection closes without response bytes.
@@ -308,7 +350,9 @@ func (c *conn) serveOne() (keep, linger bool) {
 	}
 	_ = c.rwc.SetReadDeadline(time.Time{})
 
-	ctx, cancel := context.WithCancel(context.WithValue(c.srv.base, http.LocalAddrContextKey, c.rwc.LocalAddr()))
+	d := newDelivery()
+	ctx, cancel := context.WithCancel(context.WithValue(context.WithValue(c.srv.base, http.LocalAddrContextKey, c.rwc.LocalAddr()), deliveryKey{}, d))
+	d.cancel = cancel
 	defer cancel()
 	c.srv.mu.Lock()
 	c.cancel = cancel
@@ -322,28 +366,30 @@ func (c *conn) serveOne() (keep, linger bool) {
 	body := parsed.body
 	req := parsed.req.WithContext(ctx)
 	body.done.Store(parsed.req.ContentLength == 0)
-	body.atEnd = func() { c.watchDeparture(cancel) }
+	body.atEnd = func() { c.watchDeparture(d) }
 	if body.done.Load() {
-		c.watchDeparture(cancel)
+		c.watchDeparture(d)
 	}
 	c.answered = false
 	w := &response{c: c, req: req, body: body, header: make(http.Header), length: -1}
 	aborted := c.dispatch(w, req)
+	// The watch has ended after this, so what it observed is final.
+	usable := c.stopWatch()
 	// A handler that set no status for a client that departed, or for a body that ended early or failed, wrote
 	// nothing for it; a success is never made up in its place. The context is read before it is cancelled below.
 	abandoned := w.status == 0 && (ctx.Err() != nil || c.departed.Load() || body.failed())
-	c.stopWatch()
 	cancel()
 	// Nothing reads the body after this, so the connection's reader is free for the next head.
 	_ = body.Close()
-	if aborted || abandoned {
+	if aborted || abandoned || c.halfClosed.Load() || c.departed.Load() || !usable {
+		// After a half-close or a departure the response's rest is not sent either: the client's end is honoured.
 		return false, false
 	}
 	w.finish()
 	switch {
 	case w.failed != nil:
 		return false, false
-	case w.close || c.departed.Load() || c.srv.isStopping():
+	case w.close || c.srv.isStopping():
 		return false, w.closing
 	}
 	// A head sent before the body ended says Connection: close, so a response that kept the connection followed a
@@ -366,9 +412,14 @@ func (c *conn) dispatch(w *response, req *http.Request) (aborted bool) {
 	return false
 }
 
-// watchDeparture cancels the request context when the client closes its connection. It starts only once the request
-// body has been read to its end, so it never reads bytes that belong to the body.
-func (c *conn) watchDeparture(cancel context.CancelFunc) {
+// watchDeparture watches the client connection for the request d belongs to. It starts only once the request body has
+// been read to its end, so it never reads bytes that belong to the body. A read that fails is the client's departure
+// and ends the request context. An orderly end of input is the client's half-close: the listener drops every later
+// response byte and records the half-close in d, which fences the delivery, and only then ends its own side of the
+// connection, so the client cannot see that end before the fence holds. A connection that cannot half-close its output
+// is closed instead. The timeout that stopWatch uses to interrupt the wait is the one result the watch ignores: an end
+// of input or a failure is acted on also while the watch is being stopped.
+func (c *conn) watchDeparture(d *delivery) {
 	if c.watch != nil {
 		return
 	}
@@ -378,22 +429,159 @@ func (c *conn) watchDeparture(cancel context.CancelFunc) {
 	go func() {
 		defer close(watch)
 		// A pipelined next request stays buffered; only an error ends the wait.
-		if _, err := c.br.Peek(1); err != nil && !c.stopped.Load() {
+		_, err := c.br.Peek(1)
+		switch {
+		case err == nil:
+		case c.stopped.Load() && errors.Is(err, os.ErrDeadlineExceeded):
+		case errors.Is(err, io.EOF):
+			c.halfClosed.Store(true)
+			c.out.ended.Store(true)
+			d.halfClose()
+			cw, ok := c.rwc.(interface{ CloseWrite() error })
+			if !ok || cw.CloseWrite() != nil {
+				// Input has ended and output is dropped, so nothing is lost by closing; a committed exchange runs on.
+				_ = c.rwc.Close()
+			}
+		default:
 			c.departed.Store(true)
-			cancel()
+			d.cancel()
 		}
 	}()
 }
 
-func (c *conn) stopWatch() {
+// stopWatch ends the departure watch and reports whether the connection can still carry a response and another
+// request. A connection whose wait cannot be interrupted is closed, which ends the wait, and is never used again.
+func (c *conn) stopWatch() bool {
 	if c.watch == nil {
-		return
+		return true
 	}
 	c.stopped.Store(true)
-	_ = c.rwc.SetReadDeadline(time.Unix(1, 0))
+	usable := c.rwc.SetReadDeadline(time.Unix(1, 0)) == nil
+	if !usable {
+		_ = c.rwc.Close()
+	}
 	<-c.watch
 	c.watch = nil
-	_ = c.rwc.SetReadDeadline(time.Time{})
+	if usable {
+		_ = c.rwc.SetReadDeadline(time.Time{})
+	}
+	return usable
+}
+
+// deliveryKey is the context key under which a request's delivery reaches the relay's lease source and its wait.
+type deliveryKey struct{}
+
+// delivery is what the client's half-close does to one request's delivery. An exchange is committed while a lease the
+// relay's source handed over (deliverySource) is open. The half-close fences the delivery: no acquisition starts and no
+// lease is handed over after it, and the relay's wait between attempts (waitAttempt) ends with the stop signal, so no
+// further attempt follows and a request a worker took is answered as lost, with its report, into output the listener
+// drops. A half-close while no exchange is committed also ends the request context, so an acquisition in progress
+// ends. A committed exchange runs to its end.
+type delivery struct {
+	cancel context.CancelFunc
+	// fence is closed by the half-close.
+	fence chan struct{}
+
+	mu         sync.Mutex
+	open       int // The leases handed over and not yet closed.
+	halfClosed bool
+}
+
+func newDelivery() *delivery { return &delivery{fence: make(chan struct{})} }
+
+// fenced reports whether the client has half-closed.
+func (d *delivery) fenced() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.halfClosed
+}
+
+// handOver records a lease handed over to the relay; after the half-close it records nothing and reports false.
+func (d *delivery) handOver() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.halfClosed {
+		return false
+	}
+	d.open++
+	return true
+}
+
+// leaseClosed records the close of a lease handed over.
+func (d *delivery) leaseClosed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.open--
+}
+
+// halfClose records the client's half-close; only the first call does anything. The flag, the cancellation of a
+// request with nothing committed and the close of the fence's channel happen in one critical section, in that order,
+// so the flag and the channel are never seen apart, and whoever sees the fence also sees the context ended when
+// nothing was committed and takes the client's departure for it, never a stop that reports a loss. Neither the
+// cancellation nor the close does I/O, blocks or calls anything that takes d.mu.
+func (d *delivery) halfClose() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.halfClosed {
+		return
+	}
+	d.halfClosed = true
+	if d.open == 0 {
+		d.cancel()
+	}
+	close(d.fence)
+}
+
+// deliveryOf returns the delivery of a request that Serve dispatched, or nil.
+func deliveryOf(ctx context.Context) *delivery {
+	d, _ := ctx.Value(deliveryKey{}).(*delivery)
+	return d
+}
+
+// deliverySource hands the relay its leases and records each hand-over in the delivery of the request it serves, so
+// that a half-close finds out whether an exchange is committed. After the half-close it asks the underlying source for
+// nothing, and a lease the underlying source hands over after it is closed unused. A request that Serve did not
+// dispatch has no delivery, and its leases pass unchanged.
+type deliverySource struct {
+	workers workerlink.Source
+}
+
+func (s deliverySource) Acquire(ctx context.Context, exclude workerlink.Generation) (workerlink.Lease, error) {
+	d := deliveryOf(ctx)
+	if d != nil && d.fenced() {
+		return nil, fencedError(ctx)
+	}
+	lease, err := s.workers.Acquire(ctx, exclude)
+	if err != nil || lease == nil || d == nil {
+		return lease, err
+	}
+	if !d.handOver() {
+		_ = lease.Close()
+		return nil, fencedError(ctx)
+	}
+	return &handedLease{Lease: lease, d: d}, nil
+}
+
+// fencedError is the refusal of an acquisition after the half-close: the context's error when it has ended, and
+// otherwise the refusal of a source with no eligible generation.
+func fencedError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return workerlink.ErrUnavailable
+}
+
+// handedLease is a lease handed over to the relay; its first close ends the committed exchange.
+type handedLease struct {
+	workerlink.Lease
+	d    *delivery
+	once sync.Once
+}
+
+func (l *handedLease) Close() error {
+	err := l.Lease.Close()
+	l.once.Do(l.d.leaseClosed)
+	return err
 }
 
 // linger flushes and half-closes the connection, then reads what the client still sends for a short while, so that the
@@ -626,6 +814,15 @@ type requestBody struct {
 	// done is set once the body was read to its framed end. It is read without mu while the response head is sent.
 	done atomic.Bool
 
+	// deadlineMu orders the handler's read deadline with the end of the body and with the trailer's own limit, without
+	// being held across a read: a deadline set once the body has ended is not applied, and the end removes one set
+	// before it, so that the handler's deadline never bounds the departure watch or the next request's head. deadline is
+	// the handler's current one and trailerLimit the trailer section's limit while it is read; the connection is given
+	// the earlier of the two that is set, recomputed at every change of either.
+	deadlineMu   sync.Mutex
+	deadline     time.Time
+	trailerLimit time.Time
+
 	mu     sync.Mutex
 	err    error
 	closed bool
@@ -675,7 +872,7 @@ func (b *requestBody) read(p []byte) (int, error) {
 		}
 	}
 	if errors.Is(err, io.EOF) {
-		b.done.Store(true)
+		b.end()
 		if b.atEnd != nil {
 			b.atEnd()
 		}
@@ -687,20 +884,28 @@ func (b *requestBody) read(p []byte) (int, error) {
 	return n, err
 }
 
-// readTrailer reads the trailer section under the same byte budget and time limit as a request head. A section is
-// complete only at its empty line, so it is read to that line before any field line is judged: a section the stream
-// cut off, even after a complete malformed line or inside a line, is an early end of the body rather than a malformed
-// trailer. Only a complete section with a malformed field line is refused.
+// readTrailer reads the trailer section under the same byte budget and time limit as a request head, or under the
+// handler's read deadline when that comes first. A section is complete only at its empty line, so it is read to that
+// line before any field line is judged: a section the stream cut off, even after a complete malformed line or inside a
+// line, is an early end of the body rather than a malformed trailer. Only a complete section with a malformed field
+// line is refused.
 //
 // The budget charges every byte of the section, including the bytes the connection's reader already holds when the
 // section starts. If the section's end is among them no further read is needed; otherwise all of them belong to the
 // section. Either way the section fits exactly when its raw size is within maxHeadBytes, however the bytes arrived.
 func (b *requestBody) readTrailer() error {
 	b.c.budget.remain, b.c.budget.ended = max(maxHeadBytes-int64(b.c.br.Buffered()), 0), false
-	_ = b.c.rwc.SetReadDeadline(time.Now().Add(headTimeout))
+	// The handler's read deadline still bounds the body's last part when it comes before the section's own limit.
+	b.deadlineMu.Lock()
+	b.trailerLimit = time.Now().Add(headTimeout)
+	_ = b.c.rwc.SetReadDeadline(b.effectiveDeadline())
+	b.deadlineMu.Unlock()
 	defer func() {
 		b.c.budget.remain = -1
-		_ = b.c.rwc.SetReadDeadline(time.Time{})
+		b.deadlineMu.Lock()
+		b.trailerLimit = time.Time{}
+		_ = b.c.rwc.SetReadDeadline(b.effectiveDeadline())
+		b.deadlineMu.Unlock()
 	}()
 	lines := textproto.NewReader(b.c.br)
 	var section []byte
@@ -723,6 +928,42 @@ func (b *requestBody) readTrailer() error {
 		return errMalformedTrailer
 	}
 	return io.EOF
+}
+
+// end records that the body has been read to its framed end and removes the handler's read deadline from the
+// connection.
+func (b *requestBody) end() {
+	b.deadlineMu.Lock()
+	defer b.deadlineMu.Unlock()
+	b.done.Store(true)
+	if !b.deadline.IsZero() {
+		b.deadline = time.Time{}
+		_ = b.c.rwc.SetReadDeadline(time.Time{})
+	}
+}
+
+// setDeadline applies the handler's read deadline to the connection while the body has not ended; while the trailer
+// section is read, its own limit still applies when it is the earlier.
+func (b *requestBody) setDeadline(d time.Time) error {
+	b.deadlineMu.Lock()
+	defer b.deadlineMu.Unlock()
+	if b.done.Load() {
+		return nil
+	}
+	b.deadline = d
+	return b.c.rwc.SetReadDeadline(b.effectiveDeadline())
+}
+
+// effectiveDeadline is the earlier of the handler's deadline and the trailer's limit that is set, or the zero time;
+// the caller holds deadlineMu.
+func (b *requestBody) effectiveDeadline() time.Time {
+	switch {
+	case b.trailerLimit.IsZero():
+		return b.deadline
+	case b.deadline.IsZero() || b.trailerLimit.Before(b.deadline):
+		return b.trailerLimit
+	}
+	return b.deadline
 }
 
 // failed reports whether a body read ended in an error, including an early end.
@@ -890,6 +1131,11 @@ func (w *response) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// SetReadDeadline bounds the reads of the request body that are still to come, as http.ResponseController's
+// SetReadDeadline does; the zero time removes the bound. A body read that reaches the deadline fails with a timeout,
+// and a later read fails with the same error. Once the body has been read to its end the call has no effect.
+func (w *response) SetReadDeadline(d time.Time) error { return w.body.setDeadline(d) }
 
 // Flush sends the response head and the buffered body bytes to the client.
 func (w *response) Flush() {

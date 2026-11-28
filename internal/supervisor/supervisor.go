@@ -67,7 +67,9 @@ func NewLeaseRelay(publicPort int, workers workerlink.Source, token, version str
 	if publicPort <= 0 || publicPort > 65535 || workers == nil {
 		return nil, errors.New("model-gateway: the supervisor needs its public port and a worker lease source")
 	}
-	options := relay.Options{Workers: workers, Wait: waitAttempt, Version: version, SupervisorPID: pid}
+	// Every lease the underlying source hands over passes through deliverySource first, so that the public listener
+	// knows when an exchange is committed.
+	options := relay.Options{Workers: deliverySource{workers: workers}, Wait: waitAttempt, Version: version, SupervisorPID: pid}
 	if lost != nil {
 		options.Lost = func(l relay.Lost) { lost(l.Generation) }
 	}
@@ -77,7 +79,9 @@ func NewLeaseRelay(publicPort int, workers workerlink.Source, token, version str
 	}
 	drain := ordinary
 	if beforeDrain != nil {
-		options.Workers = drainSource{workers: workers, before: beforeDrain}
+		// The hand-over is recorded before the pre-step retires the lease's generation, so that a half-close after the
+		// retirement still lets the drain reach that generation; a refused pre-step closes the lease, which releases it.
+		options.Workers = drainSource{workers: deliverySource{workers: workers}, before: beforeDrain}
 		if drain, err = relay.New(options); err != nil {
 			return nil, err
 		}
@@ -121,7 +125,9 @@ func (h *leaseHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // to exclude, which may have ended. It is a private delivery rule for one public drain request and holds only for the
 // relay's current attempt loop (internal/supervisor/relay, deliver); drainSource is not a source to reuse elsewhere.
 // The stand-in's failed reads and writes also replace the class of the error that ended the real attempt, so a loss
-// journal that records an error type, or a stop-aware wait, must not be wired through it unchanged.
+// journal that records an error type, or a stop-aware wait, must not be wired through it unchanged. The one stop-aware
+// wait wired today, waitAttempt's stop after the client's half-close, reports a loss by its generation alone, which
+// the stand-in keeps.
 type drainSource struct {
 	workers workerlink.Source
 	before  func(workerlink.Lease) error
@@ -143,6 +149,10 @@ func (d drainSource) Acquire(ctx context.Context, exclude workerlink.Generation)
 		taken := req.taken
 		req.mu.Unlock()
 		if taken != nil {
+			// The stand-in is a hand-over too, so the client's half-close fences it as it fences a real one.
+			if dl := deliveryOf(ctx); dl != nil && dl.fenced() {
+				return nil, fencedError(ctx)
+			}
 			return taken, nil
 		}
 	}
@@ -150,8 +160,15 @@ func (d drainSource) Acquire(ctx context.Context, exclude workerlink.Generation)
 	if err != nil || lease == nil {
 		return lease, err
 	}
+	// From here the lease, and the hand-over the listener reserved for it, belong to this call until it returns the
+	// lease: a refusal or a panic of the pre-step, or anything else that ends the call early, closes it.
+	transferred := false
+	defer func() {
+		if !transferred {
+			_ = lease.Close()
+		}
+	}()
 	if err := d.before(lease); err != nil {
-		_ = lease.Close()
 		return nil, err
 	}
 	if req != nil {
@@ -159,6 +176,7 @@ func (d drainSource) Acquire(ctx context.Context, exclude workerlink.Generation)
 		req.taken = &takenLease{generation: lease.Generation(), pid: lease.PID(), authority: lease.Authority(), exited: lease.Exited(), local: lease.LocalAddr(), remote: lease.RemoteAddr()}
 		req.mu.Unlock()
 	}
+	transferred = true
 	return lease, nil
 }
 
@@ -188,16 +206,33 @@ func (l *takenLease) PID() int                          { return l.pid }
 func (l *takenLease) Authority() string                 { return l.authority }
 func (l *takenLease) Exited() <-chan struct{}           { return l.exited }
 
+// errHalfClosed is the stop signal of the relay's wait after the client's half-close.
+var errHalfClosed = errors.New("model-gateway: the client half-closed its connection; no further delivery attempt starts")
+
 // waitAttempt is the relay's pause between two delivery attempts: a timer that ends early, with the context's error,
-// when the request ends.
+// when the request ends, and with errHalfClosed, the relay's stop signal, once the client of a request that Serve
+// dispatched has half-closed. After that stop the relay makes no further attempt and answers as when its attempts have
+// run out: a request a worker took is reported lost, and the answer goes to output the listener drops.
 func waitAttempt(ctx context.Context, d time.Duration) error {
+	var fence <-chan struct{}
+	if dl := deliveryOf(ctx); dl != nil {
+		fence = dl.fence
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-fence:
+		return errHalfClosed
 	case <-timer.C:
-		return nil
+		// A fence raised by the time the timer fired wins, as select may pick either ready case.
+		select {
+		case <-fence:
+			return errHalfClosed
+		default:
+			return nil
+		}
 	}
 }
 
