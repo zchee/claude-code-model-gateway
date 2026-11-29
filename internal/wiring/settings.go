@@ -507,7 +507,10 @@ func (s Store) WriteEnv(scope, mode string, remove bool) error {
 	if !remove && mode == "compat" {
 		return errors.New("the remote-control compatibility mode is not supported; wire the default gateway URL")
 	}
-	return s.writeEnv(scope, remove)
+	if _, err := s.writeEnv(scope, remove); err != nil {
+		return err
+	}
+	return s.recordIfProject(scope)
 }
 
 func isProjectScope(scope string) bool {
@@ -525,27 +528,29 @@ func (s Store) recordIfProject(scope string) error {
 	return nil
 }
 
-// writeEnv follows lib/commands.js:1177-1218 for the default mode only. Publishing the stable launcher, which the
-// source does here, belongs to installation.
-func (s Store) writeEnv(scope string, removeAll bool) error {
+// writeEnv follows lib/commands.js:1177-1218 for the default mode only and returns one result per settings target
+// it inspected, in target order. Publishing the stable launcher, which the source does here, belongs to
+// installation, and recording the project belongs to the caller after success. A write's result describes the
+// verified direct assignment only, never the preparatory migration of the shared file.
+func (s Store) writeEnv(scope string, removeAll bool) ([]EditResult, error) {
 	if removeAll {
 		return s.removeEnv(scope)
 	}
 	// A committed project settings.json with gateway keys outranks the user file, so migrate it even for a
 	// user-scope write. This write is explicit, so a migrated compatibility URL becomes the gateway URL.
 	if _, err := s.migrateLegacy(true); err != nil {
-		return err
+		return nil, err
 	}
 	file, err := s.settingsPath(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := readSettingsForWrite(file); err != nil {
-		return err
+		return nil, err
 	}
 	forms, err := s.hookForms()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	block := s.EnvBlock("default")
 	if cache, err := s.Paths.DiscoveryCachePath(); err == nil {
@@ -562,69 +567,122 @@ func (s Store) writeEnv(scope string, removeAll bool) error {
 		}
 		return assignEnv(doc, file, block)
 	}
-	if _, err := s.writeSettings(file, change); err != nil {
-		return err
+	// Whether the write changed the file is what the settings writer reports for the attempt it committed; an
+	// explicit write assigns the requested pins over personal ones, so it preserves none.
+	var changed bool
+	if isProjectScope(scope) {
+		changed, err = s.writeProjectSettings(file, change)
+	} else {
+		changed, err = s.writeSettings(file, change)
+	}
+	if err != nil {
+		return nil, err
 	}
 	verified, err := readSettingsForWrite(file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, text(block[0].Value), true) {
-		return fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
+		return nil, fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return s.recordIfProject(scope)
+	return []EditResult{{File: file, Changed: changed}}, nil
 }
 
-func (s Store) removeEnv(scope string) error {
+// writeProjectSettings is writeSettings for an explicit write to a project settings file, which never lands in the
+// user settings file: the file each edit attempt opened is checked before change runs, and the target the
+// replacement verified is checked again at the final check before every commit attempt, with the user settings
+// name looked up anew each time. The check is conservative: a target that may be the user settings file is refused
+// too, including when the project directory is the home directory and both files are absent, because the two
+// different names then share one parent directory. Either check refuses with an error naming file, and no direct
+// assignment is published; work done before the write, such as the preparatory migration, the advisory cache
+// cleanup or the creation of the parent directory, may already have happened.
+func (s Store) writeProjectSettings(file string, change func(*document) error) (bool, error) {
+	userFile, err := s.settingsPath("user")
+	if err != nil {
+		return false, err
+	}
+	refusal := fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+	veto := func(parent fs.FileInfo, _ string, current fs.FileInfo) error {
+		if mayBeUserSettings(parent, current, userFile) {
+			return refusal
+		}
+		return nil
+	}
+	return s.writeSettingsChecked(file, func(doc *document, info fs.FileInfo) error {
+		if editTargetMayBeUserSettings(file, info, userFile) {
+			return refusal
+		}
+		return change(doc)
+	}, veto)
+}
+
+// removeEnv removes the gateway's wiring from the scope's settings file and, for the project scope, then from the
+// shared project file. When the shared removal fails, the verified result of the direct target is returned with
+// the error and the direct target is not rolled back.
+func (s Store) removeEnv(scope string) ([]EditResult, error) {
 	file, err := s.settingsPath(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	forms, err := s.hookForms()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.removeFromTargetFile(scope, file, forms); err != nil {
-		return err
+	direct, err := s.removeFromTargetFile(scope, file, forms)
+	if err != nil {
+		return nil, err
 	}
+	results := []EditResult{direct}
 	if scope == "project" {
-		if err := s.removeFromSharedProjectFile(forms); err != nil {
-			return err
+		shared, listed, err := s.removeFromSharedProjectFile(forms)
+		if err != nil {
+			return results, err
+		}
+		if listed {
+			results = append(results, shared)
 		}
 	}
-	return s.recordIfProject(scope)
+	return results, nil
 }
 
 // removeFromTargetFile removes gateway-owned entries, a value-matched gateway-owned socket entry, readiness hooks
 // and any present empty env object from the explicitly targeted settings file. For project scopes it verifies on
 // the opened file identity that the target does not alias user settings before any edit and on every retry. A
-// missing file is never created.
-func (s Store) removeFromTargetFile(scope, file string, forms hookForms) error {
+// missing file is never created; it is still the target the removal inspected, so its result is unchanged. The
+// result's Changed and PreservedPins come from the attempt the settings writer committed, and it is returned only
+// after a changed file's readback verified.
+func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditResult, error) {
 	var userFile string
 	checkUser := isProjectScope(scope)
 	if checkUser {
 		var err error
 		userFile, err = s.settingsPath("user")
 		if err != nil {
-			return err
+			return EditResult{}, err
 		}
 		if filepath.Clean(file) == filepath.Clean(userFile) {
-			return fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+			return EditResult{}, fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
 		}
 	}
 	_, targetInfo, err := readDocumentSnapshot(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return EditResult{File: file}, nil
 	}
 	if err != nil {
-		return err
+		return EditResult{}, err
 	}
 	if checkUser && userAliasState(targetInfo, userFile) {
-		return fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+		return EditResult{}, fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
 	}
-	var final document
+	var (
+		final     document
+		preserved []string
+	)
 	changed, err := s.writeSettingsInfo(file, func(doc *document, openInfo fs.FileInfo) error {
+		// The writer may run this edit again after another writer changed the file; only the attempt it
+		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
+		preserved = nil
 		if openInfo == nil {
 			return errUnchanged
 		}
@@ -646,64 +704,89 @@ func (s Store) removeFromTargetFile(scope, file string, forms hookForms) error {
 			if s.isOwnedSocket(doc.envValue(socketKey)) {
 				extra = []string{socketKey}
 			}
-			_, err = s.removeOwned(doc, true, extra...)
+			preserved, err = s.removeOwned(doc, true, extra...)
 		}
 		final = *doc
 		return err
 	})
-	if err != nil || !changed {
-		return err
+	if err != nil {
+		return EditResult{}, err
+	}
+	result := EditResult{File: file, Changed: changed, PreservedPins: preserved}
+	if !changed {
+		return result, nil
 	}
 	verified, err := readSettingsForWrite(file)
 	if err != nil {
-		return err
+		return EditResult{}, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	want, wantOK := final.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, want, wantOK) {
-		return fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
+		return EditResult{}, fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return nil
+	return result, nil
 }
 
 // removeFromSharedProjectFile clears value-matched gateway-owned entries and owned readiness hooks from the
 // project's shared .claude/settings.json during explicit project removal, deciding on the current state of the
 // shared path (so hard-linked local/shared files are both cleaned) while leaving user settings and unrelated
 // shared files untouched.
-func (s Store) removeFromSharedProjectFile(forms hookForms) error {
+//
+// It reports whether the shared file is listed as an inspected target: a shared file that is absent, or that is
+// the user settings file, is skipped and not listed; a present shared file holding nothing the gateway owns is
+// listed unchanged and its bytes are not touched. The result's Changed and PreservedPins come from the attempt the
+// settings writer committed, and a changed file is listed only after its readback verified.
+func (s Store) removeFromSharedProjectFile(forms hookForms) (EditResult, bool, error) {
 	sharedFile, err := s.settingsPath("project-shared")
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	userFile, err := s.settingsPath("user")
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	if filepath.Clean(sharedFile) == filepath.Clean(userFile) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	_, sharedInfo, err := readDocumentSnapshot(sharedFile)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	if sharedInfo != nil && userAliasState(sharedInfo, userFile) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
-	var final document
+	var (
+		final     document
+		listed    bool
+		preserved []string
+	)
 	changed, err := s.writeSettingsInfo(sharedFile, func(doc *document, openInfo fs.FileInfo) error {
+		// The writer may run this edit again after another writer changed the file; only the attempt it
+		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
+		listed, preserved = false, nil
 		if openInfo == nil {
 			return errUnchanged
 		}
 		if userAliasState(openInfo, userFile) {
 			return errUnchanged
 		}
+		listed = true
 		env, _ := doc.env()
 		hasOwnedEnv := len(s.ownedEntries(env)) > 0
 		hasOwnedSocket := s.isOwnedSocket(doc.envValue(socketKey))
 		hasOwnedHooks := forms.hasAnyOwned(doc.root)
+		if !hasOwnedEnv && !hasOwnedSocket {
+			// No env entry is removed, so every pin the file holds keeps a user's value.
+			for _, e := range s.expectedPins() {
+				if _, ok := doc.envValue(e.Key); ok {
+					preserved = append(preserved, e.Key)
+				}
+			}
+		}
 		if !hasOwnedEnv && !hasOwnedSocket && !hasOwnedHooks {
 			return errUnchanged
 		}
@@ -721,26 +804,34 @@ func (s Store) removeFromSharedProjectFile(forms hookForms) error {
 			if hasOwnedSocket {
 				extra = []string{socketKey}
 			}
-			if _, err := s.removeOwned(doc, false, extra...); err != nil {
+			var err error
+			if preserved, err = s.removeOwned(doc, false, extra...); err != nil {
 				return err
 			}
 		}
 		final = *doc
 		return nil
 	})
-	if err != nil || !changed {
-		return err
+	if err != nil {
+		return EditResult{}, false, err
+	}
+	if !listed {
+		return EditResult{}, false, nil
+	}
+	result := EditResult{File: sharedFile, Changed: changed, PreservedPins: preserved}
+	if !changed {
+		return result, true, nil
 	}
 	verified, err := readSettingsForWrite(sharedFile)
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	want, wantOK := final.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, want, wantOK) {
-		return fmt.Errorf("Could not verify gateway settings in %s", sharedFile) //nolint:staticcheck // The message is the source's user-facing wording.
+		return EditResult{}, false, fmt.Errorf("Could not verify gateway settings in %s", sharedFile) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return nil
+	return result, true, nil
 }
 
 func sameFile(a, b fs.FileInfo) bool {

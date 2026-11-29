@@ -14,6 +14,8 @@
 
 package wiring
 
+import "fmt"
+
 // EditResult describes a settings target inspected by an explicit wiring operation.
 type EditResult struct {
 	File          string
@@ -22,4 +24,20 @@ type EditResult struct {
 }
 
 // EditEnv applies explicit default wiring or removal and returns the results in target order.
-func (s Store) EditEnv(scope string, remove bool) ([]EditResult, error) { panic("not implemented") }
+//
+// The scope is "project" or "user". A project operation lists the project's local settings file and, for a
+// removal, then the shared project settings file when that file is present and is not the user settings file; a
+// user operation lists the user settings file alone. An absent direct removal target is listed unchanged and is not
+// created. Each result's Changed and PreservedPins come from the edit and the committed result of the settings
+// writer for that target, and a changed target is listed only after its readback verified. A write's result
+// describes the direct assignment, never the preparatory migration of the shared project file into the local one.
+//
+// When a later target fails, EditEnv returns the results of the targets already verified together with the error
+// and does not roll those targets back. It edits settings files only through the same path as [Store.WriteEnv]; it
+// registers no project, publishes no launcher, prints nothing and retires no mode file.
+func (s Store) EditEnv(scope string, remove bool) ([]EditResult, error) {
+	if scope != "project" && scope != "user" {
+		return nil, fmt.Errorf("wiring scope %q is neither project nor user", scope)
+	}
+	return s.writeEnv(scope, remove)
+}
