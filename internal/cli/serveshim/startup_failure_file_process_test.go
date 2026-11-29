@@ -88,6 +88,9 @@ const (
 
 	// sffTWorkerKey names the control socket on which the worker stand-in greets the test.
 	sffTWorkerKey = "SFFT_WORKER_CONTROL"
+	// sffTGreetingAck is the byte the test sends a worker stand-in once it has read the peer of the stand-in's greeting
+	// connection; until then the stand-in does not end on its own.
+	sffTGreetingAck byte = '+'
 	// sffTLingerKey, when set, keeps the stand-in running after its liveness pipe ended, until the test releases it or
 	// its own exit timer fires; it ignores SIGTERM meanwhile.
 	sffTLingerKey = "SFFT_WORKER_LINGER"
@@ -118,8 +121,11 @@ func sffTEntryArgs(selector, sentinel string) bool {
 // TestStartupFailureFileWorker is the worker stand-in's entry. Started otherwise than by the stand-in's launcher
 // script under a supervisor of TestStartupFailureFile, it returns without doing anything. The stand-in arms its exit
 // timer first, then greets the test with its pid on the control connection the row holds, before anything else. It
-// never reports a listener, says "parent gone" once its liveness pipe ends and then exits, unless it lingers. It
-// answers "alive?" with "alive" and exits on "release" or when the test closes the connection.
+// keeps that connection open, and does not end on its own, until the test has acknowledged the greeting with one byte,
+// which the test sends once it has read the connection's peer: some systems no longer name the peer of a connection
+// whose other end is closed. It never reports a listener, says "parent gone" once its liveness pipe ends and then
+// exits, unless it lingers. It answers "alive?" with "alive" and exits on "release" or when the test closes the
+// connection.
 func TestStartupFailureFileWorker(t *testing.T) {
 	control := os.Getenv(sffTWorkerKey)
 	if !sffTEntryArgs(sffTWorkerSelector, sffTWorkerSentinel) || control == "" || os.Getenv("MODEL_GATEWAY_CONTROL_FDS") != "3,4" {
@@ -143,13 +149,21 @@ func TestStartupFailureFileWorker(t *testing.T) {
 		signal.Ignore(syscall.SIGTERM)
 	}
 	live := os.NewFile(4, "parent liveness")
+	acked := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(io.Discard, live)
 		send("parent gone")
 		if !linger {
+			<-acked
 			os.Exit(0)
 		}
 	}()
+	// The acknowledgment precedes every command on the connection.
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != sffTGreetingAck {
+		os.Exit(0)
+	}
+	close(acked)
 	commands := bufio.NewScanner(conn)
 	for commands.Scan() {
 		switch commands.Text() {
@@ -780,8 +794,10 @@ func sffTControlSocket(t *testing.T, sc *sffTScope) (*net.UnixListener, string) 
 // socket before it does anything else, and keeps its connection until its process ends. A greeting counts only when
 // the pid it names is the kernel's peer pid of its connection and no other greeting named that pid; any other greeting,
 // and a connection whose greeting cannot be read, is kept as a rejection, which leaves the supervisor's scope
-// unconfirmed. Admission ends once the supervisor can start no more workers: an expired deadline on the listener stops
-// the accept loop without giving up the bound socket, which only a scope that confirmed its end closes.
+// unconfirmed. The peer is read before the stand-in is acknowledged, and a stand-in does not end on its own before
+// that, so voluntary exit cannot race the peer lookup. Admission ends once the supervisor can start no more workers: an
+// expired deadline on the listener stops the accept loop without giving up the bound socket, which only a scope that
+// confirmed its end closes.
 type sffTWorkers struct {
 	children chan *fixtureChild
 	ln       *net.UnixListener
@@ -828,6 +844,9 @@ func sffTAcceptWorkers(sc *sffTScope, ln *net.UnixListener) *sffTWorkers {
 			// Hang protection for a stand-in that stops talking; the rows wait for events, not for this deadline.
 			_ = conn.SetDeadline(time.Now().Add(sffTWorkerBound))
 			peer, peerErr := sffTPeerPID(conn)
+			// The peer has been read, so the stand-in may end from now on. A stand-in that is gone already finds the
+			// write failing; its greeting is still classified by the peer read above.
+			_, _ = conn.Write([]byte{sffTGreetingAck})
 			lines := bufio.NewScanner(conn)
 			if !lines.Scan() {
 				w.mu.Lock()
