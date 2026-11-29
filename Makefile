@@ -36,25 +36,6 @@ override require_test_venue = if [ -L hack ] || [ -L hack/venue-check ]; then \
 		printf '%s\n' 'not a test venue: hack/venue-check failed' >&2; exit 1; \
 	fi
 
-# Build the native test fixture once per process tier, after the venue guard, and link its identity.
-override run_native_process_tests = $(require_test_venue) && (set -eu; \
-	d=$$(mktemp -d "$${RUNNER_TEMP:-$${TMPDIR:-/tmp}}/mgwf.XXXXXXXX"); \
-	trap 'rm -rf -- "$$d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	start=$$(date +%s); \
-	raw=$$(od -An -N16 -tx1 /dev/urandom) || { printf '%s\n' 'native fixture tag: od failed' >&2; exit 1; }; \
-	tag=$$(printf '%s' "$$raw" | tr -d '[:space:]'); \
-	case "$$tag" in *[!0123456789abcdef]*) printf '%s\n' 'native fixture tag: not lowercase hexadecimal' >&2; exit 1;; esac; \
-	case "$$tag" in ????????????????????????????????) ;; *) printf '%s\n' 'native fixture tag: not 32 digits' >&2; exit 1;; esac; \
-	cc -std=c11 -O2 -Wall -Wextra -Werror -DFIXTURE_JOB=\"$$tag\" \
-		internal/gatewaytest/testdata/native-fixture.c -o "$$d/observer" >&2; \
-	chmod 0500 "$$d/observer"; \
-	case "$$(uname -s)" in Linux) sum=$$(sha256sum < "$$d/observer"); id=$$(stat -c '%d:%i' "$$d/observer");; \
-	Darwin) sum=$$(shasum -a 256 < "$$d/observer"); id=$$(stat -f '%d:%i' "$$d/observer");; \
-	*) printf '%s\n' 'unsupported native fixture venue' >&2; exit 1;; esac; \
-	printf 'native fixture build: %ss\n' "$$(($$(date +%s)-start))" >&2; \
-	MODEL_GATEWAY_TEST_NATIVE_IMAGE="$$d/observer" go test $(1) -count=1 -tags process \
-		-ldflags="-X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeFixtureIdentity=$$tag:$${sum%% *}:$$id" ./...)
-
 override run_script = if [ -f "hack/$@" ] && [ -x "hack/$@" ]; then \
 		"./hack/$@"; \
 	else \
@@ -127,13 +108,13 @@ test:
 	@$(require_test_venue) && go test -count=1 ./...
 
 test-process:
-	@$(call run_native_process_tests,)
+	@$(require_test_venue) && go test -count=1 -tags process ./...
 
 test-json:
 	@$(require_test_venue) && go test -json -count=1 ./...
 
 test-process-json:
-	@$(call run_native_process_tests,-json)
+	@$(require_test_venue) && go test -json -count=1 -tags process ./...
 
 .PHONY: test-race test-process-race test-race-json test-process-race-json
 
@@ -141,13 +122,13 @@ test-race:
 	@$(require_test_venue) && go test -race -count=1 ./...
 
 test-process-race:
-	@$(call run_native_process_tests,-race)
+	@$(require_test_venue) && go test -race -count=1 -tags process ./...
 
 test-race-json:
 	@$(require_test_venue) && go test -race -json -count=1 ./...
 
 test-process-race-json:
-	@$(call run_native_process_tests,-race -json)
+	@$(require_test_venue) && go test -race -json -count=1 -tags process ./...
 
 .PHONY: json-goldens toolschema-goldens toolschema-supplement fuzz-settings
 
