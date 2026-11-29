@@ -27,6 +27,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -469,31 +470,52 @@ const (
 	// is (test/gateway-ps-width.test.js:69).
 	fixtureThisInstall  = "/tmp/模型/.claude/plugins/cache/example/model-gateway/9.9.9"
 	fixtureOtherInstall = "/tmp/模型-foreign-install/.claude/plugins/cache/example/model-gateway/9.9.9"
+	// fixtureNotGateway is the script of the probe fixture that is no gateway at all.
+	fixtureNotGateway = "/tmp/模型/not-a-gateway.js"
 )
 
-// probeFixtures are four live processes with long command lines: a worker this root records, the Node gateway of
-// another install root, the Node gateway of this install, and a process that is no gateway at all.
+// probeFixtures are five live processes with long command lines: a worker this root records, the Node gateway of
+// another install root, the Node gateway of this install, a process that is no gateway at all, and a process whose
+// command line carries this root's proxy binary as an operand, as the source's proxy fixture carries its install's
+// (test/gateway-ps-width.test.js:101). marks holds, per fixture, the path and the sentinel it was launched with.
 type probeFixtures struct {
-	root                          string
-	own, foreign, legacy, unknown *child
+	root                                 string
+	own, foreign, legacy, unknown, proxy *child
+	marks                                map[string]fixtureMarks
 }
 
+// fixtureMarks are the path argument and the final sentinel argument a probe fixture was launched with: a probe
+// output that lost either is not the fixture's full command line.
+type fixtureMarks struct{ path, sentinel string }
+
 func (f probeFixtures) all() map[string]*child {
-	return map[string]*child{"own": f.own, "foreign": f.foreign, "legacy": f.legacy, "unknown": f.unknown}
+	return map[string]*child{"own": f.own, "foreign": f.foreign, "legacy": f.legacy, "unknown": f.unknown, "proxy": f.proxy}
 }
 
 func startProbeFixtures(t *testing.T, ctx context.Context) probeFixtures {
 	t.Helper()
+	sentinels := map[string]string{}
 	long := func(label string, command ...string) []string {
-		return append(command,
-			"--gw-ps-width-padding="+strings.Repeat("p", 160),
-			"--gw-ps-width-sentinel="+label+"-"+strconv.FormatInt(time.Now().UnixNano(), 16))
+		sentinels[label] = "--gw-ps-width-sentinel=" + label + "-" + strconv.FormatInt(time.Now().UnixNano(), 16)
+		return append(command, "--gw-ps-width-padding="+strings.Repeat("p", 160), sentinels[label])
 	}
 	f := probeFixtures{root: stateRoot(t)}
+	// The installed proxy binary's place under a state root (internal/cli/serveworker/collaborators.go); only the
+	// fixture's command line names it, no file is made there.
+	proxyBinary := filepath.Join(f.root, "bin", "claude-code-proxy")
 	f.own = startChild(t, "hold", long("own", "serve-worker")...)
 	f.foreign = startChild(t, "hold", long("foreign", fixtureOtherInstall+"/bin/model-gateway.js", "serve")...)
 	f.legacy = startChild(t, "hold", long("legacy", fixtureThisInstall+"/bin/model-gateway.js", "serve")...)
-	f.unknown = startChild(t, "hold", long("unknown", "/tmp/模型/not-a-gateway.js")...)
+	f.unknown = startChild(t, "hold", long("unknown", fixtureNotGateway)...)
+	f.proxy = startChild(t, "hold", long("proxy", proxyBinary)...)
+	// The own fixture's path is the executable it runs, as the gateway CLI's is.
+	f.marks = map[string]fixtureMarks{
+		"own":     {f.own.argv[0], sentinels["own"]},
+		"foreign": {fixtureOtherInstall + "/bin/model-gateway.js", sentinels["foreign"]},
+		"legacy":  {fixtureThisInstall + "/bin/model-gateway.js", sentinels["legacy"]},
+		"unknown": {fixtureNotGateway, sentinels["unknown"]},
+		"proxy":   {proxyBinary, sentinels["proxy"]},
+	}
 	own, _ := liveRecord(t, ctx, f.root, roleWorker, f.own)
 	seed(t, f.root, "own", own)
 	proxy, _ := liveRecord(t, ctx, f.root, roleProxy, f.unknown)
@@ -524,8 +546,25 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 	checks := map[string]func(t *testing.T){
 		"success: full command lines": func(t *testing.T) {
 			for name, c := range children {
-				if diff := gocmp.Diff(c.argv, samples[name].Argv); diff != "" {
-					t.Errorf("%s fixture argv (-want +got):\n%s", name, diff)
+				row, ok := table[c.pid]
+				if !ok {
+					t.Errorf("%s fixture %d is missing from the process table", name, c.pid)
+				}
+				m := f.marks[name]
+				for output, argv := range map[string][]string{"sample": samples[name].Argv, "table row": row.Argv} {
+					if len(argv) == 0 {
+						t.Errorf("%s fixture %s has no command line", name, output)
+						continue
+					}
+					if diff := gocmp.Diff(c.argv, argv); diff != "" {
+						t.Errorf("%s fixture %s argv (-want +got):\n%s", name, output, diff)
+					}
+					if !slices.Contains(argv, m.path) {
+						t.Errorf("%s fixture %s lost the fixture path %q; got %q", name, output, m.path, argv)
+					}
+					if !slices.Contains(argv, m.sentinel) {
+						t.Errorf("%s fixture %s was truncated before the sentinel %q; got %q", name, output, m.sentinel, argv)
+					}
 				}
 			}
 		},
@@ -570,6 +609,25 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 				if diff := gocmp.Diff([]any{id.ParentPID, id.Argv, id.Birth.Unix()}, []any{row.ParentPID, row.Argv, row.Birth.Unix()}); diff != "" {
 					t.Errorf("%s fixture table row and sample disagree (-sample +row):\n%s", name, diff)
 				}
+				if start := procinfo.LegacyStart(row.Birth); row.Birth.IsZero() || !lstart.MatchString(start) {
+					t.Errorf("%s fixture table row has no start, or its legacy start %q is not in the C locale's lstart form", name, start)
+				}
+			}
+			// Two further per-PID reads, each through a probe of its own, must agree on the command line, the
+			// formatted start and the parent.
+			for name, c := range children {
+				first, ferr := probe().Identity(ctx, c.pid)
+				second, serr := probe().Identity(ctx, c.pid)
+				if ferr != nil || serr != nil {
+					t.Errorf("%s fixture per-PID reads: %v; %v", name, ferr, serr)
+					continue
+				}
+				read := func(id procinfo.Identity) []any {
+					return []any{id.PID, id.Argv, procinfo.LegacyStart(id.Birth), id.ParentPID}
+				}
+				if diff := gocmp.Diff(read(first), read(second)); diff != "" {
+					t.Errorf("%s fixture's two per-PID reads disagree (-first +second):\n%s", name, diff)
+				}
 			}
 		},
 		"success: each fixture descends from this test process in the table": func(t *testing.T) {
@@ -598,11 +656,14 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 				reason string
 				legacy bool
 				image  bool
+				// membership asks the install-membership predicate about the foreign fixture's own command line.
+				membership bool
 			}{
 				"success: the recorded worker is ours": {record: "own", c: f.own, want: owner{ownership.Ours, f.own.pid}},
 				"error: the Node gateway of another install root is foreign": {
 					record: "own", c: f.foreign, want: owner{ownership.Foreign, f.foreign.pid},
 					reason: foreignReason(f.foreign.port, f.foreign.pid, fixtureOtherInstall, fixtureThisInstall), image: true,
+					membership: true,
 				},
 				"success: the Node gateway of this install is legacy":   {record: "own", c: f.legacy, want: owner{ownership.LegacyNode, f.legacy.pid}, legacy: true},
 				"error: an unrecorded process stays unknown":            {record: "unknown", c: f.unknown, want: owner{ownership.Unknown, f.unknown.pid}, reason: unknownRefusal},
@@ -628,6 +689,12 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 					}
 					if want := samples["foreign"].Image.Path; tt.image && got.Image != want {
 						t.Errorf("observed image %q; want the holder's executable %q", got.Image, want)
+					}
+					if tt.membership {
+						root, current, ours := legacy(samples["foreign"].Argv)
+						if diff := gocmp.Diff([]any{fixtureOtherInstall, fixtureThisInstall, false}, []any{root, current, ours}); diff != "" {
+							t.Errorf("install root, this install and membership of the foreign fixture's command line (-want +got):\n%s", diff)
+						}
 					}
 				})
 			}
