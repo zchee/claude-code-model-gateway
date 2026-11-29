@@ -37,6 +37,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/relay"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
 
@@ -47,8 +48,6 @@ const (
 	reportTimeout = 5 * time.Second
 	// maxReport is the longest accepted report line, newline included.
 	maxReport = 256
-	// respawnDelay is the pause before a worker that exited on its own is started again (lib/commands.js:2639).
-	respawnDelay = 50 * time.Millisecond
 	// exitWait bounds each wait for a stopping worker before it is signalled (lib/commands.js:2532-2546,2568-2571).
 	exitWait = 3 * time.Second
 	// birthWait bounds the sampling of a fresh child's kernel birth time for its pid record.
@@ -94,8 +93,13 @@ type shim struct {
 	// launching is set while a launch runs outside mu, so that no second launch begins meanwhile.
 	launching bool
 	// eligible is the current worker while its generation is published for relay, or nil.
-	eligible    *workerProc
-	respawn     *time.Timer
+	eligible *workerProc
+	// respawn is the timer that starts the replacement of a worker whose exit was acted on, armed with the pause crash
+	// gave for that exit.
+	respawn *time.Timer
+	// crash counts the consecutive quick crashes of every worker this supervisor started and gives the pause before
+	// each replacement; guarded by mu.
+	crash       workerproc.CrashSchedule
 	reportTimer *time.Timer
 	// reportEpoch identifies the installed report timer; a callback carrying another epoch is stale and does nothing.
 	reportEpoch uint64
@@ -131,8 +135,19 @@ type workerProc struct {
 	drainConn net.Conn
 	live      *os.File
 	report    *os.File
-	// ending is set once the supervisor observed the worker's exit and is about to end its generation.
+	// started is when the start of the worker's process returned; it is set before the worker is handed to any other
+	// goroutine and never changes.
+	started time.Time
+	// ending is set once the supervisor observed the worker's exit and is about to end its generation. It is set in the
+	// same critical section of the shim's mu as exitSeen, so the two agree for a reader that holds mu; ending is also
+	// read without it.
 	ending atomic.Bool
+	// exitSeen is set once the wait for the worker's exit returned; guarded by the shim's mu.
+	exitSeen bool
+	// intentional records that the supervisor, before the worker's exit was seen, took an action of its own that leads
+	// to that exit: it validated the worker's drain notice, or it disconnects the worker after a public drain's bound
+	// expired or after the worker's drain notice could not be answered; guarded by the shim's mu.
+	intentional bool
 	// exited is closed once the exit watcher has finished acting on the exit.
 	exited chan struct{}
 	// liveOnce closes live once, for the one action that owns the worker's end.
@@ -404,7 +419,8 @@ const drainRecoveryBound = 10 * time.Second
 // The generation's drain state is decided under mu and never undone: once its notice was validated or it ended, no
 // bound is armed; a bound acts only if it is still the one armed and the notice has not been validated, and it claims
 // the expiry in the same critical section, so that the notice and the expiry are ordered there. The process stopped
-// is the one captured in w, never a replacement.
+// is the one captured in w, never a replacement. An expiry that stops the worker marks its exit as one the supervisor
+// caused, in the same critical section, unless that exit was already seen.
 func (s *shim) armDrainRecoveryLocked(w *workerProc) {
 	// No bound for a worker that is no longer the current one, whose exit was observed, whose notice was validated,
 	// or once the supervisor stops, which also stops an armed bound: no timer outlives Run.
@@ -426,6 +442,10 @@ func (s *shim) armDrainRecoveryLocked(w *workerProc) {
 			s.mu.Unlock()
 			return
 		}
+		// The disconnect below causes the worker's exit, unless that exit was already seen.
+		if !w.exitSeen {
+			w.intentional = true
+		}
 		s.tasks.Add(1)
 		s.mu.Unlock()
 		defer s.tasks.Done()
@@ -437,7 +457,8 @@ func (s *shim) armDrainRecoveryLocked(w *workerProc) {
 }
 
 // endDrainRecovery records a transition of w's drain state under mu and disarms any armed bound: the validation of the
-// worker's notice (noticed) or the end of its generation. It reports false when the expiry was claimed first.
+// worker's notice (noticed) or the end of its generation. It reports false when the expiry was claimed first. A
+// validated notice marks the worker's exit as one the supervisor caused, unless that exit was already seen.
 func (s *shim) endDrainRecovery(w *workerProc, noticed bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -446,6 +467,9 @@ func (s *shim) endDrainRecovery(w *workerProc, noticed bool) bool {
 			return false
 		}
 		w.drain.noticed = true
+		if !w.exitSeen {
+			w.intentional = true
+		}
 	} else {
 		w.drain.ended = true
 	}
@@ -812,12 +836,14 @@ func (s *shim) spawn() (*workerProc, error) {
 	// channel. The supervisor holds the only write end of the liveness pipe.
 	cmd.ExtraFiles = transfer
 	err = s.startUnderFence(cmd)
+	// The worker's uptime, which its crash schedule reads, counts from the return of its start.
+	started := time.Now()
 	closeTransfer()
 	if err != nil {
 		return nil, err
 	}
 	ok = true
-	w := &workerProc{cmd: cmd, pid: cmd.Process.Pid, generation: generation, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
+	w := &workerProc{cmd: cmd, pid: cmd.Process.Pid, started: started, generation: generation, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
 	// The child's identity evidence is captured now, while its pid is still pinned: nothing has reaped it, because its
 	// only reaper, the exit watcher, starts only once the spawn returned. A failed capture is kept: the worker's
 	// publications then fail with it, so it never becomes eligible, and nothing probes the number again.
@@ -1050,7 +1076,8 @@ func (s *shim) reportExpired(epoch uint64) {
 	warn()
 }
 
-// awaitExit ends an exited worker's generation, journals its exit, tells its waiters and schedules its replacement.
+// awaitExit ends an exited worker's generation, journals its exit, tells its waiters and schedules its replacement
+// after the pause the crash schedule gives for that exit.
 // Until the supervisor acts on the exit it keeps the generation's listener, so no other program can take its port
 // meanwhile. Then the worker stops being current and its generation is ended, which withdraws its admission, ends the
 // relay's waits on it and releases its listener and drain channel, before the exit is journaled.
@@ -1059,16 +1086,25 @@ func (s *shim) reportExpired(epoch uint64) {
 // section that detaches the worker orders its exit against a stop's capture: a stop that captured the worker first
 // makes the exit record wait for the stop's records and keeps the worker's end; otherwise the watcher owns that end
 // and closes the worker's liveness itself.
+//
+// The exit's uptime runs from the return of the worker's start to the return of its wait, whatever holds the watcher
+// afterwards, and whether the supervisor caused the exit is read once, when the exit is seen: a claim after that
+// changes nothing.
 func (s *shim) awaitExit(w *workerProc) {
 	if hook := hooksOf(s.lifetime).exitAwaiting; hook != nil {
 		hook(w.pid)
 	}
 	err := s.reap(w)
+	exitedAt := time.Now()
 	// The exit evidence is published in one section under mu, right after the reap and before any hook or action on
-	// the exit, so that a drain claim, which decides under mu, refuses this worker from here on. Only the evidence is
-	// published here for now; the disarm, the detach and every cleanup wait below stay outside this section.
+	// the exit, so that a drain claim, which decides under mu, refuses this worker from here on, and so that a claim of
+	// the exit as the supervisor's own, which also decides under mu, either came before and is read here or changes
+	// nothing. Only the evidence is published here for now; the disarm, the detach and every cleanup wait below stay
+	// outside this section.
 	s.mu.Lock()
 	w.ending.Store(true)
+	w.exitSeen = true
+	intentional := w.intentional
 	close(w.waited)
 	s.mu.Unlock()
 	holdExitObservation(s.lifetime, w.pid)
@@ -1119,8 +1155,9 @@ func (s *shim) awaitExit(w *workerProc) {
 	close(w.exited)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Once a stop won, the exit is not counted and nothing is armed.
 	if !s.stopped {
-		s.respawn = time.AfterFunc(respawnDelay, s.respawnWorker)
+		s.respawn = time.AfterFunc(s.crash.Exit(exitedAt.Sub(w.started), intentional), s.respawnWorker)
 	}
 }
 
@@ -1182,6 +1219,10 @@ func (s *shim) readDrain(w *workerProc) {
 			// this answer then neither disconnects it nor reports a stop it did not request.
 			s.mu.Lock()
 			owned := !s.stopped && s.claimTerminationLocked(w, terminatorDrain)
+			// The disconnect below causes the worker's exit, unless that exit was already seen.
+			if owned && !w.exitSeen {
+				w.intentional = true
+			}
 			s.mu.Unlock()
 			if !owned {
 				return
