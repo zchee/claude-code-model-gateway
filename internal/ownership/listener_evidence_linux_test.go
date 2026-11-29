@@ -653,6 +653,145 @@ func randomLoopback() netip.Addr {
 	return netip.AddrFrom4([4]byte{127, byte(1 + rand.IntN(254)), byte(rand.Uint32()), byte(1 + rand.IntN(254))})
 }
 
+// portAttempts is how many numbers listenLoopback takes from the kernel before it gives up.
+const portAttempts = 32
+
+// listenLoopback binds a TCP listener on the IPv4 address addr at a number the kernel chooses, and keeps it only when
+// the host's TCP tables show no other listening socket on that number at that moment: the listener lookup by port
+// number counts every listening socket of the number on any address, so a number another address of the host already
+// listens on would make the row's own listener ambiguous. Otherwise it closes the listener and binds again; after
+// portAttempts numbers, or when the tables cannot be read, it fails the test as a fixture error. It reads the kernel's
+// tables only. The caller closes the listener.
+func listenLoopback(t testing.TB, addr netip.Addr) net.Listener {
+	t.Helper()
+	tried := make([]uint16, 0, portAttempts)
+	for range portAttempts {
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp4", netip.AddrPortFrom(addr, 0).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		local := ln.Addr().(*net.TCPAddr).AddrPort()
+		bound := netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
+		listening, err := listeningSockets("/proc", bound.Port())
+		keep, err := keepLoopbackPort(bound, listening, err)
+		if keep {
+			return ln
+		}
+		_ = ln.Close()
+		if err != nil {
+			t.Fatalf("fixture error: cannot tell whether another socket of this host listens on the number of %v: %v", bound, err)
+		}
+		tried = append(tried, bound.Port())
+	}
+	t.Fatalf("fixture error: another socket of this host already listened on every number the kernel gave a listener on %v; numbers tried: %v", addr, tried)
+	return nil
+}
+
+// listeningSockets returns the local address of every listening row of both TCP tables under the process table root
+// whose port is port. A kernel without IPv6 has no tcp6 table and so no IPv6 rows, as the listener lookup treats it;
+// any other failed read, a table without its header, a row that cannot be decoded and a row of that port whose state
+// is not two hexadecimal digits are errors, since the rows they hide were not observed.
+func listeningSockets(root string, port uint16) ([]netip.AddrPort, error) {
+	var listening []netip.AddrPort
+	for _, table := range []string{"tcp", "tcp6"} {
+		path := filepath.Join(root, "net", table)
+		data, err := os.ReadFile(path)
+		if table == "tcp6" && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		header, body, ok := strings.Cut(string(data), "\n")
+		if !ok || !strings.Contains(header, "local_addr") {
+			return nil, fmt.Errorf("%s has no header line naming the local address: %q", path, header)
+		}
+		for line := range strings.SplitSeq(body, "\n") {
+			f := strings.Fields(line)
+			if len(f) == 0 {
+				continue
+			}
+			if len(f) < 10 {
+				return nil, fmt.Errorf("short row of %s: %q", path, line)
+			}
+			local, rowPort, ok := decodeLocal(f[1])
+			if !ok {
+				return nil, fmt.Errorf("undecodable local address in %s: %q", path, f[1])
+			}
+			if rowPort != port {
+				continue
+			}
+			if _, err := hex.DecodeString(f[3]); err != nil || len(f[3]) != 2 {
+				return nil, fmt.Errorf("undecodable state in %s: %q", path, f[3])
+			}
+			if f[3] != "0A" {
+				continue
+			}
+			addr, err := netip.ParseAddrPort(local)
+			if err != nil {
+				return nil, fmt.Errorf("undecodable local address in %s: %q: %w", path, f[1], err)
+			}
+			listening = append(listening, addr)
+		}
+	}
+	return listening, nil
+}
+
+// procLocal spells ap as the kernel's TCP tables print a local address: each 32-bit word of the address in host byte
+// order, then the port, in hexadecimal. It is the inverse of decodeLocal.
+func procLocal(ap netip.AddrPort) string {
+	raw := ap.Addr().AsSlice()
+	b := make([]byte, len(raw))
+	for i := 0; i < len(raw); i += 4 {
+		binary.BigEndian.PutUint32(b[i:], binary.NativeEndian.Uint32(raw[i:]))
+	}
+	return fmt.Sprintf("%X:%04X", b, ap.Port())
+}
+
+// TestListeningSockets decides which rows of a TCP table the loopback listener's check reads as the listening sockets
+// of a port, and that a row of that port whose state is not two hexadecimal digits fails the check instead of being
+// read as not listening.
+func TestListeningSockets(t *testing.T) {
+	const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	own := netip.MustParseAddrPort("127.4.5.6:35917")
+	row := func(local netip.AddrPort, state string) string {
+		return fmt.Sprintf("   0: %s 00000000:0000 %s 00000000:00000000 00:00000000 00000000  1000        0 4242 1\n", procLocal(local), state)
+	}
+	tests := map[string]struct {
+		tcp     string
+		want    []netip.AddrPort
+		wantErr bool
+	}{
+		"success: the listening rows of the port are its listening sockets": {
+			tcp:  header + row(own, "0A") + row(netip.MustParseAddrPort("127.0.0.1:35917"), "01") + row(netip.MustParseAddrPort("127.0.0.1:8080"), "0A"),
+			want: []netip.AddrPort{own},
+		},
+		"error: a row of the port with a malformed state is a fixture error": {
+			tcp:     header + row(own, "0A") + row(netip.MustParseAddrPort("100.115.114.122:35917"), "0Z"),
+			wantErr: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "net"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "net", "tcp"), []byte(tt.tcp), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := listeningSockets(root, own.Port())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("listeningSockets(%q, %d) = %v, %v; want an error: %t; table:\n%s", root, own.Port(), got, err, tt.wantErr, tt.tcp)
+			}
+			if diff := gocmp.Diff(tt.want, got, gocmp.Comparer(func(a, b netip.AddrPort) bool { return a == b })); diff != "" {
+				t.Errorf("listening sockets of port %d (-want +got):\n%s", own.Port(), diff)
+			}
+		})
+	}
+}
+
 // TestListenerFailureEvidence decides that the proc evidence the listener failure messages print names the listening
 // row of a port and its holder, with the holder's relation to this test process, and that the recorder returns and
 // keeps the answer of the lookup it wraps and drops it when its test ends. The row is asserted to be present, never
@@ -667,11 +806,7 @@ func TestListenerFailureEvidence(t *testing.T) {
 	}{
 		"success: a listener of this test process names this process": {
 			open: func(t *testing.T) (uint16, listeningRow, string) {
-				var lc net.ListenConfig
-				ln, err := lc.Listen(t.Context(), "tcp4", netip.AddrPortFrom(randomLoopback(), 0).String())
-				if err != nil {
-					t.Fatal(err)
-				}
+				ln := listenLoopback(t, randomLoopback())
 				t.Cleanup(func() { _ = ln.Close() })
 				local := ln.Addr().(*net.TCPAddr).AddrPort()
 				return local.Port(), listeningRow{"tcp", local.String(), []int{self}}, ", this test process"
@@ -763,11 +898,7 @@ func TestListenerEvidenceAfterContextEnd(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			var lc net.ListenConfig
-			ln, err := lc.Listen(t.Context(), "tcp4", netip.AddrPortFrom(randomLoopback(), 0).String())
-			if err != nil {
-				t.Fatal(err)
-			}
+			ln := listenLoopback(t, randomLoopback())
 			t.Cleanup(func() { _ = ln.Close() })
 			local := ln.Addr().(*net.TCPAddr).AddrPort()
 			ctx, cancel := context.WithCancel(t.Context())

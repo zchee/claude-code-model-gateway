@@ -18,6 +18,8 @@ package ownership_test
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
@@ -34,3 +36,17 @@ func recordLookups(_ *testing.T, a ownership.Authority) (ownership.Authority, *l
 // listenerEvidence adds nothing on macOS, which has no proc filesystem to read the listener tables from, so a failure
 // message there stays as it was.
 func listenerEvidence(context.Context, uint16, *lookupRecorder, string) string { return "" }
+
+// listenLoopback binds a TCP listener on the IPv4 address addr at a number the kernel chooses and keeps it. Unlike the
+// Linux version it does not check whether another address of the host already listens on that number: this package's
+// existing listener lookup on macOS starts a process (lsof), and this helper adds no reader of the kernel's socket list
+// there. The caller closes the listener.
+func listenLoopback(t testing.TB, addr netip.Addr) net.Listener {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp4", netip.AddrPortFrom(addr, 0).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}

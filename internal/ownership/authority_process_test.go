@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -50,14 +51,10 @@ func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
 		// store-outcome-reconcile reconciles one record in a child, for the store's named pipe row.
 		storeOutTReconcileHelperName: storeOutTReconcileHelper,
-		// hold binds a loopback listener, reports "pid port" on the report descriptor and stays alive until its
-		// standard input ends. Its arguments only shape its command line.
+		// hold binds a loopback listener through listenLoopback, reports "pid port" on the report descriptor and
+		// stays alive until its standard input ends. Its arguments only shape its command line.
 		"hold": func(t testing.TB, _ []string) {
-			var cfg net.ListenConfig
-			ln, err := cfg.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			ln := listenLoopback(t, netip.MustParseAddr("127.0.0.1"))
 			defer func() { _ = ln.Close() }()
 			// The first output tells the parent that the runner's output copier, started after the process handle
 			// was set, is running.
