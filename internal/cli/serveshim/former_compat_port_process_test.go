@@ -47,8 +47,9 @@ import (
 
 // Process ownership in these tests. No test code signals or probes a process by its number. No test connects to the
 // former compatibility port, and the one request a row sends goes to the public port the row reserved for its
-// supervisor, while the row holds a validated duplicate of that port's listening socket of this process. The one kind of process a row starts is the stand-in worker:
-// this test binary, run through the row's own launcher script (which only execs it) by the supervisor under test.
+// supervisor, while the row holds a validated duplicate of that port's listening socket of this process, which does
+// not allow sharing its address. The one kind of process a row starts is the stand-in worker: this test binary, run
+// through the row's own launcher script (which only execs it) by the supervisor under test.
 // The supervisor alone starts it, may signal it, through its own process handle, and reaps it. The stand-in arms its
 // own exit timer, fcpTStandInLife, as the first statement of its own code, before it adopts anything; before that it
 // runs the venue guard, which bounds itself. It also ends when its supervisor's liveness pipe closes and when the
@@ -111,37 +112,38 @@ func fcpTEndpoint(fd int) (local netip.AddrPort, ok bool, err error) {
 	return netip.AddrPort{}, false, nil
 }
 
-// fcpTListening reports whether the socket fd listens. known is false where the system does not report it: macOS
-// does not implement SO_ACCEPTCONN and fails it with ENOPROTOOPT (xnu tests/sockopt_sol_socket.c, as
-// internal/workerlink/listenstate_other.go records). gone is true for a number closed since it was probed.
-func fcpTListening(fd int) (listening, known, gone bool, err error) {
-	v, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+// fcpTListens reports whether the socket fd, which fcpTEndpoint found bound to local, listens, as this system's
+// fcpTListening reads it; every IPv4 and IPv6 stream socket has an answer there. gone is true, with no error, only
+// when the state query fails with EBADF or ENOTSOCK: the number was closed, or reused for something that is not a
+// socket, since it was probed. Every other failure of the state query is returned, whatever the number holds by then,
+// and fails the observation: it decides nothing, and nothing is left undecided. On macOS that includes ECONNRESET,
+// which the state query answers for a TCP socket whose inpcb or tcpcb is gone (xnu bsd/netinet/tcp_usrreq.c:2301-2308).
+func fcpTListens(fd int, local netip.AddrPort) (listening, gone bool, err error) {
+	listening, err = fcpTListening(fd)
 	switch {
+	case err == nil:
+		return listening, false, nil
 	case errors.Is(err, unix.EBADF), errors.Is(err, unix.ENOTSOCK):
-		return false, true, true, nil
-	case errors.Is(err, unix.ENOPROTOOPT):
-		return false, false, false, nil
-	case err != nil:
-		return false, true, false, fmt.Errorf("listening state of descriptor %d: %w", fd, err)
+		return false, true, nil
 	}
-	return v != 0, true, false, nil
+	return false, false, fmt.Errorf("listening state of descriptor %d, bound to %s: %w", fd, local, err)
 }
 
 // fcpTPortState is what an observation found among this process's sockets bound to one port: the distinct local
-// addresses bound to it, those that listen, and those whose listening state the system does not report.
+// addresses bound to it, and those that listen.
 type fcpTPortState struct {
 	Bound     []string
 	Listening []string
-	Unknown   []string
 }
 
 // fcpTObservePort lists the distinct local addresses of this process's IPv4 and IPv6 stream sockets bound to port, on
-// any address, and which of them listen. It probes descriptor numbers without opening anything and asks each socket
-// only about itself; it connects to nothing. The supervisor under test runs in this process, so a socket it binds is
-// one of them. A socket bound to the port proves nothing by itself; no socket bound to it proves that nothing of this
-// process listens there.
+// any address, and which of them listen. It reads each descriptor number once, in ascending order, at the moment it
+// reaches it, without opening anything, and asks each socket only about itself; it connects to nothing. The
+// observation is not atomic: a socket that moves to a number the scan has already passed is not seen. The supervisor
+// under test runs in this process, so a socket it binds is one of them. Each socket the scan finds bound to the port
+// is decided, listening or not, or the observation fails; a socket bound there proves nothing by itself.
 func fcpTObservePort(port int) (fcpTPortState, error) {
-	bound, listening, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	bound, listening := map[string]bool{}, map[string]bool{}
 	for fd := range fcpTDescriptorLimit() {
 		local, ok, err := fcpTEndpoint(fd)
 		if err != nil {
@@ -150,7 +152,7 @@ func fcpTObservePort(port int) (fcpTPortState, error) {
 		if !ok || int(local.Port()) != port {
 			continue
 		}
-		on, known, gone, err := fcpTListening(fd)
+		on, gone, err := fcpTListens(fd, local)
 		switch {
 		case err != nil:
 			return fcpTPortState{}, err
@@ -159,10 +161,7 @@ func fcpTObservePort(port int) (fcpTPortState, error) {
 		}
 		address := local.String()
 		bound[address] = true
-		switch {
-		case !known:
-			unknown[address] = true
-		case on:
+		if on {
 			listening[address] = true
 		}
 	}
@@ -172,7 +171,7 @@ func fcpTObservePort(port int) (fcpTPortState, error) {
 		}
 		return slices.Sorted(maps.Keys(set))
 	}
-	return fcpTPortState{Bound: sorted(bound), Listening: sorted(listening), Unknown: sorted(unknown)}, nil
+	return fcpTPortState{Bound: sorted(bound), Listening: sorted(listening)}, nil
 }
 
 // fcpTControls binds, in a temporary environment of the row's own, fixture listeners on freshly allocated ports, one
@@ -201,9 +200,10 @@ func fcpTControls(t *testing.T) []net.Listener {
 	return controls
 }
 
-// fcpTCheckControls fails the test unless the observation finds each control listener's own address on its port:
-// bound, and listening, or with a listening state the system does not report, which is logged. Other addresses on
-// the same port number are not the control's business: the IPv4 and IPv6 controls can legally get the same number.
+// fcpTCheckControls fails the test unless the observation finds each control listener's own address on its port,
+// bound and listening, so that the observation is shown to decide a listener of each address family this system has
+// at that moment: the IPv6 control is the positive control for IPv6 sockets. Other addresses on the same port number
+// are not the control's business: the IPv4 and IPv6 controls can legally get the same number.
 func fcpTCheckControls(t *testing.T, controls []net.Listener, when string) {
 	t.Helper()
 	for _, ln := range controls {
@@ -214,22 +214,19 @@ func fcpTCheckControls(t *testing.T, controls []net.Listener, when string) {
 			t.Errorf("control %s %s: %v", address, when, err)
 			continue
 		}
-		type seen struct{ Bound, Listening, Unknown bool }
-		observed := seen{Bound: slices.Contains(got.Bound, address), Listening: slices.Contains(got.Listening, address), Unknown: slices.Contains(got.Unknown, address)}
+		type seen struct{ Bound, Listening bool }
+		observed := seen{Bound: slices.Contains(got.Bound, address), Listening: slices.Contains(got.Listening, address)}
 		want := seen{Bound: true, Listening: true}
-		if observed.Unknown {
-			t.Logf("control %s %s: this system does not report whether it listens; only its binding is calibrated", address, when)
-			want = seen{Bound: true, Unknown: true}
-		}
 		if diff := gocmp.Diff(want, observed); diff != "" {
 			t.Errorf("control %s %s: the observation of the row's own fixture listener, among %+v (-want +got):\n%s", address, when, got, diff)
 		}
 	}
 }
 
-// fcpTCheckSilent fails the test when a socket of this process, the supervisor's, listens on port on any address, or
-// when the observation fails. A socket bound to the port whose listening state this system does not report leaves the
-// point undecided, which is logged; it is never taken for silence. The controls are checked at the same moment.
+// fcpTCheckSilent fails the test when the scan of this process's descriptors finds a socket, the supervisor's, that
+// listens on port on any address, or when the observation fails. On both systems each socket the scan finds bound to
+// the port is decided, so only sockets that do not listen leave the check passing; the scan reads each number once
+// and is not atomic. The controls are checked at the same moment.
 func fcpTCheckSilent(t *testing.T, port int, controls []net.Listener, when string) {
 	t.Helper()
 	fcpTCheckControls(t, controls, when)
@@ -239,18 +236,17 @@ func fcpTCheckSilent(t *testing.T, port int, controls []net.Listener, when strin
 		t.Errorf("observing the former compatibility port %d %s: %v; an observation that fails decides nothing", port, when, err)
 	case len(got.Listening) != 0:
 		t.Errorf("listeners on the former compatibility port %d %s: %v; want none: with no hosts block nothing may accept a connection there", port, when, got.Listening)
-	case len(got.Unknown) != 0:
-		t.Logf("not decided on this system: sockets bound to the former compatibility port %d %s (%v), whose listening state it does not report", port, when, got.Unknown)
 	}
 }
 
 // fcpTHoldEndpoint finds this process's socket that listens on want, duplicates it close-on-exec and validates the
 // duplicate, not the descriptor number, which could have been closed and reused since it was probed. While the
 // duplicate is held the socket stays open and bound, so no other socket can take that address, unless the socket
-// allows sharing it with SO_REUSEPORT, which is checked on the duplicate too. release closes the duplicate. undecided
-// is set, with nothing held, where the system does not report whether a socket listens, or where the socket allows
-// sharing or its sharing option cannot be read. The test fails when no socket of this process listens on want.
-func fcpTHoldEndpoint(t *testing.T, want netip.AddrPort) (release func(), undecided string) {
+// allows sharing it with SO_REUSEPORT, which is checked on the duplicate too. release closes the duplicate. The test
+// fails, with nothing held and no request sent, when no socket of this process listens on want, when a state query
+// fails, and when ownership of that listener cannot be established: its sharing option cannot be read, or it allows
+// sharing. None of these ends the row without failing it.
+func fcpTHoldEndpoint(t *testing.T, want netip.AddrPort) (release func()) {
 	t.Helper()
 	for fd := range fcpTDescriptorLimit() {
 		local, ok, err := fcpTEndpoint(fd)
@@ -275,15 +271,12 @@ func fcpTHoldEndpoint(t *testing.T, want netip.AddrPort) (release func(), undeci
 			}
 			continue
 		}
-		listening, known, _, err := fcpTListening(dup)
+		listening, gone, err := fcpTListens(dup, want)
 		switch {
 		case err != nil:
 			_ = unix.Close(dup)
 			t.Fatalf("validate the duplicate of descriptor %d: %v; no request is sent", fd, err)
-		case !known:
-			_ = unix.Close(dup)
-			return nil, "this system does not report whether a socket listens"
-		case !listening:
+		case gone, !listening:
 			_ = unix.Close(dup)
 			continue
 		}
@@ -293,15 +286,15 @@ func fcpTHoldEndpoint(t *testing.T, want netip.AddrPort) (release func(), undeci
 		switch {
 		case err != nil:
 			_ = unix.Close(dup)
-			return nil, fmt.Sprintf("whether the listener allows SO_REUSEPORT cannot be read (%v)", err)
+			t.Fatalf("ownership of the public listener %s cannot be established: whether it allows SO_REUSEPORT cannot be read: %v; no request is sent, and the row cannot pass without it", want, err)
 		case shared != 0:
 			_ = unix.Close(dup)
-			return nil, "the listener allows another listener to share its address with SO_REUSEPORT"
+			t.Fatalf("ownership of the public listener %s cannot be established: it allows another listener to share its address with SO_REUSEPORT; no request is sent, and the row cannot pass without it", want)
 		}
-		return func() { _ = unix.Close(dup) }, ""
+		return func() { _ = unix.Close(dup) }
 	}
 	t.Fatalf("no socket of this process listens on %s; no request is sent", want)
-	return nil, ""
+	return nil
 }
 
 // fcpTHostsFile returns the path of a hosts file in a directory of the test's own, holding content, or absent when
@@ -322,21 +315,18 @@ func fcpTHostsFile(t *testing.T, content string) string {
 }
 
 // fcpTGetModels sends the primary GET /v1/models, as a client of the gateway does, without the control token, to the
-// public port the row reserved for its supervisor, and returns the status. It sends nothing, and fails the test, when
-// the supervisor printed any other endpoint; and it sends only while it holds a validated duplicate of that endpoint's
-// listening socket of this process, which must not allow sharing its address. sent is false, with the point logged as
-// undecided, where that cannot be established.
-func fcpTGetModels(t *testing.T, s *ownedShim, public int) (status int, sent bool) {
+// public port the row reserved for its supervisor, and returns the status. It sends the request only while it holds
+// a validated duplicate of that endpoint's listening socket of this process, which must not allow sharing its
+// address, and keeps holding it until the answer was read. It never returns without having sent the request: it
+// fails the test when the supervisor printed any other endpoint, when that ownership cannot be established, and when
+// the request gets no answer.
+func fcpTGetModels(t *testing.T, s *ownedShim, public int) (status int) {
 	t.Helper()
 	want := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(public))
 	if s.public != want.String() {
 		t.Fatalf("the supervisor printed the endpoint %s; want the public port the row reserved for it, %s; no request is sent", s.public, want)
 	}
-	release, undecided := fcpTHoldEndpoint(t, want)
-	if undecided != "" {
-		t.Logf("not decided: %s, so %s cannot be shown to be this row's own listener; no request is sent", undecided, want)
-		return 0, false
-	}
+	release := fcpTHoldEndpoint(t, want)
 	defer release()
 	// Hang protection only.
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -353,7 +343,7 @@ func fcpTGetModels(t *testing.T, s *ownedShim, public int) (status int, sent boo
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode, true
+	return resp.StatusCode
 }
 
 // fcpTStandIn is the stand-in worker's own code. Its first statement arms its exit timer; it then serves its
@@ -550,11 +540,13 @@ func fcpTStartShim(t *testing.T, env map[string]string) *ownedShim {
 
 // TestFormerCompatibilityPortSilent checks that a supervisor given a known nonzero CODEX_GATEWAY_COMPAT_PORT, with no
 // hosts block, has no listener on that port, on any address: none once its worker reported, and none once a GET
-// /v1/models was answered 200. The port is one the test reserved for this run and left unbound, so that a supervisor
-// whose bind of it would fail cannot pass by failing quietly. The observation lists this process's own sockets, the
-// supervisor's, and connects to nothing; fixture listeners the row holds on freshly allocated ports calibrate it at
-// each moment. The supervisor's public port is reserved by the row too, so that the request reaches this row's
-// supervisor and no other listener.
+// /v1/models was answered 200, which every row that can pass requires and then checks. The row reserves the number
+// against cooperating tests and leaves it unbound. At two observation points it scans this process's descriptors; it
+// does not test connection refusal. The scan decides on Linux and on macOS whether each socket it finds bound to the
+// port listens, and connects to nothing; fixture listeners the row holds on freshly allocated
+// ports calibrate it at each moment, on each address family this system has. The supervisor's public port is reserved
+// by the row too, and the request is sent only while the row holds that port's listener, so that it reaches this
+// row's supervisor and no other listener.
 //
 // These rows are not the gate that checks a fixture with the Node-managed hosts block; no row maps api.anthropic.com.
 func TestFormerCompatibilityPortSilent(t *testing.T) {
@@ -588,14 +580,11 @@ func TestFormerCompatibilityPortSilent(t *testing.T) {
 			child.command(t, "report", "reported")
 			fcpTCheckSilent(t, compat, controls, "once the worker reported")
 
-			status, sent := fcpTGetModels(t, s, public)
-			if sent {
-				if diff := gocmp.Diff(http.StatusOK, status); diff != "" {
-					t.Fatalf("GET /v1/models once the worker reported (-want +got):\n%s", diff)
-				}
-				// Catches a supervisor that opens the listener only once a request is relayed.
-				fcpTCheckSilent(t, compat, controls, "once a GET /v1/models was answered")
+			if diff := gocmp.Diff(http.StatusOK, fcpTGetModels(t, s, public)); diff != "" {
+				t.Fatalf("GET /v1/models once the worker reported (-want +got):\n%s", diff)
 			}
+			// Catches a supervisor that opens the listener only once a request is relayed.
+			fcpTCheckSilent(t, compat, controls, "once a GET /v1/models was answered")
 			s.cancel()
 			joinRun(t, s)
 		})
@@ -604,7 +593,9 @@ func TestFormerCompatibilityPortSilent(t *testing.T) {
 
 // TestFormerCompatibilityPortPrimaryModels checks that while another program holds the port named by
 // CODEX_GATEWAY_COMPAT_PORT, a known nonzero port the test reserved for this run, the supervisor starts and the
-// primary GET /v1/models on its public listener, on a port the row reserved too, answers 200. The holder answers
+// primary GET /v1/models on its public listener, on a port the row reserved too, answers 200. The row sends that
+// request in every run that can pass, only while it holds the public listener, and requires the 200 while the holder
+// still holds the former compatibility port: the holder is released only after the comparison. The holder answers
 // every request with its own 421, so a request that reached it is not mistaken for the worker's answer.
 func TestFormerCompatibilityPortPrimaryModels(t *testing.T) {
 	t.Parallel()
@@ -626,11 +617,9 @@ func TestFormerCompatibilityPortPrimaryModels(t *testing.T) {
 			child := s.nextChild(t)
 			child.command(t, "serve", "serving")
 			child.command(t, "report", "reported")
-			status, sent := fcpTGetModels(t, s, public)
-			if sent {
-				if diff := gocmp.Diff(tc.want, status); diff != "" {
-					t.Errorf("primary GET /v1/models while port %d is held by another program (-want +got):\n%s", compat, diff)
-				}
+			// The holder keeps the former compatibility port until the status was compared.
+			if diff := gocmp.Diff(tc.want, fcpTGetModels(t, s, public)); diff != "" {
+				t.Errorf("primary GET /v1/models while port %d is held by another program (-want +got):\n%s", compat, diff)
 			}
 			s.cancel()
 			joinRun(t, s)
