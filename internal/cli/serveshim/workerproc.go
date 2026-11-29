@@ -104,6 +104,11 @@ type shim struct {
 	// startCmd starts a prepared worker command; nil means (*exec.Cmd).Start. Only the package's tests set it, to hold
 	// a launch at a barrier of their own.
 	startCmd func(*exec.Cmd) error
+	// observeChild, waitWorker and releaseWorker stand in for observeExit, (*exec.Cmd).Wait and (*os.Process).Release
+	// in a worker's reap; nil means those. Only the package's tests set them, to decide a reap without a process.
+	observeChild  func(pid int) error
+	waitWorker    func(*exec.Cmd) error
+	releaseWorker func(*os.Process) error
 
 	// startupGeneration is the generation Run chooses once, before the bind, for the supervisor's record and proofs.
 	startupGeneration string
@@ -177,8 +182,15 @@ var errNotOwnChild = errors.New("the process is not this supervisor's child")
 // stop is requested; the child stays unreaped and its gate open until the action that owns the worker's end has
 // finished its escalation, and only then is the gate closed and the child reaped.
 func (s *shim) reap(w *workerProc) error {
+	observe, wait := s.observeChild, s.waitWorker
+	if observe == nil {
+		observe = observeExit
+	}
+	if wait == nil {
+		wait = (*exec.Cmd).Wait
+	}
 	pid := w.cmd.Process.Pid
-	switch err := observeExit(pid); {
+	switch err := observe(pid); {
 	case err == nil:
 		w.closeSignals()
 	case errors.Is(err, errNotOwnChild):
@@ -193,7 +205,7 @@ func (s *shim) reap(w *workerProc) error {
 		<-w.terminated
 		w.closeSignals()
 	}
-	return w.cmd.Wait()
+	return wait(w.cmd)
 }
 
 // closeSignals closes w's signal gate under sigMu: no signal is sent to w after it returns.
