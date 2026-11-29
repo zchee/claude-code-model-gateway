@@ -36,3 +36,6 @@ func openLog(path string) (*os.File, error) {
 }
 
 func signalName(sig syscall.Signal) string { return strconv.Itoa(int(sig)) }
+
+// bindCode names a failure to bind by the error's own text: this system offers no table of symbolic errno names.
+func bindCode(err error) string { return err.Error() }

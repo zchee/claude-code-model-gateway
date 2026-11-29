@@ -121,3 +121,14 @@ func signalName(sig syscall.Signal) string {
 	}
 	return strconv.Itoa(int(sig))
 }
+
+// bindCode names a failure to bind as the source prints error.code: the errno's symbolic name for a system error, and
+// the error's own text for any other failure or an errno without a name.
+func bindCode(err error) string {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		if name := unix.ErrnoName(errno); name != "" {
+			return name
+		}
+	}
+	return err.Error()
+}

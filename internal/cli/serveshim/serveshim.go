@@ -37,6 +37,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
@@ -63,7 +64,13 @@ type Options struct {
 // first claim decides the records and the exit status, and a failure that lost is printed once. Run returns nil after
 // an orderly stop and an error when the supervisor stops with exit status 1. It prints only non-fatal diagnostics on
 // Stderr; the caller reports the returned error.
-func Run(ctx context.Context, opts Options) error {
+//
+// Once its own pid record is committed, immediately before the readiness line, it removes the startup-failure record
+// an earlier supervisor left. Every return after the startup generation is chosen writes that record once, with this
+// supervisor's pid and that generation: the text of the error Run returns, a bind failure's with its remedy, or, after
+// an orderly stop, the text of a listener failure that lost to it. An orderly stop without one writes nothing. Neither
+// a failed removal nor a failed write stops the supervisor or changes what Run returns; each is one warning line.
+func Run(ctx context.Context, opts Options) (runErr error) {
 	env := newEnvironment(opts.Environment)
 	stdout, stderr := writerOr(opts.Stdout), writerOr(opts.Stderr)
 	resolver := paths.New(env.lookup, opts.Home, func() (string, error) {
@@ -118,6 +125,9 @@ func Run(ctx context.Context, opts Options) error {
 	defer func() {
 		s.files.Record("supervisor-exit", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "exitCode": exitCode})
 	}()
+	// Registered before every other cleanup of Run, so that it runs after them: the record is written once the guardian
+	// record is removed and the listener closed, and before the supervisor-exit record.
+	defer func() { s.recordFailure(runErr) }()
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
@@ -130,7 +140,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(publicPort)))
 	if err != nil {
-		return fmt.Errorf("model-gateway: shim supervisor cannot bind 127.0.0.1:%d: %w", publicPort, err)
+		return s.bindFailure(ctx, resolver, publicPort, err)
 	}
 	defer func() { _ = listener.Close() }()
 	bound := listener.Addr().(*net.TCPAddr).Port
@@ -172,6 +182,10 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		served <- err
 	}()
+	if err := s.files.ClearStartupFailure(); err != nil {
+		// A stale record that cannot be removed does not stop a supervisor that serves.
+		s.logf("model-gateway: could not remove the earlier startup-failure record: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
 	_, _ = fmt.Fprintf(stdout, "model-gateway shim supervisor listening on 127.0.0.1:%d\n", bound)
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
 	s.tasks.Go(s.startWorker)
@@ -259,6 +273,49 @@ func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) er
 	default:
 	}
 	return d.err
+}
+
+// bindFailure is the error of a public listener that could not bind port, formed as the source forms it with the
+// stable command in place of the script: the code, which is the errno's symbolic name for a system error and the
+// error's own text otherwise, then the remedy. Only when the code is EADDRINUSE and the listener lookup, through the
+// probe the supervisor's environment configures and under ctx, identifies one holder does the remedy start with that
+// holder's pid; every other lookup result leaves it out. A stable command that cannot be resolved ends the message
+// after the code, without a lookup. Neither the lookup nor the resolution replaces the code.
+func (s *shim) bindFailure(ctx context.Context, resolver paths.Resolver, port int, err error) error {
+	code := bindCode(err)
+	message := fmt.Sprintf("model-gateway: shim supervisor cannot bind 127.0.0.1:%d: %s", port, code)
+	home, homeErr := resolver.GatewayHome()
+	if homeErr != nil {
+		return errors.New(message)
+	}
+	stable := filepath.Join(home, "bin", "model-gateway")
+	remedy := fmt.Sprintf(`run "%s" stop, then "%s" ensure.`, stable, stable)
+	if code == "EADDRINUSE" {
+		if holder := procinfo.New(s.env.lookup).Listener(ctx, uint16(port)); holder.State == procinfo.ListenerIdentified && holder.PID > 0 {
+			remedy = fmt.Sprintf("PID %d owns 127.0.0.1:%d; %s", holder.PID, port, remedy)
+		}
+	}
+	return errors.New(message + "; " + remedy)
+}
+
+// recordFailure writes the startup-failure record for a Run that returns err, with the supervisor's pid and its one
+// startup generation: err's text, or, when err is nil, the text of the listener failure the winning orderly decision
+// kept, whether Run's wait or its teardown received it. Nothing is written when neither exists. A failed write is one
+// warning line and changes nothing Run returns.
+func (s *shim) recordFailure(err error) {
+	if err == nil {
+		s.mu.Lock()
+		if d := s.shutdown; d != nil {
+			err = d.listenerErr
+		}
+		s.mu.Unlock()
+		if err == nil {
+			return
+		}
+	}
+	if werr := s.files.WriteStartupFailure(s.pid, &s.startupGeneration, err.Error()); werr != nil {
+		s.logf("model-gateway: could not write the startup-failure record: %s\n", strings.ReplaceAll(werr.Error(), "\n", "; "))
+	}
 }
 
 // startupGenerationOf returns the startup generation the environment supplies, or a fresh one, and refuses a supplied value that is not valid UTF-8.
