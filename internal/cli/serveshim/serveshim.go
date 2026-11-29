@@ -138,7 +138,10 @@ func Run(ctx context.Context, opts Options) error {
 		// The public listener would relay to itself, or the worker could never bind its port.
 		return samePortError(bound)
 	}
-	handler, err := supervisor.NewLeaseRelay(bound, relayWorkers{s}, token, opts.Version, s.pid, nil, s.retireForDrain)
+	handler, err := supervisor.NewPublic(supervisor.PublicOptions{
+		PublicPort: bound, Workers: relayWorkers{s}, Token: token, Version: opts.Version, SupervisorPID: s.pid,
+		Lost: s.journalLost, Wait: s.waitAttempt, BeforeDrain: s.retireForDrain,
+	})
 	if err != nil {
 		return err
 	}

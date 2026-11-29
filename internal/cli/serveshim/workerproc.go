@@ -35,6 +35,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/relay"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
 
@@ -133,6 +134,8 @@ type workerProc struct {
 	liveOnce sync.Once
 	// drain is the generation's drain state; guarded by the shim's mu.
 	drain drainState
+	// publicDrain is set once an authenticated public drain claimed this worker; guarded by the shim's mu.
+	publicDrain bool
 	// startRecorded is closed once the worker's start is journaled.
 	startRecorded chan struct{}
 	// term is the action that ends this worker's liveness and escalates; guarded by the shim's mu.
@@ -303,25 +306,80 @@ func (r relayWorkers) Acquire(ctx context.Context, exclude workerlink.Generation
 	return lease, err
 }
 
-// retireForDrain withdraws the admission of the generation lease reached before the relay sends it an authenticated
-// drain request, so that the worker has no admission left once it receives the drain. Only the current worker's
-// generation is retired; a lease to any other is refused.
+// retireForDrain decides, before the relay sends a byte of an authenticated public drain on lease, whether lease's
+// generation takes that drain. It is one decision under mu, ordered there against the stop, the current worker's exit
+// and other drains. A stopping supervisor, a generation that is not the current worker's, and a current worker whose
+// exit was seen refuse the drain and change nothing, so no generation took it. Otherwise the drain claims the worker in
+// that same critical section: its generation's admission is withdrawn, so that no lease is given for it after the
+// claim, and the bound for the worker's announcement is armed unless the worker has already announced its drain. A
+// lease of the claimed generation that was dialled before the retirement and reaches this point after the claim is
+// accepted as well, with nothing armed again: the worker receives both drains.
 func (s *shim) retireForDrain(lease workerlink.Lease) error {
-	s.mu.Lock()
-	w := s.current
-	stopped := s.stopped
-	s.mu.Unlock()
-	if stopped || w == nil || workerlink.Generation(w.generation) != lease.Generation() {
-		return errors.New("model-gateway: the drain reached a worker generation that is not the current one")
+	if hook := hooksOf(s.lifetime).drainClaim; hook != nil {
+		hook(lease.PID())
 	}
-	w.res.Retire()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.current
+	switch {
+	case s.stopped:
+		return errors.New("model-gateway: the supervisor is stopping; the drain reached no worker")
+	case w == nil || workerlink.Generation(w.generation) != lease.Generation():
+		return errors.New("model-gateway: the drain reached a worker generation that is not the current one")
+	case w.ending.Load():
+		return errors.New("model-gateway: the drain reached a worker whose exit was seen")
+	case w.publicDrain:
+		return nil
+	}
+	w.publicDrain = true
 	if s.eligible == w {
 		s.eligible = nil
 	}
-	s.mu.Unlock()
-	s.armDrainRecovery(w)
+	s.armDrainRecoveryLocked(w)
+	// Retire takes only the registry's own lock; it is called inside the claim because a lease is selected from the
+	// registry, not from s.eligible, so a retirement after the unlock would let a fresh dial follow the claim.
+	w.res.Retire()
 	return nil
+}
+
+// errStopping is the relay's stop signal once the supervisor's stop has won; it is no context error.
+var errStopping = errors.New("model-gateway: the supervisor is stopping; no further delivery attempt starts")
+
+// waitAttempt is the relay's pause between two delivery attempts. It returns nil once d has passed, ctx's error when
+// the request ends first, and errStopping once the stop notice ends, which the winning stop does before it disconnects
+// or waits for anything; a stop ends a pause already under way. When the timer and an ended request or stop are ready
+// together, the request's end and then the stop win over the timer.
+func (s *shim) waitAttempt(ctx context.Context, d time.Duration) error {
+	stop := s.preparation().Done()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stop:
+		return errStopping
+	case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-stop:
+			return errStopping
+		default:
+			return nil
+		}
+	}
+}
+
+// journalLost journals a request a worker took and never answered, as the relay reports it, and returns once the
+// append was attempted: the relay answers the request only after it. The worker is named only when its pid is known,
+// and the error type is the relay's.
+func (s *shim) journalLost(l relay.Lost) {
+	fields := map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "outcome": "response-lost", "errorType": l.ErrorType}
+	if l.WorkerPID > 0 {
+		fields["child"] = map[string]any{"component": "worker", "pid": l.WorkerPID}
+	}
+	s.files.Record("worker-request-lost", fields)
 }
 
 // drainRecoveryBound is how long a worker whose generation a public drain retired has to announce its drain before
@@ -331,17 +389,15 @@ func (s *shim) retireForDrain(lease workerlink.Lease) error {
 // worker whose announcement waits behind either is not stopped.
 const drainRecoveryBound = 10 * time.Second
 
-// armDrainRecovery bounds how long w may stay retired by a public drain without announcing it: should the drain never
-// reach it, admission stays withdrawn, the drain is not sent again, and when the bound passes only that worker is
-// stopped, as the immediate stop does; its exit then ends its generation.
+// armDrainRecoveryLocked bounds how long w may stay retired by a public drain without announcing it: should the drain
+// never reach it, admission stays withdrawn, the drain is not sent again, and when the bound passes only that worker is
+// stopped, as the immediate stop does; its exit then ends its generation. The caller holds mu.
 //
 // The generation's drain state is decided under mu and never undone: once its notice was validated or it ended, no
 // bound is armed; a bound acts only if it is still the one armed and the notice has not been validated, and it claims
 // the expiry in the same critical section, so that the notice and the expiry are ordered there. The process stopped
 // is the one captured in w, never a replacement.
-func (s *shim) armDrainRecovery(w *workerProc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *shim) armDrainRecoveryLocked(w *workerProc) {
 	// No bound for a worker that is no longer the current one, whose exit was observed, whose notice was validated,
 	// or once the supervisor stops, which also stops an armed bound: no timer outlives Run.
 	if s.stopped || s.current != w || w.ending.Load() || w.drain.noticed || w.drain.ended || w.drain.expired || w.drain.timer != nil {
@@ -882,9 +938,14 @@ func (s *shim) awaitExit(w *workerProc) {
 		hook(w.pid)
 	}
 	err := s.reap(w)
-	close(w.waited)
-	holdExitObservation(s.lifetime, w.pid)
+	// The exit evidence is published in one section under mu, right after the reap and before any hook or action on
+	// the exit, so that a drain claim, which decides under mu, refuses this worker from here on. Only the evidence is
+	// published here for now; the disarm, the detach and every cleanup wait below stay outside this section.
+	s.mu.Lock()
 	w.ending.Store(true)
+	close(w.waited)
+	s.mu.Unlock()
+	holdExitObservation(s.lifetime, w.pid)
 	s.endDrainRecovery(w, false)
 	s.mu.Lock()
 	// Every journal barrier the exit record must follow is collected here and waited for after the unlock.
@@ -1078,6 +1139,9 @@ type testHooks struct {
 	// joining runs in a caller of finishStop that did not win, immediately before it starts to wait for the winner's
 	// completion.
 	joining func()
+	// drainClaim runs in the pre-step of an authenticated public drain, with the pid of the lease's worker, before the
+	// supervisor takes its lock to decide whether that worker takes the drain; it decides only once it returns.
+	drainClaim func(pid int)
 }
 
 // hooksKey is the private context key of a testHooks value.

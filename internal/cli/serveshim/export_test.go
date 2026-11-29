@@ -72,6 +72,10 @@ type Hooks struct {
 	// Joining runs in a caller of the stop's completion that did not win, immediately before it starts to wait for the
 	// winner's completion.
 	Joining func()
+	// DrainClaim runs in the pre-step of an authenticated public drain, with the pid of the worker its lease reached,
+	// before the supervisor takes its lock to decide whether that worker takes the drain; it decides only once it
+	// returns.
+	DrainClaim func(pid int)
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -86,5 +90,6 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		escalating: hooks.Escalating, reportExpiring: hooks.ReportExpiring,
 		serveEnded: hooks.ServeEnded,
 		joining:    hooks.Joining,
+		drainClaim: hooks.DrainClaim,
 	})
 }

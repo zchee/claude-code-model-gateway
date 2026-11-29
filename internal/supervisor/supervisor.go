@@ -26,7 +26,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -41,52 +40,56 @@ const (
 	shutdownGrace = 5 * time.Second
 )
 
-// newLeaseHandler constructs the handler for an already bound public port that reaches workers only through leases
-// from workers, never by a port number. The recipient of a relayed request is the generation a lease reached: a body
-// taken by one generation is sent again only to a newer generation and only before response headers were relayed.
-// lost is called once, with the generation that took the body, when a request is answered with the 503 that forbids
-// a retry: when that generation is still current as the attempts run out, and also when the connection of the last
-// attempt reached a generation and then failed, whether or not that generation is still current, as the source does.
-func newLeaseHandler(publicPort int, workers workerlink.Source, token, version string, pid int, lost func(workerlink.Generation)) (http.Handler, error) {
-	return NewLeaseRelay(publicPort, workers, token, version, pid, lost, nil)
+// PublicOptions supplies the production handler of the supervisor's public listener.
+type PublicOptions struct {
+	// PublicPort is the bound public port.
+	PublicPort int
+	// Workers gives connection leases to the current worker generation.
+	Workers workerlink.Source
+	// Token is the validated control token.
+	Token string
+	// Version is the supervisor version added to the worker's health document.
+	Version string
+	// SupervisorPID is the supervisor process identifier added to the worker's health document.
+	SupervisorPID int
+	// Lost receives one report for each request a worker took and never answered.
+	Lost func(relay.Lost)
+	// Wait pauses between delivery attempts and returns a non-context error once the supervisor stops.
+	Wait func(context.Context, time.Duration) error
+	// BeforeDrain decides, for the lease of an authenticated public drain, whether that lease's generation takes the drain.
+	BeforeDrain func(workerlink.Lease) error
 }
 
-// NewLeaseRelay constructs the handler for an already bound public port that reaches workers only through leases from
-// workers, as newLeaseHandler describes; delivery is the relay package's. It answers the public routes itself: the
-// Host check, the token check of /restart and /drain, and /restart.
-//
-// beforeDrain is called for an authenticated public POST /drain, once for each lease acquired for that request, after
-// the lease is handed over and before any byte is written on it; nil means no pre-step. An error closes that lease
-// unused and the attempt counts as refused: nothing was sent, so no generation took the request and no loss is
-// reported. The foreground supervisor uses it to withdraw the generation's admission before the worker receives the
-// drain.
-func NewLeaseRelay(publicPort int, workers workerlink.Source, token, version string, pid int, lost func(workerlink.Generation), beforeDrain func(workerlink.Lease) error) (http.Handler, error) {
-	if !validToken(token) {
+// NewPublic constructs the production handler for an already bound public port.
+func NewPublic(o PublicOptions) (http.Handler, error) {
+	if !validToken(o.Token) {
 		return nil, errors.New("model-gateway: the supervisor needs a valid local control token before serving")
 	}
-	if publicPort <= 0 || publicPort > 65535 || workers == nil {
+	if o.PublicPort <= 0 || o.PublicPort > 65535 || o.Workers == nil {
 		return nil, errors.New("model-gateway: the supervisor needs its public port and a worker lease source")
+	}
+	if o.Wait == nil {
+		return nil, errors.New("model-gateway: the supervisor needs a wait between delivery attempts")
 	}
 	// Every lease the underlying source hands over passes through deliverySource first, so that the public listener
 	// knows when an exchange is committed.
-	options := relay.Options{Workers: deliverySource{workers: workers}, Wait: waitAttempt, Version: version, SupervisorPID: pid}
-	if lost != nil {
-		options.Lost = func(l relay.Lost) { lost(l.Generation) }
+	options := relay.Options{
+		Workers: deliverySource{workers: o.Workers}, Lost: o.Lost, Wait: halfCloseAware(o.Wait), Version: o.Version, SupervisorPID: o.SupervisorPID,
 	}
 	ordinary, err := relay.New(options)
 	if err != nil {
 		return nil, err
 	}
 	drain := ordinary
-	if beforeDrain != nil {
+	if o.BeforeDrain != nil {
 		// The hand-over is recorded before the pre-step retires the lease's generation, so that a half-close after the
 		// retirement still lets the drain reach that generation; a refused pre-step closes the lease, which releases it.
-		options.Workers = drainSource{workers: deliverySource{workers: workers}, before: beforeDrain}
+		options.Workers = drainSource{workers: deliverySource{workers: o.Workers}, before: o.BeforeDrain}
 		if drain, err = relay.New(options); err != nil {
 			return nil, err
 		}
 	}
-	return &leaseHandler{publicPort: publicPort, token: token, relay: ordinary, drain: drain}, nil
+	return &leaseHandler{publicPort: o.PublicPort, token: o.Token, relay: ordinary, drain: drain}, nil
 }
 
 // leaseHandler answers the public routes and hands every other request to the relay; an authenticated drain goes to
@@ -104,9 +107,9 @@ func (h *leaseHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pathOnly == "/drain" && r.Method == http.MethodPost {
-		// One drain request retires at most one generation: its attempts share one record of the generation the
-		// pre-step retired for it.
-		h.drain.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), drainRequestKey{}, &drainRequest{})))
+		// One drain request reaches one generation at most: once a lease was handed over for it, the relay never asks
+		// for another, so the drain is never delivered to a replacement.
+		h.drain.ServeHTTP(w, r.WithContext(relay.OneGeneration(r.Context())))
 		return
 	}
 	h.relay.ServeHTTP(w, r)
@@ -114,48 +117,12 @@ func (h *leaseHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // drainSource gives the drain relay its leases: each lease the underlying source hands over passes before first; a
 // lease it refuses is closed unused and the refusal is the attempt's result.
-//
-// Once before has accepted a lease for a drain request, that request has retired that lease's generation, and no
-// later attempt of the same request reaches any generation: each one is given a lease that stands for the retired
-// generation and fails before a byte is written, so the relay never delivers the drain to a replacement and, when the
-// retired generation ended without an answer, answers the request as one that generation took, with the 503 that
-// forbids a resend.
-//
-// This breaks the workerlink.Source contract on purpose: the stand-in lease belongs to the generation the relay asked
-// to exclude, which may have ended. It is a private delivery rule for one public drain request and holds only for the
-// relay's current attempt loop (internal/supervisor/relay, deliver); drainSource is not a source to reuse elsewhere.
-// The stand-in's failed reads and writes also replace the class of the error that ended the real attempt, so a loss
-// journal that records an error type, or a stop-aware wait, must not be wired through it unchanged. The one stop-aware
-// wait wired today, waitAttempt's stop after the client's half-close, reports a loss by its generation alone, which
-// the stand-in keeps.
 type drainSource struct {
 	workers workerlink.Source
 	before  func(workerlink.Lease) error
 }
 
-// drainRequestKey is the private context key of a drain request's drainRequest.
-type drainRequestKey struct{}
-
-// drainRequest records the generation the pre-step retired for one drain request.
-type drainRequest struct {
-	mu    sync.Mutex
-	taken *takenLease
-}
-
 func (d drainSource) Acquire(ctx context.Context, exclude workerlink.Generation) (workerlink.Lease, error) {
-	req, _ := ctx.Value(drainRequestKey{}).(*drainRequest)
-	if req != nil {
-		req.mu.Lock()
-		taken := req.taken
-		req.mu.Unlock()
-		if taken != nil {
-			// The stand-in is a hand-over too, so the client's half-close fences it as it fences a real one.
-			if dl := deliveryOf(ctx); dl != nil && dl.fenced() {
-				return nil, fencedError(ctx)
-			}
-			return taken, nil
-		}
-	}
 	lease, err := d.workers.Acquire(ctx, exclude)
 	if err != nil || lease == nil {
 		return lease, err
@@ -171,68 +138,40 @@ func (d drainSource) Acquire(ctx context.Context, exclude workerlink.Generation)
 	if err := d.before(lease); err != nil {
 		return nil, err
 	}
-	if req != nil {
-		req.mu.Lock()
-		req.taken = &takenLease{generation: lease.Generation(), pid: lease.PID(), authority: lease.Authority(), exited: lease.Exited(), local: lease.LocalAddr(), remote: lease.RemoteAddr()}
-		req.mu.Unlock()
-	}
 	transferred = true
 	return lease, nil
 }
 
-// errDrainTaken is the failure of every attempt of a drain request after the one whose generation it retired.
-var errDrainTaken = errors.New("model-gateway: this drain request already retired a worker generation and is not sent to another")
-
-// takenLease stands for the generation a drain request retired. It connects to nothing: every read and write fails at
-// once with errDrainTaken, so an attempt on it writes no byte anywhere.
-type takenLease struct {
-	generation    workerlink.Generation
-	pid           int
-	authority     string
-	exited        <-chan struct{}
-	local, remote net.Addr
-}
-
-func (l *takenLease) Read([]byte) (int, error)          { return 0, errDrainTaken }
-func (l *takenLease) Write([]byte) (int, error)         { return 0, errDrainTaken }
-func (l *takenLease) Close() error                      { return nil }
-func (l *takenLease) LocalAddr() net.Addr               { return l.local }
-func (l *takenLease) RemoteAddr() net.Addr              { return l.remote }
-func (l *takenLease) SetDeadline(time.Time) error       { return nil }
-func (l *takenLease) SetReadDeadline(time.Time) error   { return nil }
-func (l *takenLease) SetWriteDeadline(time.Time) error  { return nil }
-func (l *takenLease) Generation() workerlink.Generation { return l.generation }
-func (l *takenLease) PID() int                          { return l.pid }
-func (l *takenLease) Authority() string                 { return l.authority }
-func (l *takenLease) Exited() <-chan struct{}           { return l.exited }
-
 // errHalfClosed is the stop signal of the relay's wait after the client's half-close.
 var errHalfClosed = errors.New("model-gateway: the client half-closed its connection; no further delivery attempt starts")
 
-// waitAttempt is the relay's pause between two delivery attempts: a timer that ends early, with the context's error,
-// when the request ends, and with errHalfClosed, the relay's stop signal, once the client of a request that Serve
-// dispatched has half-closed. After that stop the relay makes no further attempt and answers as when its attempts have
-// run out: a request a worker took is reported lost, and the answer goes to output the listener drops.
-func waitAttempt(ctx context.Context, d time.Duration) error {
-	var fence <-chan struct{}
-	if dl := deliveryOf(ctx); dl != nil {
-		fence = dl.fence
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-fence:
-		return errHalfClosed
-	case <-timer.C:
-		// A fence raised by the time the timer fired wins, as select may pick either ready case.
-		select {
-		case <-fence:
-			return errHalfClosed
-		default:
-			return nil
+// halfCloseAware returns the relay's pause between two delivery attempts: wait, with the client's half-close of a
+// request that Serve dispatched checked before and after it. The request's end is checked first and returns the
+// context's error; a half-close found then returns errHalfClosed, the relay's stop signal, without waiting, or in place
+// of wait's own result. The relay pauses only with no lease open, so a half-close during the pause also ends the
+// request context, which ends a context-aware wait at once. After that stop the relay makes no further attempt and
+// answers as when its attempts have run out: a request a worker took is reported lost, and the answer goes to output
+// the listener drops. A request that Serve did not dispatch pauses with wait alone.
+func halfCloseAware(wait func(context.Context, time.Duration) error) func(context.Context, time.Duration) error {
+	return func(ctx context.Context, d time.Duration) error {
+		dl := deliveryOf(ctx)
+		if dl == nil {
+			return wait(ctx, d)
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if dl.fenced() {
+			return errHalfClosed
+		}
+		err := wait(ctx, d)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if dl.fenced() {
+			return errHalfClosed
+		}
+		return err
 	}
 }
 
