@@ -102,18 +102,24 @@ func checkTree(root string, targets []build.Context) error {
 			return nil
 		}
 		var issues []error
-		for _, tags := range [][]string{nil, {"process"}} {
-			label := "default"
-			if len(tags) != 0 {
-				label = "process"
-			}
+		// Rehearsal tests are only ever built together with the process tag,
+		// so there is no set with the rehearsal tag alone. Each set reports at
+		// most one target, and a failing set never stops the next one.
+		for _, set := range []struct {
+			label string
+			tags  []string
+		}{
+			{"default", nil},
+			{"process", []string{"process"}},
+			{"process,rehearsal", []string{"process", "rehearsal"}},
+		} {
 		platforms:
 			for _, ctx := range targets {
-				ctx.BuildTags = tags
+				ctx.BuildTags = set.tags
 				for _, cgo := range []bool{false, true} {
 					ctx.CgoEnabled = cgo
 					if err := checkPackage(ctx, path, names); err != nil {
-						issues = append(issues, fmt.Errorf("%s/%s cgo=%t %s: %w", ctx.GOOS, ctx.GOARCH, cgo, label, err))
+						issues = append(issues, fmt.Errorf("%s/%s cgo=%t %s: %w", ctx.GOOS, ctx.GOARCH, cgo, set.label, err))
 						break platforms
 					}
 				}
