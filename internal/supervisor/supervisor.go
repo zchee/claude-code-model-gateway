@@ -52,6 +52,9 @@ type PublicOptions struct {
 	Version string
 	// SupervisorPID is the supervisor process identifier added to the worker's health document.
 	SupervisorPID int
+	// StartupGeneration is the supervisor's startup ID. An empty ID omits supervisorGeneration
+	// from the health document, even when the worker supplied that member.
+	StartupGeneration string
 	// Lost receives one report for each request a worker took and never answered.
 	Lost func(relay.Lost)
 	// Wait pauses between delivery attempts and returns a non-context error once the supervisor stops.

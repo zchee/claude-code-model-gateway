@@ -60,6 +60,9 @@ type Options struct {
 	Version string
 	// SupervisorPID is the supervisor process identifier added to the worker's health document.
 	SupervisorPID int
+	// StartupGeneration is the supervisor's startup ID. An empty ID omits supervisorGeneration
+	// from the health document, even when the worker supplied that member.
+	StartupGeneration string
 }
 
 // New returns the handler that relays requests to the worker generations of o.Workers. It refuses options without a
