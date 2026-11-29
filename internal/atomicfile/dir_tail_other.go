@@ -16,7 +16,9 @@
 
 package atomicfile
 
+import "io/fs"
+
 // ReadFileTail returns fs.ErrClosed because no Dir can be opened on this platform.
 func (d *Dir) ReadFileTail(name string, limit int64) (data []byte, cut bool, err error) {
-	panic("not implemented")
+	return nil, false, fs.ErrClosed
 }

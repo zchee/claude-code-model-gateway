@@ -45,6 +45,10 @@ const (
 	stopMarker  = "intentionally-stopped.json"
 	failureFile = "shim-supervisor-failure.txt"
 	journal     = "lifecycle.jsonl"
+	// journalReadLimit is the most of the journal that Record and Records take into memory: its last 1 MiB.
+	journalReadLimit = 1048576
+	// journalBound is the number of nonempty lines at which Record trims the journal to the newest journalBound-1.
+	journalBound = 200
 )
 
 func validStateDir(path string) bool { return filepath.IsAbs(path) && path == filepath.Clean(path) }
@@ -214,15 +218,30 @@ func (f Files) record(event string, fields map[string]any) ([]byte, error) {
 	}{f.timestamp(), event, field("component"), field("pid"), fields["startedAt"], fields["outcome"], fields["errorType"], field("signal"), field("exitCode"), child})
 }
 
-func trimJournal(dir *atomicfile.Dir, data []byte) error {
-	const bound = 200
+// journalLines returns the nonempty lines of data, a carriage return before a line feed removed with it.
+func journalLines(data []byte) [][]byte {
 	lines := bytes.Split(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), []byte("\n"))
-	lines = slices.DeleteFunc(lines, func(line []byte) bool { return len(line) == 0 })
-	if len(lines) < bound {
+	return slices.DeleteFunc(lines, func(line []byte) bool { return len(line) == 0 })
+}
+
+// rewriteJournal rewrites the journal in place with the newest journalBound-1 of lines, or all of them when there
+// are fewer, each followed by a line feed. No line is dropped to make the result smaller.
+func rewriteJournal(dir *atomicfile.Dir, lines [][]byte) error {
+	lines = lines[max(0, len(lines)-(journalBound-1)):]
+	if len(lines) == 0 {
+		return dir.RewriteFile(journal, nil)
+	}
+	return dir.RewriteFile(journal, append(bytes.Join(lines, []byte("\n")), '\n'))
+}
+
+// trimJournal rewrites a journal that was read whole when it holds journalBound or more nonempty lines, and leaves
+// it untouched otherwise, even where a rewrite would write the same bytes.
+func trimJournal(dir *atomicfile.Dir, data []byte) error {
+	lines := journalLines(data)
+	if len(lines) < journalBound {
 		return nil
 	}
-	trimmed := bytes.Join(lines[len(lines)-(bound-1):], []byte("\n"))
-	return dir.RewriteFile(journal, append(trimmed, '\n'))
+	return rewriteJournal(dir, lines)
 }
 
 // Record appends an allowlisted lifecycle event on a best-effort basis.
@@ -231,6 +250,12 @@ func trimJournal(dir *atomicfile.Dir, data []byte) error {
 // the link, and skips this event. An interrupted trim can leave an empty or partial
 // journal. The 200-line bound applies only to sequential writers: trimming and
 // appending are not serialized. No ownership decision depends on the journal.
+//
+// Record reads only the last 1 MiB of the journal and never the bytes before it.
+// A journal longer than that is always rewritten in place from those bytes before
+// the append, its first line dropped because the cut may have split it, keeping its
+// newest 199 lines or all of them when fewer remain; it may then exceed 1 MiB by
+// the appended record.
 func (f Files) Record(event string, fields map[string]any) {
 	if !validStateDir(f.StateDir) {
 		return
@@ -241,8 +266,18 @@ func (f Files) Record(event string, fields map[string]any) {
 		return
 	}
 	defer func() { _ = dir.Close() }()
-	if data, err := dir.ReadFile(journal); err == nil && trimJournal(dir, data) != nil {
-		return
+	// A journal that cannot be read, a missing one included, is left to the append, which creates a missing journal
+	// and refuses a link or a special file at its name.
+	if tail, cut, err := dir.ReadFileTail(journal, journalReadLimit); err == nil {
+		if cut {
+			// A cut journal is rewritten from its tail whatever its line count, so that its bytes before the tail go.
+			err = rewriteJournal(dir, journalLines(tail))
+		} else {
+			err = trimJournal(dir, tail)
+		}
+		if err != nil {
+			return
+		}
 	}
 	data, err := f.record(event, fields)
 	if err != nil {
@@ -256,7 +291,9 @@ func (f Files) Record(event string, fields map[string]any) {
 	_ = dir.AppendFile(journal, data, 0o666)
 }
 
-// Records returns parseable lifecycle records in file order.
+// Records returns parseable lifecycle records in file order. It reads only the last
+// 1 MiB of the journal; of a longer journal, the first line of those bytes is
+// dropped because the cut may have split it.
 func (f Files) Records() []jsontext.Value {
 	if !validStateDir(f.StateDir) {
 		return nil
@@ -266,7 +303,7 @@ func (f Files) Records() []jsontext.Value {
 		return nil
 	}
 	defer func() { _ = dir.Close() }()
-	data, err := dir.ReadFile(journal)
+	data, _, err := dir.ReadFileTail(journal, journalReadLimit)
 	if err != nil {
 		return nil
 	}
