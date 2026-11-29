@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/relay"
@@ -81,8 +82,10 @@ type shim struct {
 	prepCancel context.CancelFunc
 	prepOnce   sync.Once
 
-	// publishMu serializes the final current-worker check with the pid record write, so that a slow publication of an
-	// earlier worker can never land after its replacement's.
+	// publishMu serializes a worker publication's admission check with its write through the record store, and that
+	// write with the removal of the worker's record at its exit and with the stop's join of an admitted publication, so
+	// that a slow publication of an earlier worker can never land after its replacement's or after its own removal. It
+	// is held across those store calls, whose lock waits are bounded, and is never taken while mu is held.
 	publishMu sync.Mutex
 
 	mu      sync.Mutex
@@ -108,6 +111,8 @@ type shim struct {
 
 	// startupGeneration is the generation Run chooses once, before the bind, for the supervisor's record and proofs.
 	startupGeneration string
+	// guardian is the supervisor's own record as publishSelf committed it, or nil; only Run's goroutine touches it.
+	guardian *procinfo.Record
 	// shutdown is the winning shutdown decision, set with stopped in one critical section of mu, or nil.
 	shutdown *shutdownDecision
 	// losses are the failures printed by a task before any decision existed, moved to the decision by its claim; guarded by mu.
@@ -152,17 +157,20 @@ type workerProc struct {
 	// evidenceOnce captures the worker's identity evidence for its pid record once: the spawn captures it while the
 	// started child is still pinned, before its exit watcher exists, and every publication reads the same values.
 	evidenceOnce sync.Once
-	// image, birth and evidenceErr are that evidence, immutable once captured.
+	// image, birth, token and evidenceErr are that evidence, immutable once captured.
 	image       procinfo.Image
 	birth       time.Time
+	token       procinfo.StartToken
 	evidenceErr error
+	// record is the worker's pid record as a publication last committed it, or nil; guarded by the shim's publishMu.
+	record *procinfo.Record
 }
 
-// workerEvidence returns w's identity evidence, the executable's image and the kernel's birth time of its process,
-// capturing it on the first call only. No later call inspects the process number again.
-func (s *shim) workerEvidence(w *workerProc) (procinfo.Image, time.Time, error) {
-	w.evidenceOnce.Do(func() { w.image, w.birth, w.evidenceErr = s.evidence(s.lifetime, w.pid, s.executable) })
-	return w.image, w.birth, w.evidenceErr
+// workerEvidence returns w's identity evidence, the executable's image and the kernel's birth time and start token of
+// its process, capturing it on the first call only. No later call inspects the process number again.
+func (s *shim) workerEvidence(w *workerProc) (procinfo.Image, time.Time, procinfo.StartToken, error) {
+	w.evidenceOnce.Do(func() { w.image, w.birth, w.token, w.evidenceErr = s.evidence(s.lifetime, w.pid, s.executable) })
+	return w.image, w.birth, w.token, w.evidenceErr
 }
 
 // errNotOwnChild is the result of observeExit when the kernel shows that the pid is no longer this process's child,
@@ -537,46 +545,107 @@ func causeText(err error, prefix string) string {
 	return msg
 }
 
-// publishSelf writes the supervisor's own pid record, with the startup generation Run chose, before it reports ready.
+// publishSelf publishes the supervisor's own pid record, with the one startup generation Run validated, before it
+// reports ready, and keeps the record in s.guardian exactly when its authoritative JSON was committed, also when an
+// error followed the commitment.
 func (s *shim) publishSelf(ctx context.Context, publicPort int) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	image, birth, err := s.evidence(ctx, s.pid, exe)
+	image, birth, token, err := s.evidence(ctx, s.pid, exe)
 	if err != nil {
 		return err
 	}
-	return s.writeRecord("guardian", "supervisor", s.pid, strings.Join(os.Args, " "), s.startupGeneration, publicPort, image, birth)
+	storeCtx, cancel := context.WithTimeout(s.preparation(), birthWait)
+	defer cancel()
+	rec, published, err := s.writeRecord(storeCtx, "guardian", "supervisor", s.pid, strings.Join(os.Args, " "), s.startupGeneration, publicPort, image, birth, token)
+	if published {
+		s.guardian = &rec
+	}
+	return err
 }
 
-// evidence identifies a process for its pid record: the executable's image and the kernel's birth time of pid.
-func (s *shim) evidence(ctx context.Context, pid int, executable string) (procinfo.Image, time.Time, error) {
+// retireGuardian removes the supervisor's own record, if publishSelf committed one, while it still is that record.
+func (s *shim) retireGuardian() {
+	if s.guardian != nil {
+		s.warnRemoval("guardian", s.removeRecord("guardian", *s.guardian))
+	}
+}
+
+// removeRecord removes the record name only while it still equals rec, the authoritative JSON before its mirror, and
+// returns the store's error. Its lock wait is bounded by birthWait on a fresh context that no stop has ended.
+func (s *shim) removeRecord(name string, rec procinfo.Record) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.lifetime), birthWait)
+	defer cancel()
+	_, err := (ownership.Store{Root: s.state}).RemoveIfContext(ctx, name, rec)
+	return err
+}
+
+// warnRemoval prints a failed removal of the record name as one warning line, and nothing for a nil err.
+func (s *shim) warnRemoval(name string, err error) {
+	if err != nil {
+		s.logf("model-gateway: could not remove the %s pid record: %s\n", name, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+}
+
+// evidence identifies a process for its pid record: the executable's image, and the kernel's birth time of pid
+// bracketed by two equal, nonempty samples of its start token, so that the birth belongs to the process the token
+// names. A sample that fails or tokens that differ are retried within birthWait.
+func (s *shim) evidence(ctx context.Context, pid int, executable string) (procinfo.Image, time.Time, procinfo.StartToken, error) {
 	image, err := imageOf(executable)
 	if err != nil {
-		return procinfo.Image{}, time.Time{}, err
+		return procinfo.Image{}, time.Time{}, "", err
 	}
 	probe := procinfo.New(s.env.lookup)
 	birthCtx, cancel := context.WithTimeout(ctx, birthWait)
 	defer cancel()
 	for {
-		birth, err := probe.Birth(birthCtx, pid)
+		birth, token, err := bracketedBirth(birthCtx, probe, pid)
 		if err == nil {
-			return image, birth, nil
+			return image, birth, token, nil
 		}
 		select {
 		case <-birthCtx.Done():
-			return procinfo.Image{}, time.Time{}, err
+			return procinfo.Image{}, time.Time{}, "", err
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
 
-func (s *shim) writeRecord(name, role string, pid int, command, generation string, port int, image procinfo.Image, birth time.Time) error {
-	return procinfo.WriteRecord(s.state, name, procinfo.Record{
+// errTokenChanged is the result of a birth sample whose start tokens before and after it are empty or differ.
+var errTokenChanged = errors.New("the process start token was empty or changed while its birth was sampled")
+
+// bracketedBirth samples pid's start token, its birth time and its start token again, in that order, and accepts the
+// birth only when both tokens are equal and not empty.
+func bracketedBirth(ctx context.Context, probe procinfo.Probe, pid int) (time.Time, procinfo.StartToken, error) {
+	before, err := probe.StartToken(ctx, pid)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	birth, err := probe.Birth(ctx, pid)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	after, err := probe.StartToken(ctx, pid)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	if before == "" || before != after {
+		return time.Time{}, "", errTokenChanged
+	}
+	return birth, before, nil
+}
+
+// writeRecord publishes the record name through the record store and returns the record, whether its authoritative
+// JSON was committed, and the error. ctx bounds the wait for the store's lock only.
+func (s *shim) writeRecord(ctx context.Context, name, role string, pid int, command, generation string, port int, image procinfo.Image, birth time.Time, token procinfo.StartToken) (procinfo.Record, bool, error) {
+	rec := procinfo.Record{
 		PID: pid, Command: command, StartedAt: procinfo.LegacyStart(birth), Role: role, StateRoot: s.state,
-		Generation: generation, Port: uint16(port), Version: s.version, Image: image,
-	})
+		Generation: generation, Port: uint16(port), Version: s.version, Image: image, StartToken: token,
+	}
+	published, err := (ownership.Store{Root: s.state}).PublishContext(ctx, name, rec)
+	return rec, published, err
 }
 
 // errStartInhibited is the result of a launch that started no process because the supervisor is stopping or the
@@ -752,7 +821,7 @@ func (s *shim) spawn() (*workerProc, error) {
 	// The child's identity evidence is captured now, while its pid is still pinned: nothing has reaped it, because its
 	// only reaper, the exit watcher, starts only once the spawn returned. A failed capture is kept: the worker's
 	// publications then fail with it, so it never becomes eligible, and nothing probes the number again.
-	_, _, _ = s.workerEvidence(w)
+	_, _, _, _ = s.workerEvidence(w)
 	return w, nil
 }
 
@@ -832,45 +901,94 @@ func (s *shim) isCurrent(w *workerProc) bool {
 	return !s.stopped && s.current == w
 }
 
+// publication is the outcome of one attempt to publish a worker's pid record.
+type publication int
+
+const (
+	// publicationSkipped means the attempt was not admitted, or the stop ended its wait for the store's lock: nothing
+	// was written.
+	publicationSkipped publication = iota
+	// publicationUncommitted means the authoritative JSON was not replaced.
+	publicationUncommitted
+	// publicationCommitted means the authoritative JSON was replaced, possibly with an error after the commitment.
+	publicationCommitted
+)
+
 // publish writes w's pid record with port while w is still the current worker and, when eligible is set, then
-// publishes w's generation for relay. The identity evidence is the one the spawn captured while the child was pinned,
-// read outside every lock; a capture that failed fails the publication. A generation that was retired by a drain
-// before this point stays out of relay: its late publication is refused and is no failure.
+// publishes w's generation for relay. It returns the error of publishResult.
 func (s *shim) publish(w *workerProc, port int, eligible bool) error {
-	image, birth, err := s.workerEvidence(w)
-	if err != nil {
-		if !s.isCurrent(w) {
-			return nil
-		}
-		return err
-	}
+	_, err := s.publishResult(w, port, eligible)
+	return err
+}
+
+// publishResult is publish with its outcome. The identity evidence is the one the spawn captured while the child was
+// pinned, read outside every lock. Under publishMu the publication is admitted only while the supervisor is not
+// stopping, w is the current worker and w's exit has not been seen; an attempt not admitted writes nothing and is no
+// failure, and an admitted one whose evidence capture failed fails without writing.
+//
+// An admitted publication calls the record store once, with a wait for the store's lock bounded by birthWait. The stop
+// ends that wait but does not veto the publication: when the stop has not come yet the wait also ends with the stop,
+// and when it already came, after the admission, the wait is bounded like a cleanup's and the publication goes ahead.
+// A call that committed nothing because its wait ended, by the stop or by the bound, while the stop has come is
+// skipped silently: the stop won, nothing is printed and w.record stays as it was. Any other failure is reported as
+// before: an expired bound without a stop is an ordinary failure, and an error of the store itself is never hidden.
+// A committed publication becomes w.record, also when an error followed the commitment; an uncommitted one leaves
+// w.record unchanged. Only an eligible publication that returned no error makes w's generation eligible, and only
+// while the supervisor is not stopping, w is still the current worker, its exit has not been seen and the report
+// deadline has not been decided. A generation that was retired by a drain before this point stays out of relay: its
+// late publication is refused and is no failure.
+func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publication, error) {
+	image, birth, token, evidenceErr := s.workerEvidence(w)
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	if !s.isCurrent(w) {
-		return nil
+	if !s.publicationAdmitted(w) {
+		return publicationSkipped, nil
+	}
+	if evidenceErr != nil {
+		return publicationUncommitted, evidenceErr
 	}
 	if hook := hooksOf(s.lifetime).recording; hook != nil {
 		hook(w.pid, port)
 	}
-	if err := s.writeRecord("shim", "worker", w.pid, s.executable+" serve-worker", w.generation, port, image, birth); err != nil {
-		return err
+	// The stop notice is read once to choose what bounds the wait for the store's lock: the stop itself while it has
+	// not come, and otherwise a context that no stop has ended, as a removal's is built.
+	stop := s.preparation()
+	parent := stop
+	if stop.Err() != nil {
+		parent = context.WithoutCancel(s.lifetime)
 	}
-	if !eligible {
-		return nil
+	storeCtx, cancel := context.WithTimeout(parent, birthWait)
+	defer cancel()
+	rec, published, err := s.writeRecord(storeCtx, "shim", "worker", w.pid, s.executable+" serve-worker", w.generation, port, image, birth, token)
+	if published {
+		w.record = &rec
+	}
+	// Decided before the deferred cancel ends storeCtx, so that only the call's own ended wait counts.
+	waitEnded := storeCtx.Err()
+	switch {
+	case err != nil && !published && waitEnded != nil && errors.Is(err, waitEnded) && stop.Err() != nil:
+		// The wait for the store's lock ended, by the stop or by its bound, once the stop had come: the stop won.
+		return publicationSkipped, nil
+	case err != nil && published:
+		return publicationCommitted, err
+	case err != nil:
+		return publicationUncommitted, err
+	case !eligible:
+		return publicationCommitted, nil
 	}
 	if hook := hooksOf(s.lifetime).published; hook != nil {
 		hook(w.pid)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || s.current != w || s.timedOut {
-		return nil
+	if s.stopped || s.current != w || w.ending.Load() || s.timedOut {
+		return publicationCommitted, nil
 	}
 	if err := w.res.Publish(w.pid); err != nil {
 		if errors.Is(err, workerlink.ErrRetired) || errors.Is(err, workerlink.ErrUnavailable) {
-			return nil
+			return publicationCommitted, nil
 		}
-		return err
+		return publicationCommitted, err
 	}
 	s.eligible = w
 	if s.reportTimer != nil {
@@ -878,7 +996,15 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 		s.reportTimer = nil
 		s.reportEpoch++
 	}
-	return nil
+	return publicationCommitted, nil
+}
+
+// publicationAdmitted reports whether a publication of w may write: the supervisor is not stopping, w is the current
+// worker, and w's exit has not been seen.
+func (s *shim) publicationAdmitted(w *workerProc) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.stopped && s.current == w && !w.ending.Load()
 }
 
 // parseReport accepts exactly one newline-terminated line of at most 256 bytes naming this generation and a valid port.
@@ -976,6 +1102,16 @@ func (s *shim) awaitExit(w *workerProc) {
 		<-barrier
 	}
 	s.files.Record("worker-exit", fields)
+	// The record the worker's publications last committed is removed after its exit is journaled and before any
+	// replacement is scheduled, under publishMu, so that a publication admitted before the exit has finished and none
+	// can write it again after the removal.
+	var removeErr error
+	s.publishMu.Lock()
+	if w.record != nil {
+		removeErr = s.removeRecord("shim", *w.record)
+	}
+	s.publishMu.Unlock()
+	s.warnRemoval("shim", removeErr)
 	if ownsLiveness {
 		s.closeLiveness(w)
 		close(w.terminated)
@@ -1356,8 +1492,8 @@ func (s *shim) finishStop() {
 		}
 	}
 	close(d.journaled)
-	// A publication admitted before the claim holds publishMu until its record is written; every later one finds the
-	// stop and writes nothing. Taking the lock once joins it.
+	// A publication admitted before the claim holds publishMu until its attempt has finished, whether or not it wrote
+	// anything; every later one finds the stop and is not admitted. Taking the lock once joins the admitted attempt.
 	s.publishMu.Lock()
 	s.publishMu.Unlock() //nolint:staticcheck // The empty critical section is the join of an admitted publication.
 	close(d.released)

@@ -153,6 +153,10 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	// Every return from here on, the failed publication's included, removes the guardian record publishSelf committed,
+	// before the deferred supervisor-exit record; on the orderly path that is after conclude returned, which is after
+	// the shutdown barrier and the join of every task.
+	defer s.retireGuardian()
 	if err := s.publishSelf(ctx, bound); err != nil {
 		// A supervisor that cannot publish its own record does not serve untracked.
 		return fmt.Errorf("model-gateway: shim supervisor could not publish its pid record: %w", err)
