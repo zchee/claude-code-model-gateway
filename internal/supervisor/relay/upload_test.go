@@ -67,7 +67,7 @@ func TestUploadFailure(t *testing.T) {
 	}{
 		"error: an aborted request is discarded without an answer": {
 			body: func(cancel context.CancelCauseFunc) io.Reader {
-				return &failingBody{prefix: []byte("partial upload"), err: io.ErrUnexpectedEOF, before: func() { cancel(context.Canceled) }}
+				return &failingBody{prefix: []byte("partial upload"), err: private, before: func() { cancel(context.Canceled) }}
 			},
 		},
 		"error: a connection reset is discarded without an answer": {
@@ -199,6 +199,11 @@ func TestOversizedUpload(t *testing.T) {
 		"error: one byte above 64 MiB from a departed client writes nothing": {
 			size:     64*mib + 1,
 			length:   64*mib + 1,
+			departed: true,
+		},
+		"error: one byte above 64 MiB of unknown length from a departed client writes nothing": {
+			size:     64*mib + 1,
+			length:   -1,
 			departed: true,
 		},
 		"error: a chunked upload of 128 MiB is refused and read to its end": {
