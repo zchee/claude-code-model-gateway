@@ -90,6 +90,14 @@ func (a Authority) processes() Processes {
 	return defaultProbe()
 }
 
+// NativeProbe returns the configured native probe or the shared default.
+func (a Authority) NativeProbe() procinfo.Probe {
+	if a.Probe != nil {
+		return *a.Probe
+	}
+	return defaultProbe()
+}
+
 func (a Authority) wait(ctx context.Context, d time.Duration) error {
 	if a.Wait != nil {
 		return a.Wait(ctx, d)

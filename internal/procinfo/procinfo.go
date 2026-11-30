@@ -338,6 +338,9 @@ func classifyListener(rows []socketEvidence, err error, port uint16) Listener {
 // DefaultProbeTimeout returns the probe budget for the given GOOS without a configuration lookup.
 func DefaultProbeTimeout(goos string) time.Duration { return (Probe{}).timeout(goos) }
 
+// Timeout returns the probe's configured budget for this platform.
+func (p Probe) Timeout() time.Duration { return p.timeout(runtime.GOOS) }
+
 func (p Probe) timeout(goos string) time.Duration {
 	ms := config.ProbeTimeoutFor(p.lookup, goos)
 	if ms >= float64(math.MaxInt64)/float64(time.Millisecond) {

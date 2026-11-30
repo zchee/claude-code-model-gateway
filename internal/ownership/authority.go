@@ -91,6 +91,8 @@ type Authority struct {
 	// Processes supplies the live evidence; nil means the native probe with its default budget, one probe shared by
 	// every such Authority.
 	Processes Processes
+	// Probe supplies the native evidence and its budget. Nil selects the shared default probe.
+	Probe *procinfo.Probe
 	// Signal delivers sig to the process the identity sample names. Nil, which production uses, means the built-in
 	// delivery: Stop opens a handle on the process before the second sample of each decision and signals through it.
 	// On Linux that is a pidfd, which cannot reach a process that reused the number; where pidfd_open answers ENOSYS
