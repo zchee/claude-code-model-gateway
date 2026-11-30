@@ -151,6 +151,7 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 	handler, err := supervisor.NewPublic(supervisor.PublicOptions{
 		PublicPort: bound, Workers: relayWorkers{s}, Token: token, Version: opts.Version, SupervisorPID: s.pid,
 		Lost: s.journalLost, Wait: s.waitAttempt, BeforeDrain: s.retireForDrain,
+		StartupGeneration: s.startupGeneration,
 	})
 	if err != nil {
 		return err
