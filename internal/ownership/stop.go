@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"syscall"
 	"time"
 
@@ -78,6 +77,9 @@ type stopper struct {
 	ctx    context.Context
 	name   string
 	stored procinfo.Record
+	// budget is the probe budget of NativeProbe, read once when the stop starts. It bounds each wait for the record
+	// lock and each observation, never the stop as a whole.
+	budget time.Duration
 	// lastSignal is the most recent signal call's error, kept for the report of a process that stayed.
 	lastSignal error
 	// attempted lists the signals whose delivery was attempted, in order. Delivery itself is never established: only
@@ -104,13 +106,32 @@ func signalName(sig syscall.Signal) string {
 	return "terminate"
 }
 
-// acquisition returns the context for one wait on the record lock: the caller's when it has a deadline, otherwise
-// the caller's bounded by the same default budget Resolve uses, so that no wait for the store is ever unbounded.
+// acquisition returns the context for one wait on the record lock: the caller's, ending at the earlier of the
+// caller's reported deadline and the probe budget from now on a timer of its own, so that no wait for the store
+// outlasts one probe interval, a later caller deadline does not extend it, and a caller that never reports its passed
+// deadline does not leave it waiting. Each wait takes its own; the caller cancels it when that wait returns.
 func (s *stopper) acquisition() (context.Context, context.CancelFunc) {
-	if _, ok := s.ctx.Deadline(); ok {
-		return s.ctx, func() {}
+	return timedChild(s.ctx, time.Now().Add(s.budget))
+}
+
+// observe makes one observation of the recorded process through the stop's evidence, under its own context that ends
+// at the earlier of the caller's reported deadline and the probe budget from now, on a timer of its own, and is
+// cancelled as soon as the observation returns. Only the observation is bounded, never a pause between two of them.
+// An answer that came once that bound had passed, by its context or by the clock, is replaced by late and the bound's
+// error, so that a late answer is never taken for an exit, an absence or a fresh sample, while a diagnostic still
+// names the timeout.
+func observe[T any](s *stopper, late T, look func(context.Context, Processes) (T, error)) (T, error) {
+	ctx, cancel := timedChild(s.ctx, time.Now().Add(s.budget))
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	v, err := look(ctx, s.a.processes())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return late, ctxErr
 	}
-	return context.WithTimeout(s.ctx, procinfo.DefaultProbeTimeout(runtime.GOOS))
+	if !time.Now().Before(deadline) {
+		return late, context.DeadlineExceeded
+	}
+	return v, err
 }
 
 // unavailable turns an error of a store operation of the stop into the stop's result when the operation could not
@@ -142,10 +163,8 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 	if expected.StartToken == "" {
 		return fmt.Errorf("%w: the expected record %s has no start token", ErrNotOwned, name)
 	}
-	s := &stopper{a: a, ctx: ctx, name: name}
-	acquisition, cancel := s.acquisition()
-	stored, err := a.Records.load(acquisition, name)
-	cancel()
+	s := &stopper{a: a, ctx: ctx, name: name, budget: a.NativeProbe().Timeout()}
+	stored, err := s.load()
 	if failed := s.unavailable(err, "its record was to be read and nothing was signalled"); failed != nil {
 		return failed
 	}
@@ -181,11 +200,20 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 	return s.finalOutcome()
 }
 
+// load reads the stored record at the start, waiting for the record lock no longer than one acquisition allows.
+func (s *stopper) load() (procinfo.Record, error) {
+	acquisition, cancel := s.acquisition()
+	defer cancel()
+	return s.a.Records.load(acquisition, s.name)
+}
+
 // finalOutcome judges a process that the exit polls did not see go, on one last sample: a confirmed exit (the number
 // is gone or holds another lifetime) is a stop and retires the record; the same lifetime still running is
 // ErrStillRunning; anything less is an error that claims neither, and the record is kept for the next attempt.
 func (s *stopper) finalOutcome() error {
-	id, err := s.a.processes().Identity(s.ctx, s.stored.PID)
+	id, err := observe(s, procinfo.Identity{}, func(ctx context.Context, p Processes) (procinfo.Identity, error) {
+		return p.Identity(ctx, s.stored.PID)
+	})
 	if ctxErr := s.ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -285,8 +313,9 @@ func (s *stopper) conclude(v verdict, why string, err error) (bool, error) {
 // or proxy record it also asks the record's port, which must be held by that process alone. It returns the sample
 // so that the signal is handed exactly the identity it was decided on.
 func (s *stopper) decide() (verdict, string, procinfo.Identity, error) {
-	p := s.a.processes()
-	id, err := p.Identity(s.ctx, s.stored.PID)
+	id, err := observe(s, procinfo.Identity{}, func(ctx context.Context, p Processes) (procinfo.Identity, error) {
+		return p.Identity(ctx, s.stored.PID)
+	})
 	if ctxErr := s.ctx.Err(); ctxErr != nil {
 		return refused, "", procinfo.Identity{}, ctxErr
 	}
@@ -306,9 +335,16 @@ func (s *stopper) decide() (verdict, string, procinfo.Identity, error) {
 	if !listenerDecides(s.stored.Role) {
 		return owned, "", id, nil
 	}
-	l, err := p.ListenerEvidence(s.ctx, s.stored.Port)
+	l, err := observe(s, procinfo.Listener{State: procinfo.ListenerTimedOut}, func(ctx context.Context, p Processes) (procinfo.Listener, error) {
+		return p.ListenerEvidence(ctx, s.stored.Port)
+	})
 	if ctxErr := s.ctx.Err(); ctxErr != nil {
 		return refused, "", procinfo.Identity{}, ctxErr
+	}
+	// A caller that is still live leaves a deadline error to the observation's own bound or to a tighter one the
+	// evidence applied; whichever ended it, the observation timed out and the diagnostic says so.
+	if errors.Is(err, context.DeadlineExceeded) || l.State == procinfo.ListenerTimedOut {
+		return refused, fmt.Sprintf("the observation of its port :%d timed out before it showed the port held by it alone (%s)", s.stored.Port, procinfo.ListenerTimedOut), id, nil
 	}
 	if err != nil || l.State != procinfo.ListenerIdentified || l.PID != s.stored.PID {
 		return refused, fmt.Sprintf("its port :%d is not held by it alone (%s)", s.stored.Port, l.State), id, nil
@@ -317,10 +353,12 @@ func (s *stopper) decide() (verdict, string, procinfo.Identity, error) {
 }
 
 // awaitExit checks for the exit until deadline, pausing between checks; it reports whether the number is gone. A
-// number that is still alive may already hold another process: the next decision tells.
+// number that is still alive may already hold another process: the next decision tells. Each check is bounded as an
+// observation, and a check whose bound expired is not an exit; deadline, the grace or the settle period after the
+// kill, is never shortened by the probe budget.
 func (s *stopper) awaitExit(deadline time.Time) (bool, error) {
 	for {
-		alive, err := s.a.processes().Alive(s.ctx, s.stored.PID)
+		alive, err := observe(s, false, func(ctx context.Context, p Processes) (bool, error) { return p.Alive(ctx, s.stored.PID) })
 		if ctxErr := s.ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
@@ -339,10 +377,11 @@ func (s *stopper) awaitExit(deadline time.Time) (bool, error) {
 
 // retire removes the stored record of a process that is gone, unless it has been replaced since.
 //
-// The wait for the record lock is bounded as every wait of the stop is. Every error says that the process is gone and
-// which signals were attempted. A lock still held at the bound, or a caller's context that ended first, left the
-// record untouched, and the error says that it is kept (matching errRecordsBusy, or the caller's error). An error from
-// the removal itself, a partial one included, is carried as such. No error matches ErrNotOwned or ErrStillRunning.
+// The wait for the record lock is bounded as every wait of the stop is, by an acquisition of its own. Every error says
+// that the process is gone and which signals were attempted. A lock still held at the bound, or a caller's context
+// that ended first, left the record untouched, and the error says that it is kept (matching errRecordsBusy, or the
+// caller's error). An error from the removal itself, a partial one included, is carried as such. No error matches
+// ErrNotOwned or ErrStillRunning.
 func (s *stopper) retire() error {
 	acquisition, cancel := s.acquisition()
 	defer cancel()

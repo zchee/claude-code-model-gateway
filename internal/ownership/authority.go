@@ -88,8 +88,8 @@ type Owner struct {
 type Authority struct {
 	// Records is this state root's record store.
 	Records Store
-	// Processes supplies the live evidence; nil means the native probe with its default budget, one probe shared by
-	// every such Authority.
+	// Processes supplies the live evidence; nil means the native probe NativeProbe returns. A supplied Processes
+	// replaces only the evidence: the budget of Resolve and Stop is NativeProbe's either way.
 	Processes Processes
 	// Probe supplies the native evidence and its budget. Nil selects the shared default probe.
 	Probe *procinfo.Probe
@@ -124,11 +124,14 @@ var ErrNotOwned = errors.New("process ownership not established")
 var ErrStillRunning = errors.New("process exit not confirmed")
 
 // Resolve classifies the holder of port against the record name in this state root. It never signals. It reads the
-// record through Store.Read, which repairs a stale or missing decimal mirror under the store's exclusion; nothing
-// else is written. The probe budget is the time to the context's deadline when Resolve starts, or the native probe's
-// platform default when the context has none; evidence that arrives after the deadline proves nothing, and an
-// inconclusive first inspection is retried once while budget is left. A request it cannot answer (an invalid state
-// root or record name, port zero) is an error; a cancelled context is reported as an error beside an Unknown owner.
+// record as Store.ReadContext does, under the store's exclusion and within the deadline below, and that read repairs a
+// stale or missing decimal mirror; nothing else is written. Resolve fixes one deadline when it starts: the earlier of
+// the context's deadline and the start plus the budget of NativeProbe, the configured Probe or the shared default.
+// Both inspections, every evidence call and the record's lock wait run under that one deadline; evidence that arrives
+// at or after it proves nothing, and an inconclusive first inspection is retried once while budget is left. A timeout
+// refusal names the time from the start to that deadline, rounded up to whole milliseconds. A request it cannot answer
+// (an invalid state root or record name, port zero) is an error; a cancelled context is reported as an error beside an
+// Unknown owner, never beside a definitive one.
 func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner, error) {
 	return a.resolve(ctx, name, port)
 }
@@ -148,10 +151,16 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 // kept. A process that is gone has its record removed, unless it has been replaced in the meantime. An ended context
 // returns the context's error.
 //
-// Three steps take the store's exclusion, and a signal is sent only by the second. A wait for the lock is bounded by
-// the caller's deadline or, when the caller has none, by the default probe budget. When the lock stays held to that
-// bound, the record has not been touched, and the error says so and matches neither sentinel; when the caller's own
-// context ended the wait, the error also matches the caller's error:
+// Each identity, listener and existence observation runs under its own context, which ends at the earlier of the
+// caller's deadline and the budget of NativeProbe from the start of that observation; an answer that came after that
+// bound is neither an exit nor an absence. The budget never shortens the grace, the settle period after the kill, the
+// signal delivery or the check before each signal.
+//
+// Three steps take the store's exclusion, and a signal is sent only by the second. Each wait for the lock is bounded
+// separately by the earlier of the caller's deadline and the budget of NativeProbe from the start of that wait. When
+// the lock stays held to that bound while the caller is live, the record has not been touched, and the error says so,
+// reports the store busy and matches neither sentinel; when the caller's own context ended the wait, the error
+// matches the caller's error instead:
 //   - reading the stored record at the start: the error says nothing was signalled;
 //   - the check immediately before each signal, which never waits: the error names the signal that was not sent and
 //     says which were attempted before it (for the kill, the terminate was attempted; its delivery is not

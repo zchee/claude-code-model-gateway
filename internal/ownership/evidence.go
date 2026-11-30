@@ -78,16 +78,18 @@ func contradiction(r procinfo.Record, id procinfo.Identity) string {
 	return ""
 }
 
-// defaultProbe is the one native probe every Authority without its own Processes shares, so that its single
-// outstanding listener query slot bounds native queries across calls: a query abandoned at a deadline keeps the slot
-// until it finishes, and later queries are refused as unknown instead of piling up.
+// defaultProbe is the one native probe every Authority without its own Probe shares, so that its single outstanding
+// listener query slot bounds native queries across calls: a query abandoned at a deadline keeps the slot until it
+// finishes, and later queries are refused as unknown instead of piling up.
 var defaultProbe = sync.OnceValue(func() procinfo.Probe { return procinfo.New(nil) })
 
+// processes returns the evidence of every observation: the supplied Processes, or else the native probe NativeProbe
+// selects, so that a configured probe's copies share its listener query slot.
 func (a Authority) processes() Processes {
 	if a.Processes != nil {
 		return a.Processes
 	}
-	return defaultProbe()
+	return a.NativeProbe()
 }
 
 // NativeProbe returns the configured native probe or the shared default.
@@ -96,6 +98,20 @@ func (a Authority) NativeProbe() procinfo.Probe {
 		return *a.Probe
 	}
 	return defaultProbe()
+}
+
+// timedChild returns a child of parent that ends at the earlier of parent's reported deadline and limit, keeps
+// parent's values and cancellation, and owns a timer for that moment. context.WithDeadline arms no timer of its own
+// when the parent reports a strictly earlier deadline, and a parent whose Done never reports its passed deadline would
+// then leave the child waiting for ever; passing that deadline itself makes WithDeadline arm one. The timer is stopped
+// by the returned cancel, which the caller defers. The context package starts a goroutine only for a parent that
+// derives from none of its own cancelable contexts and has no AfterFunc method; that goroutine ends when the parent
+// or the child is done, so the cancel ends it too.
+func timedChild(parent context.Context, limit time.Time) (context.Context, context.CancelFunc) {
+	if reported, ok := parent.Deadline(); ok && reported.Before(limit) {
+		limit = reported
+	}
+	return context.WithDeadline(parent, limit)
 }
 
 func (a Authority) wait(ctx context.Context, d time.Duration) error {

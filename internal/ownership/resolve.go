@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"runtime"
 	"strconv"
 	"time"
 
@@ -50,37 +49,54 @@ type finding struct {
 	root string
 }
 
-// resolver inspects one port within one deadline, fixed when Resolve starts: the caller's, or the probe's platform
-// default budget from then when the caller has none. Every evidence call, the record's lock wait included, runs
-// under a context that ends at that deadline.
+// resolver inspects one port within one deadline, fixed when Resolve starts: the earlier of the caller's deadline and
+// the start plus the authority's probe budget. Every evidence call, the record's lock wait included, runs under ctx,
+// which derives from the caller's context and ends at that deadline.
 type resolver struct {
-	a        Authority
+	a Authority
+	// caller is the context Resolve was given; its cancellation is reported even after ctx's own deadline has passed.
+	caller   context.Context
 	ctx      context.Context
 	name     string
 	port     uint16
 	deadline time.Time
-	budget   time.Duration
+	// budget is the time from the start to deadline, the figure a timeout refusal names.
+	budget time.Duration
 }
 
 func (a Authority) resolve(ctx context.Context, name string, port uint16) (Owner, error) {
+	// The start is the first thing taken, so that neither the validation nor a slow configuration lookup moves the
+	// deadline: the time they take is spent from the budget.
+	entry := time.Now()
 	if port == 0 {
 		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of port 0: %w", fs.ErrInvalid)
 	}
 	if err := a.Records.validate(name); err != nil {
 		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of :%d against record %q: %w", port, name, err)
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, procinfo.DefaultProbeTimeout(runtime.GOOS))
-		defer cancel()
-		deadline, _ = ctx.Deadline()
+	// The configuration is read only once the request is known to be valid. One absolute deadline covers both
+	// inspections; the retry never derives a new one.
+	budget := a.NativeProbe().Timeout()
+	limit := entry.Add(budget)
+	caller := ctx
+	ctx, cancel := timedChild(caller, limit)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if deadline.Before(limit) {
+		// The caller's earlier deadline bounds the resolution, and the refusal names that time instead.
+		budget = deadline.Sub(entry)
 	}
-	r := &resolver{a: a, ctx: ctx, name: name, port: port, deadline: deadline, budget: time.Until(deadline)}
+	r := &resolver{a: a, caller: caller, ctx: ctx, name: name, port: port, deadline: deadline, budget: budget}
 	// One inspection, and one retry of an inconclusive answer while budget is left, as the source does
 	// (lib/process-supervision.js:589-596). The retry's Ours counts only for the holder the first inspection saw.
 	first := r.inspect()
-	if first.class != Unknown || r.expired() {
+	if first.class != Unknown {
+		return r.owner(first)
+	}
+	if r.expired() {
+		// An inconclusive inspection with no budget left for its retry ends as the budget's end, not as what the
+		// inspection could not tell.
+		first.kind = timedOut
 		return r.owner(first)
 	}
 	retry := r.inspect()
@@ -102,9 +118,10 @@ func (a Authority) resolve(ctx context.Context, name string, port uint16) (Owner
 	return r.owner(combined)
 }
 
-// expired reports whether the caller's context has ended: evidence that arrives afterwards proves nothing.
+// expired reports whether the caller's context or the resolution's own has ended, or the clock has reached the
+// resolution's deadline before its timer recorded it: evidence that arrives at or after that moment proves nothing.
 func (r *resolver) expired() bool {
-	return r.ctx.Err() != nil || !time.Now().Before(r.deadline)
+	return r.caller.Err() != nil || r.ctx.Err() != nil || !time.Now().Before(r.deadline)
 }
 
 func (r *resolver) unknown(pid int, kind unknownKind) finding {
@@ -239,8 +256,10 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 	return finding{class: Foreign, pid: id.PID, image: id.Image.Path, reason: reason, root: root}
 }
 
-// owner renders a finding. A cancelled context is reported as an error beside the refusal; a deadline is the
-// budget's end and is reported only in the refusal text.
+// owner renders a finding. A cancelled caller is reported as an error beside an Unknown owner, also when it was
+// cancelled after the resolution's own deadline had passed, and a definitive finding is then reduced to the holder it
+// observed; a deadline, the caller's or the budget's, is the budget's end and is reported only in the refusal text.
+// Evidence accepted before the deadline is not discarded because the deadline passes while it is rendered.
 func (r *resolver) owner(f finding) (Owner, error) {
 	o := Owner{Class: f.class, PID: f.pid, Image: f.image, Reason: f.reason, Record: f.record}
 	switch f.class {
@@ -253,7 +272,11 @@ func (r *resolver) owner(f finding) (Owner, error) {
 		o.Reason = r.unknownReason(finding{kind: unidentified})
 		o.Cause = unidentified.cause()
 	}
-	if err := r.ctx.Err(); errors.Is(err, context.Canceled) {
+	if err := r.caller.Err(); errors.Is(err, context.Canceled) {
+		if f.class != Unknown {
+			// A cancelled caller gets no definitive owner beside its error, only the holder last observed.
+			return r.owner(finding{class: Unknown, pid: f.pid, image: f.image, kind: timedOut})
+		}
 		return o, err
 	}
 	return o, nil
@@ -278,8 +301,14 @@ func (r *resolver) unknownReason(f finding) string {
 	prefix := fmt.Sprintf("could not confirm the owner of :%d (last observed PID %s); ", r.port, observed)
 	switch f.kind {
 	case timedOut:
-		ms := int64((max(r.budget, 0) + time.Millisecond - 1) / time.Millisecond)
-		return prefix + fmt.Sprintf("the ownership probe exhausted its %dms budget (set CODEX_GATEWAY_PROBE_TIMEOUT_MS to override); left the listener untouched", ms)
+		// The ceiling in whole milliseconds, as quotient plus one for a remainder: adding before dividing overflows for
+		// the longest budget, which an infinite configuration saturates to.
+		budget := max(r.budget, 0)
+		ms := budget / time.Millisecond
+		if budget%time.Millisecond != 0 {
+			ms++
+		}
+		return prefix + fmt.Sprintf("the ownership probe exhausted its %dms budget (set CODEX_GATEWAY_PROBE_TIMEOUT_MS to override); left the listener untouched", int64(ms))
 	case hiddenCommand:
 		return prefix + "the owning process did not expose its command line. It may be elevated or otherwise protected, so run stop or setup from a session with the same privileges; left the listener untouched"
 	}
