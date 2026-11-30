@@ -147,7 +147,8 @@ type workerProc struct {
 	// same critical section of the shim's mu as exitSeen, so the two agree for a reader that holds mu; ending is also
 	// read without it.
 	ending atomic.Bool
-	// exitSeen is set once the wait for the worker's exit returned; guarded by the shim's mu.
+	// exitSeen is set once the reap of the worker returned, after its Wait or after the release of a child that is no
+	// longer this process's own; guarded by the shim's mu.
 	exitSeen bool
 	// intentional records that the supervisor, before the worker's exit was seen, took an action of its own that leads
 	// to that exit: it validated the worker's drain notice, or it disconnects the worker after a public drain's bound
@@ -165,14 +166,18 @@ type workerProc struct {
 	startRecorded chan struct{}
 	// term is the action that ends this worker's liveness and escalates; guarded by the shim's mu.
 	term terminator
-	// waited is closed as soon as the worker's Wait has returned, before the supervisor acts on the exit.
+	// waited is closed as soon as the worker's reap has returned, before the supervisor acts on the exit.
 	waited chan struct{}
+	// waitReturned is when the worker's Wait returned, read before anything that follows the Wait; it stays zero when
+	// no Wait was made. Only the exit watcher writes and reads it.
+	waitReturned time.Time
 	// terminated is closed once the action that owns this worker's end has finished it.
 	terminated chan struct{}
 	// sigMu serializes every signal to the worker with the start of its reap, so that no signal is sent once the reap
 	// has begun.
 	sigMu sync.Mutex
-	// reaping is set by the exit watcher, the worker's only reaper, before it reaps; guarded by sigMu.
+	// reaping is set by the exit watcher, the worker's only reaper, before it reaps or releases the process handle;
+	// guarded by sigMu.
 	reaping bool
 	// evidenceOnce captures the worker's identity evidence for its pid record once: the spawn captures it while the
 	// started child is still pinned, before its exit watcher exists, and every publication reads the same values.
@@ -200,30 +205,44 @@ var errNotOwnChild = errors.New("the process is not this supervisor's child")
 // reap is w's final reap, made only by its exit watcher, which is the only reaper of the worker. It observes the exit
 // without reaping it, then closes the signal gate under sigMu, and only then calls Wait, which returns at once for the
 // exited child: a signal either was sent before the gate closed, to a child whose unreaped exit still pins its pid, or
-// is never sent. No lock is held across a wait.
+// is never sent. No lock is held across a wait. The time the Wait returned is kept in w.waitReturned before anything
+// else is done. A Wait that fails collected no status and reaped nothing, so the process handle is released after it
+// and the Wait's error is returned unchanged; an *exec.ExitError is a completed reap of a child that exited
+// unsuccessfully, not a failed Wait.
 //
 // An observation that fails is no proof of exit. When it shows that the pid is no longer this process's child, the
-// gate is closed at once, so the number is never signalled, and that is reported as its own failure. When the exit
-// cannot be observed while the child is still this process's, the failure is reported and the supervisor's ordered
-// stop is requested; the child stays unreaped and its gate open until the action that owns the worker's end has
-// finished its escalation, and only then is the gate closed and the child reaped.
+// gate is closed at once, so the number is never signalled, then the process handle is released instead of the Wait,
+// which could block on or collect another process, and only then is the loss reported, once, as its own failure,
+// which reap returns: a report that blocks cannot delay the release, and the worker's end is not waited for. When the
+// exit cannot be observed while the child is still this process's, the failure is reported and the supervisor's
+// ordered stop is requested; the child stays unreaped and its gate open until the action that owns the worker's end
+// has finished its escalation, and only then is the gate closed and the child reaped.
 func (s *shim) reap(w *workerProc) error {
-	observe, wait := s.observeChild, s.waitWorker
+	observe, wait, release := s.observeChild, s.waitWorker, s.releaseWorker
 	if observe == nil {
 		observe = observeExit
 	}
 	if wait == nil {
 		wait = (*exec.Cmd).Wait
 	}
+	if release == nil {
+		release = (*os.Process).Release
+	}
+	// The pid is read before any release, which sets the handle's Pid to -1.
 	pid := w.cmd.Process.Pid
 	switch err := observe(pid); {
 	case err == nil:
 		w.closeSignals()
 	case errors.Is(err, errNotOwnChild):
-		// The gate closes first, before anything is reported, so that a termination under way sends nothing more to
-		// a number that is no longer this process's child.
+		// The gate closes first, before the release and the report, so that a termination under way sends nothing
+		// more to a number that is no longer this process's child.
 		w.closeSignals()
-		s.observationFailed(fmt.Errorf("model-gateway: the shim worker %d is no longer this supervisor's child, so it is not signalled: %w", pid, err))
+		loss := fmt.Errorf("model-gateway: the shim worker %d is no longer this supervisor's child, so it is neither signalled nor waited for: %w", pid, err)
+		if releaseErr := w.releaseProcess(release); releaseErr != nil {
+			loss = fmt.Errorf("%w; its process handle could not be released: %w", loss, releaseErr)
+		}
+		s.observationFailed(loss)
+		return loss
 	default:
 		s.observationFailed(fmt.Errorf("model-gateway: could not observe the exit of the shim worker %d; the supervisor stops and ends it by escalation: %w", pid, err))
 		// The stop captures the worker, or a drain already owns its end: either owner escalates to SIGKILL, with each
@@ -231,7 +250,24 @@ func (s *shim) reap(w *workerProc) error {
 		<-w.terminated
 		w.closeSignals()
 	}
-	return wait(w.cmd)
+	err := wait(w.cmd)
+	w.waitReturned = time.Now()
+	if _, reaped := errors.AsType[*exec.ExitError](err); err != nil && !reaped {
+		_ = w.releaseProcess(release)
+	}
+	return err
+}
+
+// releaseProcess releases w's process handle in place of a reap and detaches it from w's command. Only the exit watcher
+// calls it, with w's signal gate already closed, so no signal reads the handle during or after the release. With
+// GODEBUG=execwait set, os/exec panics when it collects a started command whose ProcessState is nil, even after the
+// handle's release; rather than call Wait on a child that is not this process's, or record a status no Wait collected,
+// the handle is detached, which leaves the command looking unstarted to that check. Nothing reads w.cmd.Process after
+// the reap: the worker's records use w.pid, and its exit status is read from w.cmd.ProcessState.
+func (w *workerProc) releaseProcess(release func(*os.Process) error) error {
+	err := release(w.cmd.Process)
+	w.cmd.Process = nil
+	return err
 }
 
 // closeSignals closes w's signal gate under sigMu: no signal is sent to w after it returns.
@@ -1102,12 +1138,18 @@ func (s *shim) reportExpired(epoch uint64) {
 // The exit's uptime runs from the return of the worker's start to the return of its wait, whatever holds the watcher
 // afterwards, and whether the supervisor caused the exit is read once, when the exit is seen: a claim after that
 // changes nothing.
+//
+// A child that is no longer this process's own was released, not waited for: its exit is journaled with the cached
+// pid and no exit code or signal, and it has no exit status and no measured uptime, so the crash schedule is not asked
+// and no replacement is armed. The loss was handed to Run as a fatal failure, or kept and printed when a stop or another
+// failure came first; the stop decides the rest.
 func (s *shim) awaitExit(w *workerProc) {
 	if hook := hooksOf(s.lifetime).exitAwaiting; hook != nil {
 		hook(w.pid)
 	}
 	err := s.reap(w)
-	exitedAt := time.Now()
+	lost := errors.Is(err, errNotOwnChild)
+	exitedAt := w.waitReturned
 	// The exit evidence is published in one section under mu, right after the reap and before any hook or action on
 	// the exit, so that a drain claim, which decides under mu, refuses this worker from here on, and so that a claim of
 	// the exit as the supervisor's own, which also decides under mu, either came before and is read here or changes
@@ -1167,8 +1209,9 @@ func (s *shim) awaitExit(w *workerProc) {
 	close(w.exited)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Once a stop won, the exit is not counted and nothing is armed.
-	if !s.stopped {
+	// Once a stop won, the exit is not counted and nothing is armed; nor for a lost child, whose fatal failure may not
+	// have been acted on yet.
+	if !s.stopped && !lost {
 		s.respawn = time.AfterFunc(s.crash.Exit(exitedAt.Sub(w.started), intentional), s.respawnWorker)
 	}
 }
