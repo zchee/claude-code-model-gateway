@@ -102,8 +102,9 @@ type shim struct {
 	launching bool
 	// eligible is the current worker while its generation is published for relay, or nil.
 	eligible *workerProc
-	// respawn is the timer that starts the replacement of a worker whose exit was acted on, armed with the pause crash
-	// gave for that exit.
+	// respawn is the timer that starts the crash-scheduled replacement of a worker whose exit was acted on, armed with
+	// the pause crash gave for that exit. A replacement released at once, for a worker a restart claimed or a restart
+	// accepted while the worker's exit was cleaned up, has no timer.
 	respawn *time.Timer
 	// crash counts the consecutive quick crashes of every worker this supervisor started and gives the pause before
 	// each replacement; guarded by mu.
@@ -795,54 +796,166 @@ var errStartInhibited = errors.New("model-gateway: worker start inhibited")
 var errStartSuperseded = errors.New("model-gateway: worker start superseded by a newer launch choice")
 
 // startWorker launches one worker unless the supervisor is stopping, a worker is still running or another launch is
-// under way (lib/commands.js:2593-2641). The launch runs outside mu, so that a stop, a report deadline or another
-// start request is decided while it runs; a process whose start was under way when the stop came is disconnected and
-// awaited.
-//
-// The configured launch is prepared first, and only once it is ready is the report deadline armed, so that the
-// preparation's version command, which has a bound of its own, takes nothing from that deadline. A failed preparation
-// is a start failure before anything is spawned.
+// under way (lib/commands.js:2593-2641). It holds no ticket: it is refused while a scheduled start is pending, so that
+// it never takes the start that ticket owns, and it never clears a pending ticket.
 func (s *shim) startWorker() {
-	started := false
-	if hook := hooksOf(s.lifetime).launchEnded; hook != nil {
-		defer func() { hook(started) }()
-	}
+	s.launch(0, false)
+}
+
+// The package's own tests start a worker of a supervisor they built without Run through startWorker; this reference
+// keeps it in the build that leaves those tests out.
+var _ = (*shim).startWorker
+
+// startWorkerTicket starts a worker only if ticket still owns the pending start.
+func (s *shim) startWorkerTicket(ticket uint64) {
+	// The zero ticket never admits a start. A ticket that does not own the pending start, or that meets a stop, a
+	// current worker, a launch under way or an exited worker whose cleanup has not finished, returns at once without
+	// any effect: it neither starts nor clears the newer ticket. This early look registers and decides nothing; the
+	// admission is decided, and the admitted launch registered, in one critical section of launch.
 	s.mu.Lock()
-	if s.stopped || s.current != nil || s.launching {
+	admissible := s.startAdmissibleLocked(ticket, true)
+	s.mu.Unlock()
+	if admissible {
+		s.launch(ticket, true)
+	}
+}
+
+// startAdmissibleLocked reports whether a start may be admitted now: no stop won, no worker is current, no launch is
+// under way and no exited worker's cleanup is still running. A ticketed start must also hold the pending ticket, which
+// is never zero; a start without a ticket is admissible only while no ticket is pending. The caller holds mu.
+func (s *shim) startAdmissibleLocked(ticket uint64, ticketed bool) bool {
+	if s.stopped || s.current != nil || s.launching || s.ending != nil {
+		return false
+	}
+	if ticketed {
+		return ticket != 0 && ticket == s.pendingStart
+	}
+	return s.pendingStart == 0
+}
+
+// reserveStartLocked gives a newly scheduled start the next ticket and makes it the pending one, which supersedes any
+// earlier pending ticket; immediate reports that the start runs without the crash pause. The caller holds mu.
+func (s *shim) reserveStartLocked(immediate bool) uint64 {
+	s.startSeq++
+	s.pendingStart, s.pendingImmediate = s.startSeq, immediate
+	return s.startSeq
+}
+
+// startTicketLocked starts ticket's launch as one of the tasks Run awaits. With a barrier, the task first waits until
+// the barrier is closed or the stop notice ended; a launch after the stop is refused by its admission. The caller holds
+// mu and has seen that no stop won.
+func (s *shim) startTicketLocked(ticket uint64, barrier <-chan struct{}) {
+	stop := s.preparation()
+	s.tasks.Go(func() {
+		if barrier != nil {
+			select {
+			case <-barrier:
+			case <-stop.Done():
+			}
+		}
+		s.startWorkerTicket(ticket)
+	})
+}
+
+// launch carries out one start (lib/commands.js:2593-2641), with ticket when ticketed is set. The launch runs outside
+// mu, so that a stop, a report deadline or another start request is decided while it runs; a process whose start was
+// under way when the stop came is disconnected and awaited.
+//
+// The configured launch is prepared first, outside mu, and then one critical section of mu decides the admission: a
+// stop, a current worker, a launch under way, an exited worker still being cleaned up, or a ticket that no longer owns
+// the pending start refuses it. In that same section an admitted start clears the pending ticket, marks the launch
+// under way, captures the choice and its epoch that the process will run, registers the launch as one of the tasks
+// Run awaits until its work has ended, and arms the report deadline, so that the preparation's version command, which
+// has a bound of its own, takes nothing from that deadline. A failed preparation is a start failure before anything
+// is spawned, reported only for an admitted start.
+//
+// A preparation that still has to run, or to be waited for, is reached only by a caller that a task already owns: Run's
+// first start and the starts released through startTicketLocked. The crash schedule's timer, whose callback no task
+// owns, is armed only after a worker exited, and a worker exists only once the configured launch was prepared, which
+// is never undone: its callback finds the preparation done and waits for nothing before the admission.
+//
+// A launch that an accepted restart superseded before its start was admitted started no process: nothing is reported,
+// no drain is left for it, and the newest choice is launched at once under a new ticket unless a stop won. A launch
+// that makes its worker current moves the drain action claimed for the launch to that worker. Its start record is
+// written outside mu, after the newest request record as it was when the worker became current.
+func (s *shim) launch(ticket uint64, ticketed bool) {
+	// decided is set once the start was decided under mu; a ticketed start refused there, like one refused before,
+	// returns without any effect, the hook included, because its caller may be a timer's callback that no task owns.
+	// The hook runs before the registered launch is released, so that it never runs after Run's wait returned.
+	started, registered, decided := false, false, !ticketed
+	hook := hooksOf(s.lifetime).launchEnded
+	defer func() {
+		if hook != nil && decided {
+			hook(started)
+		}
+		if registered {
+			s.tasks.Done()
+		}
+	}()
+	if !ticketed {
+		s.mu.Lock()
+		admissible := s.startAdmissibleLocked(0, false)
+		s.mu.Unlock()
+		if !admissible {
+			return
+		}
+	}
+	prepared := s.prepareConfigured()
+	s.mu.Lock()
+	if errors.Is(prepared, errStartInhibited) || !s.startAdmissibleLocked(ticket, ticketed) {
 		s.mu.Unlock()
 		return
 	}
+	decided = true
+	if ticketed {
+		s.pendingStart, s.pendingImmediate = 0, false
+	}
+	if prepared != nil {
+		warn := s.failLocked(fmt.Errorf("model-gateway: could not start the shim worker: %w", prepared))
+		s.mu.Unlock()
+		warn()
+		return
+	}
 	s.launching = true
+	launch, epoch := s.choice, s.choiceEpoch
+	s.tasks.Add(1)
+	registered = true
+	if s.reportTimer == nil && !s.timedOut {
+		// An installed timer is kept across failed launches, so the deadline counts from the first of them.
+		s.reportEpoch++
+		reportEpoch := s.reportEpoch
+		s.reportTimer = time.AfterFunc(reportTimeout, func() { s.reportExpired(reportEpoch) })
+	}
 	s.mu.Unlock()
-	// A launch that panics clears its mark on the way out; the spawn has released what it held.
+	// A launch that panics clears its mark and the drain claimed for it on the way out; the spawn has released what it
+	// held.
 	launched := false
 	defer func() {
 		if !launched {
 			s.mu.Lock()
 			s.launching = false
+			s.launchAction = nil
 			s.mu.Unlock()
 		}
 	}()
 
-	var w *workerProc
-	err := s.prepareConfigured()
-	if err == nil {
-		s.mu.Lock()
-		if !s.stopped && s.reportTimer == nil && !s.timedOut {
-			// An installed timer is kept across failed launches, so the deadline counts from the first of them.
-			s.reportEpoch++
-			epoch := s.reportEpoch
-			s.reportTimer = time.AfterFunc(reportTimeout, func() { s.reportExpired(epoch) })
-		}
-		s.mu.Unlock()
-		w, err = s.spawn()
-	}
+	w, err := s.spawn(launch, epoch)
 
 	s.mu.Lock()
 	launched = true
 	s.launching = false
+	// A drain claimed for this launch goes with the worker it makes current; every other end of the launch has no
+	// process to drain.
+	action := s.launchAction
+	s.launchAction = nil
 	switch {
-	case errors.Is(err, errStartInhibited), errors.Is(err, errStartSuperseded):
+	case errors.Is(err, errStartSuperseded):
+		if !s.stopped {
+			s.startTicketLocked(s.reserveStartLocked(true), nil)
+		}
+		s.mu.Unlock()
+		return
+	case errors.Is(err, errStartInhibited):
 		s.mu.Unlock()
 		return
 	case err != nil && s.stopped:
@@ -856,10 +969,14 @@ func (s *shim) startWorker() {
 		return
 	}
 	started = true
-	// The journal line is written after the lock is released; the exit watcher waits for it, so that a worker's
-	// exit is never journaled before its start.
+	// The journal line is written after the lock is released, once the newest request record as captured here was
+	// written; the exit watcher waits for it, so that a worker's exit is never journaled before its start.
+	requested := s.lastRequested
 	recordStart := func() {
 		defer close(w.startRecorded)
+		if requested != nil {
+			<-requested
+		}
 		s.files.Record("worker-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "child": map[string]any{"component": "worker", "pid": w.pid}})
 	}
 	if s.stopped {
@@ -875,6 +992,9 @@ func (s *shim) startWorker() {
 		return
 	}
 	s.current = w
+	if action != nil {
+		w.restart, w.lastRequested = action, requested
+	}
 	s.tasks.Go(func() { s.readReport(w) })
 	s.tasks.Go(func() { s.readDrain(w) })
 	s.tasks.Go(func() { s.awaitExit(w) })
@@ -882,14 +1002,94 @@ func (s *shim) startWorker() {
 	recordStart()
 }
 
-// startWorkerTicket starts a worker only if ticket still owns the pending start.
-func (s *shim) startWorkerTicket(ticket uint64) {
-	panic("not implemented")
-}
-
 // restart commits the requested launch and journals the action accepted for the worker slot.
 func (s *shim) restart(ctx context.Context, body []byte) error {
-	panic("not implemented")
+	// Requests are accepted one at a time: each takes the restart slot, waiting for it or for the stop notice, and
+	// holds it until its request record was journaled, so that request records follow acceptance order. It then waits
+	// for the configured launch's one preparation, or for the stop notice, and only then chooses the launch body asks
+	// for, under the stop context and never under the requester's ctx. The stop is checked after the slot is taken,
+	// after the preparation and after the choice, before any error of either is returned, and again under mu at the
+	// commit: a stop that won before the commit returns supervisor.ErrRestartStopping, commits nothing and journals
+	// nothing. A failed preparation is returned as the start failure it is, and a refused candidate as the chooser's
+	// refusal; neither commits or journals anything.
+	//
+	// The commit replaces the choice, advances its epoch, makes a new request barrier the newest one, and claims by
+	// the slot it finds: an exited worker still being cleaned up gets an immediate start that its exit watcher
+	// releases; a launch under way gets a drain action unless it already has one; a current worker gets a drain action
+	// unless it already has one, and the barrier as the newest request that concerns it; otherwise a pending
+	// crash-scheduled start is superseded by an immediate one, whose task waits for the barrier. Outside mu the request
+	// record is journaled, the barrier closed and the slot released, and nil is returned: a stop after the commit does
+	// not undo it.
+	stop := s.preparation()
+	select {
+	case s.restartSlot <- struct{}{}:
+	case <-stop.Done():
+		return supervisor.ErrRestartStopping
+	}
+	defer func() { <-s.restartSlot }()
+	// A free slot can win the select beside a stop notice that had already ended.
+	if stop.Err() != nil {
+		return supervisor.ErrRestartStopping
+	}
+	prepared := s.prepareConfigured()
+	if stop.Err() != nil {
+		return supervisor.ErrRestartStopping
+	}
+	if prepared != nil {
+		return prepared
+	}
+	launch, err := s.chooseRestart(stop, body)
+	// A stop wins over the chooser's answer, also over a refusal that wraps the cancellation of its version command.
+	if stop.Err() != nil {
+		return supervisor.ErrRestartStopping
+	}
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return supervisor.ErrRestartStopping
+	}
+	s.choice = launch
+	s.choiceEpoch++
+	requested := make(chan struct{})
+	s.lastRequested = requested
+	fields := map[string]any{"component": "supervisor", "pid": s.pid}
+	// The outcome is the slot as found here. A restart that overlapped the first preparation finds either that start
+	// still pending, and supersedes it ("start"), or that start already admitted, and claims a drain for it ("drain"),
+	// whichever took mu first once the preparation ended. A start already past its fence keeps the launch it captured
+	// until its worker exits.
+	switch {
+	case s.ending != nil:
+		s.reserveStartLocked(true)
+		fields["outcome"] = "start"
+	case s.launching:
+		if s.launchAction == nil {
+			s.launchAction = &restartAction{requested: requested}
+		}
+		fields["outcome"] = "drain"
+	case s.current != nil:
+		w := s.current
+		if w.restart == nil {
+			w.restart = &restartAction{requested: requested}
+		}
+		w.lastRequested = requested
+		fields["child"] = map[string]any{"component": "worker", "pid": w.pid}
+		fields["outcome"] = "drain"
+	default:
+		if s.respawn != nil {
+			s.respawn.Stop()
+			s.respawn = nil
+		}
+		s.startTicketLocked(s.reserveStartLocked(true), requested)
+		fields["outcome"] = "start"
+	}
+	s.mu.Unlock()
+	defer close(requested)
+	s.files.Record("restart-worker-requested", fields)
+	return nil
 }
 
 func (s *shim) isStopped() bool {
@@ -1021,16 +1221,13 @@ func (s *shim) prepareLaunch(ctx context.Context) (workerproc.Launch, error) {
 // after a last check that the supervisor is not stopping and the stop marker is absent. Whatever the start was to
 // hand over is closed in the supervisor once the start returned; on any failure the reservation is ended.
 //
-// The launch and its epoch are captured together under mu: the process runs that launch's resolved path, and the
-// start fence checks the file at that path and the epoch before the start.
-func (s *shim) spawn() (*workerProc, error) {
+// launch and epoch are the choice and its epoch that the start's admission captured together under mu: the process
+// runs that launch's resolved path, and the start fence checks the file at that path and the epoch before the start.
+func (s *shim) spawn(launch workerproc.Launch, epoch uint64) (*workerProc, error) {
 	if hook := hooksOf(s.lifetime).launching; hook != nil {
 		hook()
 	}
-	s.mu.Lock()
-	stopped, launch, epoch := s.stopped, s.choice, s.choiceEpoch
-	s.mu.Unlock()
-	if stopped {
+	if s.isStopped() {
 		return nil, errStartInhibited
 	}
 	log, err := openLog(filepath.Join(s.state, "logs", "shim.log"))
@@ -1362,8 +1559,9 @@ func (s *shim) reportExpired(epoch uint64) {
 	warn()
 }
 
-// awaitExit ends an exited worker's generation, journals its exit, tells its waiters and schedules its replacement
-// after the pause the crash schedule gives for that exit.
+// awaitExit ends an exited worker's generation, journals its exit, tells its waiters and releases one replacement:
+// at once when a restart claimed the worker or was accepted while its exit was cleaned up, and otherwise after the
+// pause the crash schedule gives for that exit.
 // Until the supervisor acts on the exit it keeps the generation's listener, so no other program can take its port
 // meanwhile. Then the worker stops being current and its generation is ended, which withdraws its admission, ends the
 // relay's waits on it and releases its listener and drain channel, before the exit is journaled.
@@ -1397,6 +1595,11 @@ func (s *shim) awaitExit(w *workerProc) {
 	w.ending.Store(true)
 	w.exitSeen = true
 	intentional := w.intentional
+	// The current worker's slot is ending from here until its exit cleanup has finished: no start is admitted
+	// meanwhile, and a restart accepted meanwhile is answered with a start that the end of this cleanup releases.
+	if s.current == w {
+		s.ending = w
+	}
 	close(w.waited)
 	s.mu.Unlock()
 	holdExitObservation(s.lifetime, w.pid)
@@ -1406,6 +1609,11 @@ func (s *shim) awaitExit(w *workerProc) {
 	var before []<-chan struct{}
 	if d := s.shutdown; d != nil && d.worker == w {
 		before = append(before, d.journaled)
+	}
+	// The newest request record that concerns w precedes its exit record. Once the slot is ending no acceptance
+	// concerns w any more, so the barrier read here is the latest one.
+	if w.lastRequested != nil {
+		before = append(before, w.lastRequested)
 	}
 	ownsLiveness := s.claimTerminationLocked(w, terminatorExit)
 	if s.current == w {
@@ -1447,24 +1655,29 @@ func (s *shim) awaitExit(w *workerProc) {
 	close(w.exited)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Once a stop won, the exit is not counted and nothing is armed; nor for a lost child, whose fatal failure may not
-	// have been acted on yet.
-	if !s.stopped && !lost {
-		s.respawn = time.AfterFunc(s.crash.Exit(exitedAt.Sub(w.started), intentional), s.respawnWorker)
+	// The cleanup has finished: the slot stops ending and exactly one start is released.
+	if s.ending == w {
+		s.ending = nil
 	}
-}
-
-// respawnWorker starts the replacement as one of the tasks Run awaits, unless the supervisor stopped meanwhile.
-func (s *shim) respawnWorker() {
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
+	// Once a stop won, the exit is not counted and nothing is released; nor for a lost child, whose fatal failure may
+	// not have been acted on yet.
+	if s.stopped || lost {
 		return
 	}
-	s.tasks.Add(1)
-	s.mu.Unlock()
-	defer s.tasks.Done()
-	s.startWorker()
+	pause := s.crash.Exit(exitedAt.Sub(w.started), intentional)
+	switch {
+	case s.pendingStart != 0 && s.pendingImmediate:
+		// A restart accepted while the slot was ending: its start runs now, without the crash pause.
+		s.startTicketLocked(s.pendingStart, nil)
+	case w.restart != nil:
+		// A worker that a restart claimed is replaced at once by the newest choice.
+		s.startTicketLocked(s.reserveStartLocked(true), nil)
+	default:
+		// The crash schedule's replacement takes its ticket now, when its timer is armed; the callback carries that
+		// ticket, so that stopping a timer whose callback already runs does not have to cancel it: a newer ticket does.
+		ticket := s.reserveStartLocked(false)
+		s.respawn = time.AfterFunc(pause, func() { s.startWorkerTicket(ticket) })
+	}
 }
 
 // readDrain reads the worker's drain channel. On the worker's drain notice for its own generation it retires the
@@ -1786,6 +1999,8 @@ func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
 	}
 	s.reportTimer = nil
 	s.reportEpoch++
+	// Every ticket is inert from here on, since admission refuses after the stop; none is left pending either.
+	s.pendingStart, s.pendingImmediate = 0, false
 	if w := d.worker; w != nil {
 		w.drain.armed++
 		if w.drain.timer != nil {

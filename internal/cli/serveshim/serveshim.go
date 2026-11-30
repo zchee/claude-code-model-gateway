@@ -178,6 +178,16 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		// A supervisor that cannot publish its own record does not serve untracked.
 		return fmt.Errorf("model-gateway: shim supervisor could not publish its pid record: %w", err)
 	}
+	// The empty restart slot and the first launch's ticket exist before the supervisor is exposed to anything that could
+	// accept a restart, so that a restart accepted from then on supersedes that ticket instead of being overwritten by
+	// it. No lock is held while the readiness hook runs.
+	s.mu.Lock()
+	s.restartSlot = make(chan struct{}, 1)
+	first := s.reserveStartLocked(true)
+	s.mu.Unlock()
+	if hook := hooksOf(s.lifetime).supervisorReady; hook != nil {
+		hook(s)
+	}
 
 	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopServe()
@@ -201,7 +211,7 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		})
 	}
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
-	s.tasks.Go(s.startWorker)
+	s.tasks.Go(func() { s.startWorkerTicket(first) })
 
 	var sel selection
 	for waiting := true; waiting; {
