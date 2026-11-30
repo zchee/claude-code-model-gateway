@@ -160,7 +160,11 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 // separately by the earlier of the caller's deadline and the budget of NativeProbe from the start of that wait. When
 // the lock stays held to that bound while the caller is live, the record has not been touched, and the error says so,
 // reports the store busy and matches neither sentinel; when the caller's own context ended the wait, the error
-// matches the caller's error instead:
+// matches the caller's error instead. When the caller's deadline is the earlier bound of the reading at the start or
+// of the removal and the caller's context has not yet reported its end when the wait ends there, the stop watches
+// that context until 25 ms past the deadline, never past the budget's bound, before it decides: the lock is not
+// waited for any longer, nothing is read meanwhile, and a caller that reports its end in that time gets its own
+// error. The three steps are:
 //   - reading the stored record at the start: the error says nothing was signalled;
 //   - the check immediately before each signal, which never waits: the error names the signal that was not sent and
 //     says which were attempted before it (for the kill, the terminate was attempted; its delivery is not

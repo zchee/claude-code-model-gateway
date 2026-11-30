@@ -34,6 +34,10 @@ const (
 	exitPoll = 50 * time.Millisecond
 	// killSettle is how long a killed process has to disappear before the stop reports it still running.
 	killSettle = 2 * time.Second
+	// callerDeadlineGrace is how long past the caller's reported deadline a wait for the record lock that ended at
+	// that deadline still watches the caller's context before its result is classified. It gives the caller's own
+	// timer for the same instant time to report the caller's end; it never extends the wait for the lock.
+	callerDeadlineGrace = 25 * time.Millisecond
 )
 
 // processHandle is the reference through which the built-in delivery signals one process.
@@ -109,9 +113,45 @@ func signalName(sig syscall.Signal) string {
 // acquisition returns the context for one wait on the record lock: the caller's, ending at the earlier of the
 // caller's reported deadline and the probe budget from now on a timer of its own, so that no wait for the store
 // outlasts one probe interval, a later caller deadline does not extend it, and a caller that never reports its passed
-// deadline does not leave it waiting. Each wait takes its own; the caller cancels it when that wait returns.
-func (s *stopper) acquisition() (context.Context, context.CancelFunc) {
-	return timedChild(s.ctx, time.Now().Add(s.budget))
+// deadline does not leave it waiting. Each wait takes its own; the caller cancels it when that wait returns. limit is
+// the probe budget's end for that wait, the cap of every pause awaitCallerEnd makes after it.
+func (s *stopper) acquisition() (ctx context.Context, cancel context.CancelFunc, limit time.Time) {
+	limit = time.Now().Add(s.budget)
+	ctx, cancel = timedChild(s.ctx, limit)
+	return ctx, cancel, limit
+}
+
+// awaitCallerEnd runs after a wait for the record lock has ended, before its result is classified. The wait ends at
+// the caller's reported deadline on a timer of its own, and the caller's context reports the same deadline on another,
+// so the wait can end while the caller's Err is still nil; classified at once, a wait that the caller's deadline ended
+// would be reported as a busy store. When err is the end of such a wait, the caller's Err is nil, its reported
+// deadline is earlier than limit, the wait's cap from the probe budget, and that deadline has been reached, it waits
+// for the caller's Done until callerDeadlineGrace past the reported deadline, never past limit, and not at all when
+// that instant has passed: a reported deadline that passed long before, or a budget that ended first, adds no delay.
+// The lock is not held and not tried again, and nothing is read or written meanwhile; the caller's Err, read once
+// afterwards by unavailable, decides between the caller's error and the busy store.
+func (s *stopper) awaitCallerEnd(err error, limit time.Time) {
+	if !errors.Is(err, errLockWait) || s.ctx.Err() != nil {
+		return
+	}
+	reported, ok := s.ctx.Deadline()
+	if !ok || !reported.Before(limit) || time.Now().Before(reported) {
+		return
+	}
+	end := reported.Add(callerDeadlineGrace)
+	if limit.Before(end) {
+		end = limit
+	}
+	remaining := time.Until(end)
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // observe makes one observation of the recorded process through the stop's evidence, under its own context that ends
@@ -137,9 +177,11 @@ func observe[T any](s *stopper, late T, look func(context.Context, Processes) (T
 // unavailable turns an error of a store operation of the stop into the stop's result when the operation could not
 // take the record lock. A wait whose own bound expired, or a lock that was held when it must not be waited for,
 // means another operation kept the lock: the result matches errRecordsBusy. A wait that the caller's context ended
-// matches the caller's error. In both cases nothing was read or changed, and the text says so after what, which
-// names the step and what the stop had done. Any other error, one that came after the lock was taken, is returned as
-// nil here so that the caller reports it as the failure it is. No result matches ErrNotOwned or ErrStillRunning.
+// matches the caller's error; a waiting acquisition that ended at the caller's reported deadline has first given the
+// caller time to report that end (awaitCallerEnd). In both cases nothing was read or changed, and the text says so
+// after what, which names the step and what the stop had done. Any other error, one that came after the lock was
+// taken, is returned as nil here so that the caller reports it as the failure it is. No result matches ErrNotOwned or
+// ErrStillRunning.
 func (s *stopper) unavailable(err error, what string) error {
 	switch {
 	case !errors.Is(err, errLockWait) && !errors.Is(err, errRecordsBusy):
@@ -202,9 +244,11 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 
 // load reads the stored record at the start, waiting for the record lock no longer than one acquisition allows.
 func (s *stopper) load() (procinfo.Record, error) {
-	acquisition, cancel := s.acquisition()
+	acquisition, cancel, limit := s.acquisition()
 	defer cancel()
-	return s.a.Records.load(acquisition, s.name)
+	stored, err := s.a.Records.load(acquisition, s.name)
+	s.awaitCallerEnd(err, limit)
+	return stored, err
 }
 
 // finalOutcome judges a process that the exit polls did not see go, on one last sample: a confirmed exit (the number
@@ -380,15 +424,17 @@ func (s *stopper) awaitExit(deadline time.Time) (bool, error) {
 // The wait for the record lock is bounded as every wait of the stop is, by an acquisition of its own. Every error says
 // that the process is gone and which signals were attempted. A lock still held at the bound, or a caller's context
 // that ended first, left the record untouched, and the error says that it is kept (matching errRecordsBusy, or the
-// caller's error). An error from the removal itself, a partial one included, is carried as such. No error matches
-// ErrNotOwned or ErrStillRunning.
+// caller's error; a wait that ended at the caller's reported deadline first gives the caller time to report that end,
+// as awaitCallerEnd says). An error from the removal itself, a partial one included, is carried as such. No error
+// matches ErrNotOwned or ErrStillRunning.
 func (s *stopper) retire() error {
-	acquisition, cancel := s.acquisition()
+	acquisition, cancel, limit := s.acquisition()
 	defer cancel()
 	_, err := s.a.Records.removeIf(acquisition, s.name, s.stored)
 	if err == nil {
 		return nil
 	}
+	s.awaitCallerEnd(err, limit)
 	what := fmt.Sprintf("process %d is gone and %s", s.stored.PID, s.attemptedText())
 	if failed := s.unavailable(err, what); failed != nil {
 		return failed
