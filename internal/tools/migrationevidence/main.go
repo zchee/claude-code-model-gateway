@@ -39,3 +39,13 @@ func checkPublic(evidenceDir, revision string) int {
 func main() {
 	panic("not implemented")
 }
+
+// evidenceMoreTReadStaged reads one staged measurement input, the installed Ajv package file below the rehearsal
+// stage, and returns its bytes. path is absolute and clean. Every component from the file system root to the file is
+// opened relative to its parent's descriptor without following a symbolic link, and the file is read only through a
+// descriptor that is a regular file. A link in any component, a final entry that is not a regular file (a FIFO
+// without a writer is refused promptly, not waited on), and a file longer than the reader's bound are refused with
+// an error. It writes nothing. The operating system's release file follows its own policy and is not read here.
+func evidenceMoreTReadStaged(path string) ([]byte, error) {
+	panic("not implemented")
+}
