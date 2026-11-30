@@ -395,8 +395,9 @@ func TestNativeWorkerAcceptAfterContextEnded(t *testing.T) {
 
 // natFixWorkerRowsTFill fills the pipe whose write end is w before a launch inherits it: raw writes on the
 // non-blocking descriptor, in large chunks and then in single bytes, until a single byte is refused as would-block, so
-// not one byte of a report fits. The status flags are the same before and after the fill, and a pipe that takes the
-// ceiling without refusing a write is a fixture failure. It returns the number of bytes written.
+// not one byte of a report fits. The fill leaves the access and blocking modes as they were; only those are compared,
+// because Darwin also reports a flag its kernel sets on an open file once a write moved bytes. A changed mode, and a
+// pipe that takes the ceiling without refusing a write, are fixture failures. It returns the number of bytes written.
 func natFixWorkerRowsTFill(t *testing.T, w *os.File) int {
 	t.Helper()
 	raw, err := w.SyscallConn()
@@ -444,8 +445,8 @@ func natFixWorkerRowsTFill(t *testing.T, w *os.File) int {
 		t.Fatalf("fixture error: the report pipe's write end is not non-blocking, so the row cannot fill it")
 	case !full:
 		t.Fatalf("fixture error: the report pipe took %d bytes without refusing a write; it cannot be filled", filled)
-	case after != before:
-		t.Fatalf("fixture error: filling the report pipe changed its status flags")
+	case after&(unix.O_ACCMODE|unix.O_NONBLOCK) != before&(unix.O_ACCMODE|unix.O_NONBLOCK):
+		t.Fatalf("fixture error: filling the report pipe changed its access or blocking mode")
 	}
 	return filled
 }

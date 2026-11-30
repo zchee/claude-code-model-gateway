@@ -2741,7 +2741,11 @@ func natFixWorkerTSocket(t *testing.T, network string) natFixWorkerTDecoy {
 	case "unix-datagram":
 		row, child := natFixWorkerTSocketPair(t, unix.SOCK_DGRAM)
 		// The row keeps its end and, once the worker ended, takes every datagram already queued without blocking;
-		// any byte the worker sent through the slot is a failure. Only the count is ever reported.
+		// any byte the worker sent through the slot is a failure. Only the count is ever reported. On Darwin the last
+		// close of the handed end, which the ended worker held alone, records a connection reset on the row's end:
+		// the kernel drops every datagram socket connected to a socket it destroys, without flushing what they
+		// already queued. A receive reports that reset only once the queue is empty, so every datagram the worker
+		// sent is counted before it, and nothing can arrive after it. Linux records no error there.
 		return natFixWorkerTDecoy{file: child, written: func(t *testing.T) string {
 			raw, err := row.SyscallConn()
 			if err != nil {
@@ -2758,6 +2762,8 @@ func natFixWorkerTSocket(t *testing.T, network string) natFixWorkerTDecoy {
 						n += max(k, 1) // An empty datagram still counts as something sent.
 					case errors.Is(err, unix.EAGAIN), errors.Is(err, unix.EWOULDBLOCK):
 						return
+					case runtime.GOOS == "darwin" && errors.Is(err, unix.ECONNRESET):
+						return // The handed end is gone and the queue is empty.
 					case errors.Is(err, unix.EINTR):
 					default:
 						readErr = err
