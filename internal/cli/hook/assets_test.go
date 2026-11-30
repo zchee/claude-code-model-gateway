@@ -1,0 +1,724 @@
+// Copyright 2026 The claude-code-model-gateway Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hook
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	gocmp "github.com/google/go-cmp/cmp"
+)
+
+// hookaTRoot is the repository root seen from this package's directory, where go test runs.
+// Every asset read of the package's tests goes through it.
+const hookaTRoot = "../../.."
+
+// hookaTStable is the quoted stable binary path, one shell word, that the skill's commands run.
+const hookaTStable = `"$HOME/.claude/model-gateway/bin/model-gateway"`
+
+func TestPluginAssets(t *testing.T) {
+	tests := map[string]struct {
+		check func(t *testing.T, root string)
+	}{
+		// Catches a compact one-line rendering, another key order, a missing final LF,
+		// another marketplace name or owner, and a plugin source other than ./plugin.
+		"success: marketplace manifest bytes": {
+			check: hookaTExact(".claude-plugin/marketplace.json", `{
+  "name": "claude-code-model-gateway",
+  "owner": {
+    "name": "zchee"
+  },
+  "plugins": [
+    {
+      "name": "model-gateway",
+      "source": "./plugin"
+    }
+  ]
+}
+`),
+		},
+		// Catches a manifest that copies the Node author's author, license, homepage or
+		// repository metadata, another version, or another plugin name.
+		"success: plugin manifest bytes": {
+			check: hookaTExact("plugin/.claude-plugin/plugin.json", `{
+  "name": "model-gateway",
+  "version": "0.57.0",
+  "description": "Use a local model gateway with Claude Code."
+}
+`),
+		},
+		// Catches a hook that promises readiness waiting or runs ensure, a second hook
+		// event such as UserPromptSubmit, a matcher, an unquoted plugin root, and a
+		// timeout other than 10 seconds: the plugin hook only runs the publisher wrapper.
+		"success: hook manifest bytes run only the publisher wrapper": {
+			check: hookaTExact("plugin/hooks/hooks.json", `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+`),
+		},
+		// Catches a wrapper that accepts an unclean or relative HOME, looks up the binary on
+		// PATH or through Node, probes for Node, runs the binary without exec, or changes the
+		// cold JSON line. This golden alone decides HOME=/ selecting /.claude/...: no process
+		// row plants an executable at the host's root, so none claims the root case.
+		"success: session start wrapper bytes": {
+			check: hookaTExact("plugin/hooks/session-start.sh", `#!/bin/sh
+case ${HOME:-} in
+  /) binary=/.claude/model-gateway/bin/model-gateway ;;
+  *//*|*/./*|*/../*|*/.|*/..|*/) binary= ;;
+  /*) binary=$HOME/.claude/model-gateway/bin/model-gateway ;;
+  *) binary= ;;
+esac
+if [ -n "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ]; then
+  exec "$binary" hook session-start
+fi
+printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-code-model-gateway@v0.57.0, then claude-code-model-gateway setup."}}'
+`),
+		},
+		// Catches a bundled Go binary, a Node bootstrap (ensure.js, package.json, a JS
+		// launcher), the obsolete remote-control skill, any other extra file, a missing
+		// asset, and a symbolic link in place of a file or directory.
+		"success: package holds exactly the five asset files": {
+			check: func(t *testing.T, root string) {
+				var got []string
+				for _, top := range []string{".claude-plugin", "plugin"} {
+					err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+						if err != nil {
+							return err
+						}
+						rel, err := filepath.Rel(root, path)
+						if err != nil {
+							return err
+						}
+						kind := "other"
+						switch {
+						case d.Type()&fs.ModeSymlink != 0:
+							kind = "symlink"
+						case d.IsDir():
+							kind = "directory"
+						case d.Type().IsRegular():
+							kind = "file"
+						}
+						got = append(got, kind+" "+filepath.ToSlash(rel))
+						return nil
+					})
+					// An absent top directory leaves its entries out of got; the diff names them.
+					if err != nil && !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("walk %s: %v", top, err)
+					}
+				}
+				want := []string{
+					"directory .claude-plugin",
+					"file .claude-plugin/marketplace.json",
+					"directory plugin",
+					"directory plugin/.claude-plugin",
+					"file plugin/.claude-plugin/plugin.json",
+					"directory plugin/hooks",
+					"file plugin/hooks/hooks.json",
+					"file plugin/hooks/session-start.sh",
+					"directory plugin/skills",
+					"directory plugin/skills/model-gateway",
+					"file plugin/skills/model-gateway/SKILL.md",
+				}
+				if diff := gocmp.Diff(want, got); diff != "" {
+					t.Errorf("package entries, a missing asset shows as a - line (-want +got):\n%s", diff)
+				}
+			},
+		},
+		// Catches an asset committed executable (the wrapper is run by sh and the manifests
+		// are data) or unreadable by its owner. The checkout's group and other bits follow
+		// the umask, so the installed 0644 and 0755 modes are not decided here.
+		"success: asset files are readable and not executable": {
+			check: func(t *testing.T, root string) {
+				got := map[string]string{}
+				for _, name := range []string{
+					".claude-plugin/marketplace.json",
+					"plugin/.claude-plugin/plugin.json",
+					"plugin/hooks/hooks.json",
+					"plugin/hooks/session-start.sh",
+					"plugin/skills/model-gateway/SKILL.md",
+				} {
+					info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
+					switch {
+					case errors.Is(err, fs.ErrNotExist):
+						got[name] = "missing asset"
+					case err != nil:
+						got[name] = err.Error()
+					case !info.Mode().IsRegular():
+						got[name] = "not a regular file: " + info.Mode().String()
+					case info.Mode().Perm()&0o111 != 0:
+						got[name] = "executable: " + info.Mode().String()
+					case info.Mode().Perm()&0o400 == 0:
+						got[name] = "unreadable by owner: " + info.Mode().String()
+					default:
+						got[name] = "readable regular file"
+					}
+				}
+				want := map[string]string{
+					".claude-plugin/marketplace.json":      "readable regular file",
+					"plugin/.claude-plugin/plugin.json":    "readable regular file",
+					"plugin/hooks/hooks.json":              "readable regular file",
+					"plugin/hooks/session-start.sh":        "readable regular file",
+					"plugin/skills/model-gateway/SKILL.md": "readable regular file",
+				}
+				if diff := gocmp.Diff(want, got); diff != "" {
+					t.Errorf("asset modes (-want +got):\n%s", diff)
+				}
+			},
+		},
+		// Catches a skill registered under another name, a frontmatter block that is not
+		// the file's first, and a missing, empty, comment-only or non-string description.
+		// The reader is a presence check of a stated subset, not a YAML decoder: see
+		// hookaTFrontmatter. The description's wording is not decided here.
+		"success: skill frontmatter names the skill and has a description": {
+			check: func(t *testing.T, root string) {
+				name, description, err := hookaTFrontmatter(hookaTAsset(t, root, hookaTSkillPath))
+				if err != nil {
+					t.Fatalf("%s frontmatter: %v", hookaTSkillPath, err)
+				}
+				if name != "model-gateway" {
+					t.Errorf("frontmatter name = %q, want %q; %s", name, "model-gateway", hookaTSubset)
+				}
+				if description == "" {
+					t.Errorf("frontmatter description is empty or only a comment; %s", hookaTSubset)
+				}
+			},
+		},
+		// The frontmatter reader itself. Catches a reader that keeps a YAML comment as
+		// part of a quoted value, rejects the comment, or mishandles a double-quoted
+		// escape, a doubled single quote or a CRLF line end.
+		"success: frontmatter reader accepts a quoted name with a trailing comment": {
+			check: hookaTReaderRow("---\r\nname: \"model\\x2dgateway\" # registration\r\ndescription: 'Set up the gateway''s routing' # shown in the skill list\r\n---\r\nbody\r\n",
+				"model-gateway", "Set up the gateway's routing", ""),
+		},
+		// Catches a reader that takes a comment for the description's value.
+		"error: frontmatter reader refuses a comment-only description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: # to be written\n---\n", "model-gateway", "", ""),
+		},
+		// Catches a reader that silently joins or truncates a value continued on the next
+		// line, which is outside the reader's subset and must say so.
+		"error: frontmatter reader refuses a continued double-quoted description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: \"Set up the\n  gateway\"\n---\n", "", "", "write name and description as single-line scalars"),
+		},
+		// Catches a reader that takes YAML's null for the text "null".
+		"error: frontmatter reader refuses a null description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: null\n---\n", "", "", "is not a string"),
+		},
+		// Catches a reader that takes a YAML number for text.
+		"error: frontmatter reader refuses a numeric description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: 42\n---\n", "", "", "is not a string"),
+		},
+		// Catches a reader that stops looking for a continuation at a blank line.
+		"error: frontmatter reader refuses a continuation after a blank line": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: first\n\n  second\n---\n", "", "", "is continued"),
+		},
+		// Catches a reader that takes an unquoted hexadecimal value for text.
+		"error: frontmatter reader refuses a plain hexadecimal description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: 0xffffffffffffffff\n---\n", "", "", "is not a string"),
+		},
+		// Catches a reader that refuses a quoted value because its text looks numeric.
+		"success: frontmatter reader accepts a quoted hexadecimal description": {
+			check: hookaTReaderRow("---\nname: model-gateway\ndescription: \"0xffffffffffffffff\"\n---\n", "model-gateway", "0xffffffffffffffff", ""),
+		},
+		// Catches a skill that teaches a Node or npm install, a longer or other version, an
+		// extra module path segment, setup before the go install that provides the command,
+		// or setup only as further arguments of go install.
+		"success: skill gives the two install commands as complete words in order": {
+			check: func(t *testing.T, root string) {
+				if err := hookaTInstallCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))); err != nil {
+					t.Errorf("SKILL.md: %v; %s", err, hookaTWordSubset)
+				}
+			},
+		},
+		// The word check itself: catches a check that credits setup written as further
+		// arguments of the go install command, with no second command.
+		"error: install check refuses setup as arguments of go install": {
+			check: func(t *testing.T, _ string) {
+				if err := hookaTInstallCommands(hookaTTokens("go install github.com/zchee/claude-code-model-gateway@v0.57.0 claude-code-model-gateway setup\n")); err == nil {
+					t.Errorf("setup as arguments of go install was accepted; %s", hookaTWordSubset)
+				}
+			},
+		},
+		// The word check itself: catches a check that takes a closing code span backtick
+		// for a command position and so credits setup written after the span.
+		"error: install check refuses setup after a closing code span": {
+			check: func(t *testing.T, _ string) {
+				if err := hookaTInstallCommands(hookaTTokens("`go install github.com/zchee/claude-code-model-gateway@v0.57.0` claude-code-model-gateway setup\n")); err == nil {
+					t.Errorf("setup after a closing code span was accepted; %s", hookaTWordSubset)
+				}
+			},
+		},
+		// Catches a skill whose subsequent commands run through the Node launcher, PATH or an
+		// unquoted home path instead of the quoted stable binary, or that leaves out a command
+		// the contract's inventory names: login, start, status, doctor, env, pin and
+		// context-window. A quoted, superseded example of the old launcher does not fail it.
+		"success: skill runs its commands through the quoted stable binary": {
+			check: func(t *testing.T, root string) {
+				invoked := map[string]bool{}
+				for _, command := range hookaTCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))) {
+					invoked[command[0]] = true
+				}
+				var missing []string
+				for _, command := range []string{"login", "start", "status", "doctor", "env", "pin", "context-window"} {
+					if !invoked[command] {
+						missing = append(missing, command)
+					}
+				}
+				if diff := gocmp.Diff([]string(nil), missing); diff != "" {
+					t.Errorf("commands not run through %s; %s (-want +got):\n%s", hookaTStable, hookaTWordSubset, diff)
+				}
+			},
+		},
+		// Catches a skill that omits a scope of wiring or its removal: each flag must be an
+		// argument of an env command of the stable binary, not a word of another command on
+		// the same line, after a shell operator, after a closing code span or in a comment.
+		"success: skill gives the scoped wiring and removal flags of env": {
+			check: func(t *testing.T, root string) {
+				flags := map[string]bool{}
+				for _, command := range hookaTCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))) {
+					if command[0] == "env" {
+						for _, flag := range command[1:] {
+							flags[flag] = true
+						}
+					}
+				}
+				var missing []string
+				for _, flag := range []string{"--write-project", "--write-user", "--remove"} {
+					if !flags[flag] {
+						missing = append(missing, flag)
+					}
+				}
+				if diff := gocmp.Diff([]string(nil), missing); diff != "" {
+					t.Errorf("env flags; %s (-want +got):\n%s", hookaTWordSubset, diff)
+				}
+			},
+		},
+		// The word check itself: catches a check that credits flags written in a shell
+		// comment after the command.
+		"error: command check gives flags in a shell comment no credit": {
+			check: func(t *testing.T, _ string) {
+				got := hookaTCommands(hookaTTokens(hookaTStable + " env --write-project # --write-user --remove\n"))
+				if diff := gocmp.Diff([][]string{{"env", "--write-project"}}, got); diff != "" {
+					t.Errorf("commands; %s (-want +got):\n%s", hookaTWordSubset, diff)
+				}
+			},
+		},
+		// Catches a skill that describes the model listing as proxy CLI output rather than
+		// the HTTP endpoint: /v1/models must be a complete word, or the complete path of an
+		// HTTP URL word, after shell quoting is removed.
+		"success: skill names the HTTP model listing endpoint": {
+			check: func(t *testing.T, root string) {
+				if !hookaTEndpoint(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))) {
+					t.Errorf("SKILL.md lacks /v1/models as a word or as the path of an HTTP URL; %s", hookaTWordSubset)
+				}
+			},
+		},
+		// The word check itself: catches a check that compares the quoted word and so
+		// misses curl "http://localhost/v1/models".
+		"success: endpoint check accepts a quoted URL": {
+			check: func(t *testing.T, _ string) {
+				if !hookaTEndpoint(hookaTTokens(`curl "http://localhost/v1/models"` + "\n")) {
+					t.Errorf(`curl "http://localhost/v1/models" was not accepted; %s`, hookaTWordSubset)
+				}
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.check(t, hookaTRoot)
+		})
+	}
+}
+
+// hookaTSkillPath is the plugin's skill file, relative to the repository root.
+const hookaTSkillPath = "plugin/skills/model-gateway/SKILL.md"
+
+// hookaTAsset reads the asset at the slash-separated path below root. An absent asset
+// fails the row with its name, because the plugin implementation adds the asset files.
+func hookaTAsset(t *testing.T, root, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing asset %s", name)
+	}
+	if err != nil {
+		t.Fatalf("read asset %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// hookaTExact returns a check that the asset at the slash-separated path holds exactly want.
+func hookaTExact(name, want string) func(*testing.T, string) {
+	return func(t *testing.T, root string) {
+		if diff := gocmp.Diff(want, hookaTAsset(t, root, name)); diff != "" {
+			t.Errorf("%s bytes (-want +got):\n%s", name, diff)
+		}
+	}
+}
+
+// hookaTToken is one shell word of a skill file, or a boundary between words: a line
+// end ("\n"), the opening ("code-open") or closing ("code-close") backtick of a
+// Markdown code span, or a run of the shell operators ;&|()<> (its text).
+type hookaTToken struct {
+	word, boundary string
+}
+
+// hookaTTokens splits text into words for the word reader, a presence check and not a
+// shell parser. Every failure of the word reader names its subset, hookaTWordSubset:
+// the word reader is a presence check: a # at the start of a word begins a shell
+// comment, discarded to the line end; a command starts the text or a line, follows &&
+// or ;, or opens a Markdown code span, and the closing backtick of a span is not a
+// command position (backticks open and close spans alternately within a line); the
+// endpoint is compared after removing shell quotes.
+// Whitespace ends a word; line ends, backticks and operator runs are boundaries.
+// Punctuation stays inside its word, so "setup." is not "setup", and a double-quoted
+// part, quotes included, stays inside its word. A single quote is taken literally,
+// because prose uses it as an apostrophe.
+func hookaTTokens(text string) []hookaTToken {
+	var tokens []hookaTToken
+	var word strings.Builder
+	spanOpen := false
+	end := func() {
+		if word.Len() > 0 {
+			tokens = append(tokens, hookaTToken{word: word.String()})
+			word.Reset()
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '#' && word.Len() == 0:
+			if newline := strings.IndexByte(text[i:], '\n'); newline >= 0 {
+				i += newline - 1
+			} else {
+				i = len(text)
+			}
+		case c == '\n':
+			end()
+			tokens = append(tokens, hookaTToken{boundary: "\n"})
+			spanOpen = false
+		case c == '`':
+			end()
+			if spanOpen {
+				tokens = append(tokens, hookaTToken{boundary: "code-close"})
+			} else {
+				tokens = append(tokens, hookaTToken{boundary: "code-open"})
+			}
+			spanOpen = !spanOpen
+		case strings.IndexByte(";&|()<>", c) >= 0:
+			end()
+			run := i + 1
+			for run < len(text) && strings.IndexByte(";&|()<>", text[run]) >= 0 {
+				run++
+			}
+			tokens = append(tokens, hookaTToken{boundary: text[i:run]})
+			i = run - 1
+		case c == ' ' || c == '\t' || c == '\r':
+			end()
+		case c == '"':
+			closing := strings.IndexAny(text[i+1:], "\"\n")
+			if closing < 0 || text[i+1+closing] != '"' {
+				word.WriteByte(c)
+				continue
+			}
+			word.WriteString(text[i : i+2+closing])
+			i += 1 + closing
+		default:
+			word.WriteByte(c)
+		}
+	}
+	end()
+	return tokens
+}
+
+// hookaTWordSubset is the word reader's subset, named in every failure of its checks.
+const hookaTWordSubset = "the word reader is a presence check: a # at the start of a word begins a shell comment, discarded to the line end; a command starts the text or a line, follows && or ;, or opens a Markdown code span, and the closing backtick of a span is not a command position (backticks open and close spans alternately within a line); the endpoint is compared after removing shell quotes"
+
+// hookaTCommandStart reports whether token i stands at a command position: the start
+// of the text or of a line, after && or ;, or after the opening backtick of a code span.
+func hookaTCommandStart(tokens []hookaTToken, i int) bool {
+	return i == 0 || slices.Contains([]string{"\n", "code-open", "&&", ";"}, tokens[i-1].boundary)
+}
+
+// hookaTFind returns the index of the first token at or after from where want begins
+// as consecutive words, at a command position when atCommand is set, or -1.
+func hookaTFind(tokens []hookaTToken, want []string, from int, atCommand bool) int {
+	for i := max(from, 0); i+len(want) <= len(tokens); i++ {
+		if atCommand && !hookaTCommandStart(tokens, i) {
+			continue
+		}
+		matched := true
+		for j, word := range want {
+			if tokens[i+j].boundary != "" || tokens[i+j].word != word {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// hookaTInstallCommands checks that the words of go install for the release appear,
+// and that the command claude-code-model-gateway setup starts at a command position
+// after them.
+func hookaTInstallCommands(tokens []hookaTToken) error {
+	install := hookaTFind(tokens, []string{"go", "install", "github.com/zchee/claude-code-model-gateway@v0.57.0"}, 0, false)
+	if install < 0 {
+		return errors.New("no words: go install github.com/zchee/claude-code-model-gateway@v0.57.0")
+	}
+	if hookaTFind(tokens, []string{"claude-code-model-gateway", "setup"}, install+3, true) < 0 {
+		return errors.New("no command claude-code-model-gateway setup after the go install command")
+	}
+	return nil
+}
+
+// hookaTCommands returns each command run through the quoted stable binary: its command
+// word and its arguments, which end at a boundary or at the next stable binary word.
+func hookaTCommands(tokens []hookaTToken) [][]string {
+	var commands [][]string
+	for i, token := range tokens {
+		if token.word != hookaTStable || i+1 >= len(tokens) || tokens[i+1].boundary != "" {
+			continue
+		}
+		command := []string{tokens[i+1].word}
+		for _, argument := range tokens[i+2:] {
+			if argument.boundary != "" || argument.word == hookaTStable {
+				break
+			}
+			command = append(command, argument.word)
+		}
+		commands = append(commands, command)
+	}
+	return commands
+}
+
+// hookaTEndpoint reports whether a word, after its shell quotes are removed, is
+// /v1/models or an http or https URL with a host whose path is exactly /v1/models.
+func hookaTEndpoint(tokens []hookaTToken) bool {
+	unquote := strings.NewReplacer(`"`, "", `'`, "")
+	for _, token := range tokens {
+		word := unquote.Replace(token.word)
+		if token.boundary != "" || word == "" {
+			continue
+		}
+		if word == "/v1/models" {
+			return true
+		}
+		if u, err := url.Parse(word); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.Path == "/v1/models" {
+			return true
+		}
+	}
+	return false
+}
+
+// hookaTReaderRow returns a check of hookaTFrontmatter on a literal skill: it must
+// return wantName and wantDescription, or an error containing wantErr when set.
+func hookaTReaderRow(skill, wantName, wantDescription, wantErr string) func(*testing.T, string) {
+	return func(t *testing.T, _ string) {
+		name, description, err := hookaTFrontmatter(skill)
+		if wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), wantErr) || !strings.Contains(err.Error(), hookaTSubset) {
+				t.Errorf("error = %v, want one containing %q and the subset hint %q", err, wantErr, hookaTSubset)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := gocmp.Diff([]string{wantName, wantDescription}, []string{name, description}); diff != "" {
+			t.Errorf("name and description; %s (-want +got):\n%s", hookaTSubset, diff)
+		}
+	}
+}
+
+// hookaTSubset is the frontmatter reader's subset, named in every failure of its checks.
+const hookaTSubset = "write name and description as single-line scalars: plain, 'single-quoted' or \"double-quoted\", each optionally followed by a # comment, in a first block between --- lines (LF or CRLF); an indented line with content after a key, before the next key and across blank or comment-only lines, is a continuation and is refused; a plain value that begins with a digit, +, - or ., or is null, ~, true, false, yes, no, on or off in any case, is not a string and is refused, so quote it"
+
+// hookaTFrontmatter is a presence check of a skill's frontmatter, not a YAML decoder.
+// It returns the name and description, "" for an empty or comment-only value. Every
+// failure names its subset, hookaTSubset: write name and description as single-line
+// scalars: plain, 'single-quoted' or "double-quoted", each optionally followed by a #
+// comment, in a first block between --- lines (LF or CRLF); an indented line with
+// content after a key, before the next key and across blank or comment-only lines, is
+// a continuation and is refused; a plain value that begins with a digit, +, - or ., or
+// is null, ~, true, false, yes, no, on or off in any case, is not a string and is
+// refused, so quote it.
+func hookaTFrontmatter(skill string) (name, description string, err error) {
+	lines := strings.Split(skill, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	if lines[0] != "---" {
+		return "", "", fmt.Errorf("the file does not begin with a --- line; %s", hookaTSubset)
+	}
+	closing := slices.Index(lines[1:], "---")
+	if closing < 0 {
+		return "", "", fmt.Errorf("the frontmatter block has no closing --- line; %s", hookaTSubset)
+	}
+	block := lines[1 : 1+closing]
+	for i, line := range block {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || (key != "name" && key != "description") || (value != "" && value[0] != ' ' && value[0] != '\t') {
+			continue
+		}
+		for _, next := range block[i+1:] {
+			content := strings.TrimSpace(next)
+			if content == "" || content[0] == '#' {
+				continue
+			}
+			if next[0] != ' ' && next[0] != '\t' {
+				break
+			}
+			return "", "", fmt.Errorf("%s is continued on a later line; %s", key, hookaTSubset)
+		}
+		text, err := hookaTScalar(strings.TrimSpace(value))
+		if err != nil {
+			return "", "", fmt.Errorf("%s: %w; %s", key, err, hookaTSubset)
+		}
+		if key == "name" {
+			name = text
+		} else {
+			description = text
+		}
+	}
+	return name, description, nil
+}
+
+// hookaTUncomment removes a plain scalar's comment: a # at the start or after a blank.
+func hookaTUncomment(value string) string {
+	for i := 0; i < len(value); i++ {
+		if value[i] == '#' && (i == 0 || value[i-1] == ' ' || value[i-1] == '\t') {
+			return strings.TrimSpace(value[:i])
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+// hookaTScalar returns a one-line scalar's text. Only a # comment may follow a closing
+// quote. A single-quoted scalar turns each doubled quote into one; a double-quoted one
+// decodes YAML's backslash escapes. A plain scalar loses its comment and must resolve to
+// a string; a block scalar indicator is outside the one-line subset.
+func hookaTScalar(value string) (string, error) {
+	var text, rest string
+	switch {
+	case strings.HasPrefix(value, `"`):
+		var b strings.Builder
+		i := 1
+		for ; i < len(value) && value[i] != '"'; i++ {
+			if value[i] != '\\' {
+				b.WriteByte(value[i])
+				continue
+			}
+			if i+1 >= len(value) {
+				return "", fmt.Errorf("unterminated escape in %s", value)
+			}
+			i++
+			if size, ok := map[byte]int{'x': 2, 'u': 4, 'U': 8}[value[i]]; ok {
+				if i+size >= len(value) {
+					return "", fmt.Errorf("short escape in %s", value)
+				}
+				code, err := strconv.ParseUint(value[i+1:i+1+size], 16, 32)
+				if err != nil {
+					return "", fmt.Errorf("escape in %s: %w", value, err)
+				}
+				b.WriteRune(rune(code))
+				i += size
+				continue
+			}
+			decoded, ok := map[byte]string{
+				'0': "\x00", 'a': "\a", 'b': "\b", 't': "\t", '\t': "\t", 'n': "\n", 'v': "\v", 'f': "\f",
+				'r': "\r", 'e': "\x1b", ' ': " ", '"': `"`, '/': "/", '\\': `\`, 'N': "\u0085", '_': " ",
+				'L': " ", 'P': " ",
+			}[value[i]]
+			if !ok {
+				return "", fmt.Errorf("unknown escape \\%c in %s", value[i], value)
+			}
+			b.WriteString(decoded)
+		}
+		if i >= len(value) {
+			return "", fmt.Errorf("unterminated double-quoted scalar %s", value)
+		}
+		text, rest = b.String(), value[i+1:]
+	case strings.HasPrefix(value, "'"):
+		var b strings.Builder
+		i := 1
+		for ; i < len(value); i++ {
+			if value[i] == '\'' {
+				if i+1 < len(value) && value[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				break
+			}
+			b.WriteByte(value[i])
+		}
+		if i >= len(value) {
+			return "", fmt.Errorf("unterminated single-quoted scalar %s", value)
+		}
+		text, rest = b.String(), value[i+1:]
+	default:
+		plain := hookaTUncomment(value)
+		if plain != "" && (plain[0] == '|' || plain[0] == '>') {
+			return "", fmt.Errorf("block scalar %s", value)
+		}
+		if hookaTNotString(plain) {
+			return "", fmt.Errorf("plain value %s is not a string", plain)
+		}
+		return plain, nil
+	}
+	// Only a comment may follow the closing quote, and it needs a blank before its #.
+	if comment := strings.TrimLeft(rest, " \t"); comment != "" && (comment[0] != '#' || len(comment) == len(rest)) {
+		return "", fmt.Errorf("text after a quoted scalar: %s", value)
+	}
+	return text, nil
+}
+
+// hookaTNotString reports whether a nonempty plain scalar is outside the string subset:
+// it begins with a digit, +, - or ., or is null, ~ or a boolean word in any case.
+func hookaTNotString(plain string) bool {
+	if plain == "" {
+		return false
+	}
+	if strings.IndexByte("0123456789+-.", plain[0]) >= 0 {
+		return true
+	}
+	switch strings.ToLower(plain) {
+	case "null", "~", "true", "false", "yes", "no", "on", "off":
+		return true
+	}
+	return false
+}
