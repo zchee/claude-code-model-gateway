@@ -698,6 +698,54 @@ func TestFailedAcknowledgmentDisconnectsDespiteBlockedWarning(t *testing.T) {
 	}
 }
 
+// recoveryExit tells the retired worker c to exit and requires its "closed" acknowledgment, as command does, but
+// judges a failure by when it happened. From bound on, the recovery armed for c may already have stopped it, so a row
+// that reaches the exchange, or sees it fail, at or after bound fails as test infrastructure: nothing is judged. A
+// failure before bound, a closed connection, an end of input or another reply, fails the case as command fails it.
+func recoveryExit(t *testing.T, c *ownedChild, sentAt, bound time.Time) {
+	t.Helper()
+	if now := time.Now(); !now.Before(bound) {
+		t.Fatalf("test infrastructure: the retired worker was to be told to exit %v after the drain was sent, not before the old recovery could fire; nothing is judged; not a product failure", now.Sub(sentAt))
+	}
+	stage, reply := "write", ""
+	_, err := io.WriteString(c.conn, "exit\n")
+	scanned := false
+	if err == nil {
+		stage = "reply"
+		if scanned = c.lines.Scan(); scanned {
+			reply = c.lines.Text()
+		} else {
+			err = c.lines.Err()
+		}
+	}
+	if scanned && strings.HasPrefix(reply, "closed") {
+		return
+	}
+	if now := time.Now(); !now.Before(bound) {
+		farewell := ""
+		switch {
+		case strings.HasPrefix(reply, "parent gone "):
+			farewell = reply
+		case stage == "write":
+			// A farewell already received is read at once; the short deadline only bounds the read when none was. A
+			// deadline already past would fail the read before it looked at what was received.
+			_ = c.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if c.lines.Scan() && strings.HasPrefix(c.lines.Text(), "parent gone ") {
+				farewell = c.lines.Text()
+			}
+		}
+		t.Fatalf("test infrastructure: the %s of the exit command to the retired worker failed %v after the drain was sent, not before the old recovery could fire (error: %v; reply %q; farewell %q); nothing is judged; not a product failure", stage, now.Sub(sentAt), err, reply, farewell)
+	}
+	switch {
+	case stage == "write":
+		t.Fatalf("command %q: %v", "exit", err)
+	case !scanned:
+		t.Fatalf("command %q: child closed its control connection: %v", "exit", err)
+	default:
+		t.Fatalf("command %q: reply %q, want prefix %q", "exit", reply, "closed")
+	}
+}
+
 // TestRecoveryLeavesReplacementRunning checks that a recovery armed for a retired generation never stops the
 // generation that replaces it: after the retired worker was stopped by its recovery, or exited by itself before the
 // bound, the supervisor starts and publishes a new worker, and that worker keeps running past the old bound and serves
@@ -730,6 +778,8 @@ func TestRecoveryLeavesReplacementRunning(t *testing.T) {
 			retired := rulingServingChild(t, s)
 			retired.command(t, "hold-accept", "armed")
 			sentAt := time.Now()
+			// bound is the earliest moment the recovery armed at the retirement can fire.
+			bound := sentAt.Add(recoveryBound)
 			drained := recoveryDrain(t, s)
 			retired.command(t, "await-accept", "accept held")
 			if diff := gocmp.Diff(ownedRetryable, s.probe(t, rand.Text())); diff != "" {
@@ -739,7 +789,7 @@ func TestRecoveryLeavesReplacementRunning(t *testing.T) {
 			// watchEnd is when the replacement must still be running.
 			var watchEnd time.Time
 			if tc.exits {
-				retired.command(t, "exit", "closed")
+				recoveryExit(t, retired, sentAt, bound)
 				retired.exited(t)
 			} else {
 				farewell := recoveryFarewell(t, retired, retiredBy.Add(recoveryBound+recoveryLate), "the retired worker")
@@ -757,7 +807,7 @@ func TestRecoveryLeavesReplacementRunning(t *testing.T) {
 			}
 			servedAt := time.Now()
 			if tc.exits {
-				if !servedAt.Before(sentAt.Add(recoveryBound)) {
+				if !servedAt.Before(bound) {
 					t.Fatalf("test infrastructure: the replacement first answered %v after the drain was sent, not before the old recovery could fire; nothing is judged; not a product failure", servedAt.Sub(sentAt))
 				}
 				watchEnd = retiredBy.Add(recoveryBound + recoveryWatch)
