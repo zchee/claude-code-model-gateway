@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -39,12 +40,36 @@ import (
 // at the bound.
 const sweepStopBound = 4 * time.Second
 
+// arrivalBound bounds every staging of the sweep source: the dials of one ask, their writes and the wait for a
+// connection to reach the listening socket. On loopback that takes microseconds once the listening side completed the
+// handshake; the bound is for a loaded venue.
+const arrivalBound = 5 * time.Second
+
+// stopStagingBudget bounds, from the stop, the staging of the sweep's first ask in the stop row, so that a staging that
+// fails or does not end is known before sweepStopBound and is not taken for a worker that ignored the stop: while the
+// staging runs, the worker cannot reach its stop check. Half of sweepStopBound leaves the worker at least two seconds
+// after its callback is entered, where a sweep that looks at the stop needs milliseconds.
+const stopStagingBudget = sweepStopBound / 2
+
+// stagingState is how the staging of the sweep's first ask ended, or that it has not ended.
+type stagingState string
+
+const (
+	stagingPending     stagingState = "still in progress"
+	stagingEstablished stagingState = "established"
+	stagingFailed      stagingState = "failed"
+)
+
 // sweepSource is the listener the worker accepts through in the interrupt cases: the gate, except that once the
 // worker announced its final sweep every time the sweep asks for a connection, through Accept or through a raw Control
 // callback, the source first dials one onto the worker's real listening socket, so that the queue is not empty when
-// the sweep looks. Accept then takes that connection off the socket through its raw descriptor, so that a deadline the
-// worker set does not refuse a connection that is ready. The first ask runs first, before it dials, so that every
-// connection the sweep receives arrived after it.
+// the sweep looks. A returned dial does not mean that the connection already waits in the queue, so Accept takes it off
+// the socket through its raw descriptor, retrying until it arrived, which also keeps a deadline the worker set from
+// refusing a connection that is ready; a raw callback runs only once the listening socket reports one waiting. The first
+// ask runs first, before it dials, so that every connection the sweep receives arrived after it. A staging that fails,
+// by its dial, its write or its wait, is recorded as the source's fault, which the case reports as inconclusive, and is
+// returned to the sweep in place of a connection; once the source is closed none is recorded, as its listener is then
+// gone on purpose.
 type sweepSource struct {
 	*gatedListener
 	ctx    context.Context
@@ -62,12 +87,20 @@ type sweepSource struct {
 	dialed   int
 	taken    int
 	clients  []net.Conn
-	closed   chan struct{}
-	closing  sync.Once
+	// clientsClosed records that closeClients ran; a client dialed afterwards is closed at once.
+	clientsClosed bool
+	// budget, when set, ends the staging of the first ask; firstStaged records how that staging ended.
+	budget      time.Time
+	firstStaged stagingState
+	// fault is the first failure of the source's own staging, and faults how many there were.
+	fault   error
+	faults  int
+	closed  chan struct{}
+	closing sync.Once
 }
 
 func newSweepSource(ctx context.Context, g *gatedListener) *sweepSource {
-	return &sweepSource{gatedListener: g, ctx: ctx, public: g.Addr().String(), closed: make(chan struct{})}
+	return &sweepSource{gatedListener: g, ctx: ctx, public: g.Addr().String(), firstStaged: stagingPending, closed: make(chan struct{})}
 }
 
 // configure sets what the sweep's asks do; the test calls it before it answers the drain.
@@ -75,6 +108,20 @@ func (s *sweepSource) configure(first func(), supply int, prefill bool, pause ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.first, s.supply, s.prefill, s.pause = first, supply, prefill, pause
+}
+
+// stageBy ends the staging of the first ask at deadline at the latest; the first function calls it.
+func (s *sweepSource) stageBy(deadline time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.budget = deadline
+}
+
+// firstStaging reports how the staging of the sweep's first ask ended, or that it has not ended.
+func (s *sweepSource) firstStaging() stagingState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstStaged
 }
 
 // SweepStarting records the announcement and passes it on to the gate.
@@ -91,9 +138,58 @@ func (s *sweepSource) isSweeping() bool {
 	return s.sweeping
 }
 
+// stage is what one ask of the sweep staged: which ask it was, how many connections it dialed, and when its staging,
+// the wait for their arrival included, must end.
+type stage struct {
+	n        int
+	dialed   int
+	deadline time.Time
+}
+
+// settle records how the staging of st ended: err, when not nil, as the source's fault unless the source is closed, and
+// the end of the first ask's staging. It returns err.
+func (s *sweepSource) settle(st stage, err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st.n == 1 {
+		s.firstStaged = stagingEstablished
+		if err != nil {
+			s.firstStaged = stagingFailed
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	select {
+	case <-s.closed:
+		return err
+	default:
+	}
+	if s.fault == nil {
+		s.fault = err
+	}
+	s.faults++
+	return err
+}
+
+// staged returns how many failures the source's staging had and the first of them.
+func (s *sweepSource) staged() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.faults, s.fault
+}
+
+// requireStaged fails the case as inconclusive when the source failed to stage what the sweep asked for.
+func (s *sweepSource) requireStaged(t *testing.T) {
+	t.Helper()
+	if n, err := s.staged(); err != nil {
+		t.Fatalf("test infrastructure: staging was not established: the sweep source failed %d times, first: %v; not a product failure", n, err)
+	}
+}
+
 // ask is one request of the sweep for a connection: it runs the first function on the first ask and dials what the
-// configuration says.
-func (s *sweepSource) ask() {
+// configuration says. It returns what it staged and the first failure of its dials.
+func (s *sweepSource) ask() (stage, error) {
 	s.mu.Lock()
 	s.asks++
 	n, first, pause := s.asks, s.first, s.pause
@@ -112,31 +208,51 @@ func (s *sweepSource) ask() {
 		select {
 		case <-time.After(pause):
 		case <-s.closed:
-			return
+			return stage{n: n}, net.ErrClosed
 		}
 	}
-	for range dials {
-		s.dial()
+	st := stage{n: n, deadline: time.Now().Add(arrivalBound)}
+	s.mu.Lock()
+	if n == 1 && !s.budget.IsZero() && s.budget.Before(st.deadline) {
+		st.deadline = s.budget
 	}
+	s.mu.Unlock()
+	for range dials {
+		if err := s.dial(st.deadline); err != nil {
+			return st, err
+		}
+		st.dialed++
+	}
+	return st, nil
 }
 
-// dial opens one connection to the worker's listener that carries a complete health request, and keeps its client.
-func (s *sweepSource) dial() {
-	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+// dial opens one connection to the worker's listener that carries a complete health request, and keeps its client. The
+// dial and the write end at deadline.
+func (s *sweepSource) dial(deadline time.Time) error {
+	ctx, cancel := context.WithDeadline(s.ctx, deadline)
 	defer cancel()
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp4", s.public)
 	if err != nil {
-		return
+		return err
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return err
 	}
 	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: "+s.public+"\r\nConnection: close\r\n\r\n"); err != nil {
 		_ = conn.Close()
-		return
+		return err
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clientsClosed {
+		_ = conn.Close()
+		return errors.New("the source's clients were closed while this connection was dialed")
+	}
 	s.dialed++
 	s.clients = append(s.clients, conn)
-	s.mu.Unlock()
+	return nil
 }
 
 // pending reports whether a dialed connection may still wait in the queue for Accept to take.
@@ -146,17 +262,18 @@ func (s *sweepSource) pending() bool {
 	return s.taken < s.dialed
 }
 
-// takeQueued takes one queued connection off the real listening socket through its descriptor.
-func (s *sweepSource) takeQueued() (net.Conn, bool) {
+// takeQueued takes one queued connection off the real listening socket through its descriptor, retrying until
+// deadline while the connection dialed for it has not arrived yet.
+func (s *sweepSource) takeQueued(deadline time.Time) (net.Conn, error) {
 	sc, ok := s.Listener.(syscall.Conn)
 	if !ok {
-		return nil, false
+		return nil, errors.New("the gated listener has no descriptor")
 	}
 	rc, err := sc.SyscallConn()
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	for range 200 {
+	for time.Now().Before(deadline) {
 		nfd := -1
 		var acceptErr error
 		if err := rc.Control(func(fd uintptr) {
@@ -167,7 +284,7 @@ func (s *sweepSource) takeQueued() (net.Conn, bool) {
 				unix.CloseOnExec(nfd)
 			}
 		}); err != nil {
-			return nil, false
+			return nil, err
 		}
 		switch {
 		case acceptErr == nil:
@@ -175,29 +292,37 @@ func (s *sweepSource) takeQueued() (net.Conn, bool) {
 			conn, err := net.FileConn(f)
 			_ = f.Close()
 			if err != nil {
-				return nil, false
+				return nil, err
 			}
 			s.mu.Lock()
 			s.taken++
 			s.mu.Unlock()
-			return conn, true
+			return conn, nil
 		case errors.Is(acceptErr, unix.EAGAIN), errors.Is(acceptErr, unix.EINTR), errors.Is(acceptErr, unix.ECONNABORTED):
 			time.Sleep(time.Millisecond)
 		default:
-			return nil, false
+			return nil, acceptErr
 		}
 	}
-	return nil, false
+	return nil, errors.New("no dialed connection could be accepted before the staging deadline")
 }
 
+// Accept hands over the connection staged for this ask. A staging that failed is returned as the accept's error
+// rather than followed by an ordinary accept, which could wait without a deadline.
 func (s *sweepSource) Accept() (net.Conn, error) {
-	if s.isSweeping() {
-		s.ask()
-		if s.pending() {
-			if conn, ok := s.takeQueued(); ok {
-				return conn, nil
-			}
-		}
+	if !s.isSweeping() {
+		return s.gatedListener.Accept()
+	}
+	st, err := s.ask()
+	var conn net.Conn
+	if err == nil && s.pending() {
+		conn, err = s.takeQueued(st.deadline)
+	}
+	if err := s.settle(st, err); err != nil {
+		return nil, err
+	}
+	if conn != nil {
+		return conn, nil
 	}
 	return s.gatedListener.Accept()
 }
@@ -211,7 +336,9 @@ func (s *sweepSource) SyscallConn() (syscall.RawConn, error) {
 }
 
 func (s *sweepSource) Close() error {
+	s.mu.Lock()
 	s.closing.Do(func() { close(s.closed) })
+	s.mu.Unlock()
 	return s.gatedListener.Close()
 }
 
@@ -229,23 +356,70 @@ func (s *sweepSource) snapshot() []net.Conn {
 	return append([]net.Conn(nil), s.clients...)
 }
 
-// closeClients closes every client; it runs at cleanup.
+// closeClients closes every client; it runs at cleanup. A client dialed afterwards is closed at once by its dial.
 func (s *sweepSource) closeClients() {
-	for _, c := range s.snapshot() {
+	s.mu.Lock()
+	clients := s.clients
+	s.clientsClosed = true
+	s.mu.Unlock()
+	for _, c := range clients {
 		_ = c.Close()
 	}
 }
 
 // sweepRawConn is the raw connection of the real listening socket, with an ask of the sweep before every Control
 // callback. A listener's raw connection refuses Read and Write, so Control is the only way a sweep accepts through it.
+// When the ask dialed, the callback runs only once the listening socket reports a connection to accept. Readability
+// shows that at least one connection waits, not that every one dialed for the ask does.
 type sweepRawConn struct {
 	syscall.RawConn
 	s *sweepSource
 }
 
+// Control runs f once the staging of its ask is established. A staging that failed is returned as the error of
+// Control without running f: the worker's sweep then ends with that error, and the case reports the recorded fault as
+// test infrastructure.
 func (r sweepRawConn) Control(f func(fd uintptr)) error {
-	r.s.ask()
+	st, err := r.s.ask()
+	if err == nil && st.dialed > 0 {
+		err = r.awaitQueued(st.deadline)
+	}
+	if err := r.s.settle(st, err); err != nil {
+		return err
+	}
 	return r.RawConn.Control(f)
+}
+
+// awaitQueued waits until deadline for the listening socket to be readable, which a listening socket is while a
+// connection waits in its queue. It polls without waiting in the system call, so a poll interrupted by the runtime's
+// signals is simply repeated, and the descriptor is not held between two polls, so that the listener can be closed
+// meanwhile.
+func (r sweepRawConn) awaitQueued(deadline time.Time) error {
+	for {
+		var revents int16
+		var pollErr error
+		if err := r.RawConn.Control(func(fd uintptr) {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			if _, pollErr = unix.Poll(fds, 0); pollErr == nil {
+				revents = fds[0].Revents
+			}
+		}); err != nil {
+			return err
+		}
+		switch {
+		case pollErr != nil && !errors.Is(pollErr, unix.EINTR):
+			return fmt.Errorf("poll the listening socket: %w", pollErr)
+		case revents&unix.POLLIN != 0:
+			return nil
+		case !time.Now().Before(deadline):
+			return fmt.Errorf("the listening socket had no connection to accept before the staging deadline (poll events %#x)", revents)
+		}
+		select {
+		case <-time.After(time.Millisecond):
+		case <-r.s.closed:
+			return net.ErrClosed
+		}
+	}
 }
 
 // sweepAnswers sorts what each client received: an answer (any byte), a close without a byte, or nothing before the
@@ -312,6 +486,7 @@ func TestImmediateStopInterruptsFinalSweep(t *testing.T) {
 				// About six seconds of connections at one per five milliseconds, longer than sweepStopBound.
 				src.configure(func() {
 					stoppedAt = time.Now()
+					src.stageBy(stoppedAt.Add(stopStagingBudget))
 					_ = w.h.liveW.Close()
 					close(stopped)
 					// The worker's own watcher needs a moment to see the end of file; the sweep's first connection is
@@ -339,6 +514,7 @@ func TestImmediateStopInterruptsFinalSweep(t *testing.T) {
 						break
 					}
 				}
+				src.requireStaged(t)
 				clients := src.snapshot()
 				if len(clients) != 3 {
 					asks, dialed := src.stats()
@@ -365,6 +541,11 @@ func TestImmediateStopInterruptsFinalSweep(t *testing.T) {
 				t.Fatalf("test infrastructure: the sweep did not ask for a connection within %v of the answer (announced: %t); not a product failure", lossBound, w.gate.sweepStarted())
 			}
 			if !awaitLoss(w.run.done, stoppedAt.Add(sweepStopBound)) {
+				// Only the staging of the ask that carried the stop decides whether the worker could reach its stop check.
+				if state := src.firstStaging(); state != stagingEstablished {
+					_, err := src.staged()
+					t.Fatalf("test infrastructure: staging was not established: the sweep's first ask after the stop was %s at the watchdog (first fault: %v), so the worker could not reach its stop check; not a product failure", state, err)
+				}
 				asks, dialed := src.stats()
 				t.Fatalf("the worker was still running %v after its parent's end during the final sweep (the sweep asked %d times, %d connections arrived); want the sweep interrupted", sweepStopBound, asks, dialed)
 			}
@@ -373,6 +554,7 @@ func TestImmediateStopInterruptsFinalSweep(t *testing.T) {
 			_ = w.h.res.End()
 			asks, dialed := src.stats()
 			t.Logf("the interrupted sweep asked %d times; %d connections arrived after the stop; the worker returned %v", asks, dialed, w.run.err)
+			src.requireStaged(t)
 			answered, closed, open, first := sweepAnswers(src.snapshot())
 			if answered != 0 || open != 0 {
 				t.Errorf("of %d connections that arrived after the parent's end, %d were answered and %d left open (first: %s); want every one closed without an answer", dialed, answered, open, first)
@@ -387,7 +569,8 @@ func TestImmediateStopInterruptsFinalSweep(t *testing.T) {
 // TestSweepSourceStaging checks the source of the interrupt cases on any tree, driven by a sweep the test plays
 // itself: nothing is dialed before the announcement; the first ask runs its function before it dials; Accept hands
 // over a connection that carries a complete request, also with an already-expired deadline; a raw Control callback
-// finds a connection waiting; with a prefilled supply the queue runs dry after it.
+// finds a connection waiting; with a prefilled supply the queue runs dry after it. The prefilled supply has a listening
+// socket of its own, so that no connection dialed for the earlier asks can reach its queue.
 func TestSweepSourceStaging(t *testing.T) {
 	tests := map[string]struct{}{
 		"success: the sweep source supplies connections to Accept and to raw callbacks only once the sweep began": {},
@@ -413,6 +596,7 @@ func TestSweepSourceStaging(t *testing.T) {
 			for i := range 3 {
 				conn, err := src.Accept()
 				if err != nil {
+					src.requireStaged(t)
 					t.Fatalf("accept %d during the sweep with an expired deadline: %v", i, err)
 				}
 				line, err := bufio.NewReader(conn).ReadString('\n')
@@ -440,8 +624,10 @@ func TestSweepSourceStaging(t *testing.T) {
 					_ = unix.Close(nfd)
 				}
 			}); err != nil {
+				src.requireStaged(t)
 				t.Fatal(err)
 			}
+			src.requireStaged(t)
 			if acceptErr != nil {
 				t.Errorf("a raw accept during the sweep: %v; want a connection waiting", acceptErr)
 			}
@@ -449,8 +635,12 @@ func TestSweepSourceStaging(t *testing.T) {
 				t.Errorf("a raw callback during the sweep took %d connections; want one waiting", got)
 			}
 
-			dry := newSweepSource(t.Context(), newGatedListener(ln))
-			t.Cleanup(dry.closeClients)
+			dryLn, err := cfg.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dry := newSweepSource(t.Context(), newGatedListener(dryLn))
+			t.Cleanup(func() { _ = dry.Close(); dry.closeClients() })
 			dry.configure(nil, 2, true, 0)
 			dry.SweepStarting()
 			if err := dry.SetDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
@@ -459,11 +649,17 @@ func TestSweepSourceStaging(t *testing.T) {
 			for i := range 2 {
 				conn, err := dry.Accept()
 				if err != nil {
+					dry.requireStaged(t)
 					t.Fatalf("accept %d of the prefilled supply: %v", i, err)
 				}
 				_ = conn.Close()
 			}
-			if _, err := dry.Accept(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			dry.requireStaged(t)
+			conn, err := dry.Accept()
+			if err == nil {
+				_ = conn.Close()
+			}
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Errorf("accept after the prefilled supply: %v; want the deadline's timeout of an empty queue", err)
 			}
 		})
