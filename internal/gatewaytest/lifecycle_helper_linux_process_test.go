@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build process && !unix
+//go:build process && linux
 
 package gatewaytest_test
 
-import "os"
+import "github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 
-// lifTIdentity has no device and inode to report on this system; the lifecycle rows run only on the Unix venues.
-func lifTIdentity(os.FileInfo) string { return "unavailable on this system" }
+// registerLifecycleHelper adds the helper of the lifecycle launcher, which exists on Linux only.
+func registerLifecycleHelper(helpers map[string]gatewaytest.HelperFunc) {
+	helpers[lifTHelperName] = lifTWaitForRelease
+}
