@@ -231,6 +231,9 @@ type workerProc struct {
 	waitReturned time.Time
 	// terminated is closed once the action that owns this worker's end has finished it.
 	terminated chan struct{}
+	// deadline is the instant after which nothing waits for this worker's exit: its kill instant plus exitWait. It is
+	// zero until a kill of the worker was attempted, is set at most once, and is guarded by the supervisor's mu.
+	deadline time.Time
 	// sigMu serializes every signal to the worker with the start of its reap, so that no signal is sent once the reap
 	// has begun.
 	sigMu sync.Mutex
