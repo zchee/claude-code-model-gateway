@@ -16,3 +16,18 @@ package launch
 
 // PublishUnderFence exposes the stop marker's fenced publication to the external tests of this package.
 var PublishUnderFence = publishUnderFence
+
+// RecordedStop exposes the common recorded-stop helper to the external tests of this package.
+type RecordedStop = recordedStop
+
+// The steps of the common recorded-stop helper, its failure texts and their sentinel errors, for the external tests
+// of this package.
+var (
+	RecordedStopReplace        = recordedStop.replace
+	RecordedStopClosedListener = recordedStop.closedListener
+	RecordedStopAwaitRelease   = recordedStop.awaitRelease
+	RecordedStopOrphans        = recordedStop.orphans
+	StopFailure                = stopFailure
+	ErrRecordReplaced          = errRecordReplaced
+	ErrExitUnconfirmed         = errExitUnconfirmed
+)
