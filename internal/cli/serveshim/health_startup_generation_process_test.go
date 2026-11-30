@@ -183,7 +183,7 @@ func healthWireTStart(t *testing.T, env map[string]string, body string) (*ownedS
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "health-wire-worker-launcher")
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec '"+exe+"' -test.run='^TestHealthAnswersStartupGenerationWorker$' "+healthWireTWorkerArg+" \"$@\"\n"), 0o700); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+exe+"' -test.run='^TestHealthAnswersStartupGenerationWorker$' "+healthWireTWorkerArg+" \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

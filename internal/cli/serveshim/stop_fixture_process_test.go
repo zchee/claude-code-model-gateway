@@ -254,8 +254,13 @@ func stopTLauncher(t *testing.T, home string, kind stopTChildKind) string {
 	case stopTOrdered:
 		test = "TestReportTimeoutAgainstStop"
 	default:
-		// The owned fixture worker is the test binary itself, dispatched by TestMain.
-		return exe
+		// The owned fixture worker is the test binary itself, dispatched by TestMain; on macOS a version-first launcher
+		// stands in front of it.
+		launcher := verFirst2TLauncher(t, home, exe)
+		if launcher != exe {
+			t.Logf("the supervisor's worker executable is the version-first launcher %s, which execs the test binary %s", launcher, exe)
+		}
+		return launcher
 	}
 	if strings.ContainsRune(exe, '\'') {
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for the launcher script", exe)
@@ -265,6 +270,35 @@ func stopTLauncher(t *testing.T, home string, kind stopTChildKind) string {
 		t.Fatal(err)
 	}
 	return launcher
+}
+
+// verFirst2TLauncher returns the worker executable to give a supervisor under test whose worker is the test binary exe
+// itself. On Linux it is exe: the supervisor there can identify the image of its worker executable directly, and it
+// needs no version question for an executable of its own image, so that path stays covered. On macOS the supervisor
+// asks its worker executable for its version first, by running it with the single argument version, and the test
+// binary would answer only after its venue check, whose probes a kill of that question's process at its deadline
+// leaves running without the process that waits for them. There it returns a script it creates in dir: the script
+// answers the version question itself, as every launcher script does, and for any other invocation replaces itself
+// with exe and the same arguments, so that the worker keeps the process number and the descriptors the supervisor gave
+// the script, and its environment but for what the shell adds itself. The script is created new; an existing file of
+// that name fails the test.
+func verFirst2TLauncher(t testing.TB, dir, exe string) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return exe
+	}
+	path := filepath.Join(dir, "version-first-launcher")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	if err != nil {
+		t.Fatalf("test infrastructure: create the version-first launcher: %v", err)
+	}
+	// exe is shell data in one single-quoted word: each apostrophe in it closes the quote, is written escaped and
+	// reopens it, so that every path is passed to exec byte for byte.
+	_, err = io.WriteString(f, "#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+strings.ReplaceAll(exe, "'", `'\''`)+"' \"$@\"\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatalf("test infrastructure: write the version-first launcher %s: %v", path, err)
+	}
+	return path
 }
 
 // stopTNewState makes the home and state directory of a supervisor under test, with the control token it uses, under

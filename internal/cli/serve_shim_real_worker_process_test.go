@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +45,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/cli"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
@@ -686,6 +688,16 @@ func cliWTObserve(args []string) (run cliWTResult, abandoned bool) {
 	for _, name := range slices.Sorted(maps.Keys(values)) {
 		environ = append(environ, name+"="+values[name])
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		run.Setup = "worker executable: " + err.Error()
+		return run, false
+	}
+	worker, err := verFirst2TCLILauncher(sandbox, exe)
+	if err != nil {
+		run.Setup = "worker executable: " + err.Error()
+		return run, false
+	}
 	process := cli.Process{
 		Lookup: func(name string) (string, bool) {
 			value, ok := values[name]
@@ -694,7 +706,7 @@ func cliWTObserve(args []string) (run cliWTResult, abandoned bool) {
 		Environ:    func() []string { return environ },
 		Home:       func() (string, error) { return values["HOME"], nil },
 		Cwd:        os.Getwd,
-		Executable: os.Executable,
+		Executable: func() (string, error) { return worker, nil },
 	}
 	stdout := &cliWTStdout{ready: make(chan int, 1)}
 	var stderr cliWTBuffer
@@ -819,6 +831,38 @@ func cliWTCheckDescriptorFloor() error {
 		return fmt.Errorf("prerequisite: a soft descriptor limit of at least %d, have %d", cliWTDescriptorFloor, limit.Cur)
 	}
 	return nil
+}
+
+// verFirst2TCLILauncher returns the worker executable the row process gives serve-shim, whose worker is the test binary
+// exe itself. On Linux it is exe: the supervisor there can identify the image of its worker executable directly, and it
+// needs no version question for an executable of its own image, so that path stays covered. On macOS the supervisor
+// asks its worker executable for its version first, by running it with the single argument version, and this binary's
+// TestMain would answer only after its venue check, whose probes a kill of that question's process at its deadline
+// leaves running without the process that waits for them. There it returns a script it creates in dir: the script
+// answers the version question itself with this binary's version text, the one the version command prints and
+// serve-shim gives its supervisor, and exit status 0; for any other invocation it replaces itself with exe and the same
+// arguments, so that the worker keeps the process number, the start token, the arguments [exe serve-worker] and the
+// descriptors the supervisor gave the script, the witness included, and its environment but for what the shell adds
+// itself. The script is created new; an existing file of that name is an error.
+func verFirst2TCLILauncher(dir, exe string) (string, error) {
+	if runtime.GOOS != "darwin" {
+		return exe, nil
+	}
+	// quote makes s shell data in one single-quoted word: each apostrophe in it closes the quote, is written escaped
+	// and reopens it, so that the shell passes s on byte for byte.
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	path := filepath.Join(dir, "version-first-launcher")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	if err != nil {
+		return "", fmt.Errorf("create the version-first launcher: %w", err)
+	}
+	// The version text is printed with a fixed format, as the version command prints it: echo could take it as an
+	// option. Judging the text is the version reader's task, not the launcher's.
+	_, err = io.WriteString(f, "#!/bin/sh\n[ \"$1\" = version ] && { printf '%s\\n' "+quote(version.String())+"; exit 0; }\nexec "+quote(exe)+" \"$@\"\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		return "", fmt.Errorf("write the version-first launcher %s: %w", path, err)
+	}
+	return path, nil
 }
 
 // cliWTAdmit checks that this process runs in the launcher's sandbox and returns it: the sandbox guard names a clean

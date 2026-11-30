@@ -81,6 +81,12 @@ func TestGatewayFixtureHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// On macOS the worker executable is a version-first launcher in the sandbox home, in front of the test binary.
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		exe = verFirst2TLauncher(t, home, exe)
 		var output bytes.Buffer
 		opts := serveshim.Options{
 			Environment: os.Environ(), Home: os.UserHomeDir, Executable: exe, Version: fixtureVersion,
