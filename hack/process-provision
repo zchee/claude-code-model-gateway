@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Copyright 2026 The claude-code-model-gateway Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Checks, on an attested venue, every prerequisite of the process suite before
+# it runs: the pinned Node, lsof, the pinned source export, and the export's
+# dependencies installed in a private copy, never in the export itself. It
+# fails when any of them is absent or differs from its pin. It writes only the
+# export below the checkout's ignored .cache directory and a private directory
+# below TMPDIR, which it removes on exit; npm's cache is where npm_config_cache
+# points, or inside that private directory when it is unset. It changes no
+# PATH and installs no system package.
+
+set -euo pipefail
+
+node_version=v24.11.1
+ajv_version=8.20.0
+
+fail() {
+    printf 'process-provision: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ $# == 0 ]] || fail 'usage: process-provision'
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || fail 'cannot resolve checkout root'
+# Refuse before any node or npm command runs on a machine that is not a venue.
+"$root/hack/venue-check"
+
+command -v node >/dev/null || fail 'node is not on PATH'
+node=$(node --version) || fail 'node --version failed'
+[[ $node == "$node_version" ]] || fail "node is $node, expected $node_version"
+command -v npm >/dev/null || fail 'npm is not on PATH'
+lsof=$(command -v lsof) || fail 'lsof is not on PATH'
+
+source_root=$("$root/hack/pinned-source") || fail 'cannot export or revalidate the pinned source'
+plugin=$source_root/plugins/model-gateway
+[[ -f $plugin/package.json && -f $plugin/package-lock.json ]] || fail "the pinned export has no package manifest: $plugin"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/process-provision.XXXXXXXX") || fail 'cannot create a private directory'
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+cp -R -- "$plugin" "$work/plugin" || fail 'cannot copy the pinned export'
+npm_config_cache=${npm_config_cache:-$work/npm-cache} \
+    npm --prefix "$work/plugin" ci --ignore-scripts --no-audit --no-fund >&2 ||
+    fail 'npm ci failed in the copy of the pinned export'
+ajv=$(node -p 'require(process.argv[1]).version' "$work/plugin/node_modules/ajv/package.json") ||
+    fail 'ajv is not installed in the copy of the pinned export'
+[[ $ajv == "$ajv_version" ]] || fail "ajv is $ajv, expected $ajv_version"
+printf 'process-provision: node %s, lsof %s, pinned export %s, ajv %s\n' "$node" "$lsof" "$source_root" "$ajv" >&2

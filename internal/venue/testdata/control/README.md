@@ -18,4 +18,10 @@ Build the process-tag fixture separately:
 go test -c -tags process -o "$out/process.test" ./internal/venue/testdata/control
 ```
 
-The remote control harness invokes each binary directly with `MODEL_GATEWAY_VENUE_SENTINEL` set to a fresh, nonexistent path in that directory. The only test writes `default\n` or `process\n`, respectively. A missing attestation must instead produce exactly `not a test venue: attestation missing` and a newline on stderr, exit 97, and leave the sentinel absent. Never build or run these controls on the developer machine.
+Build the process and rehearsal fixture separately as well:
+
+```sh
+go test -c -tags process,rehearsal -o "$out/process-rehearsal.test" ./internal/venue/testdata/control
+```
+
+The remote control harness invokes each binary directly with `MODEL_GATEWAY_VENUE_SENTINEL` set to a fresh, nonexistent path in that directory. Each build has exactly one sentinel test, which writes `default\n`, `process\n` or `process,rehearsal\n`, respectively. Each build is also run with coverage (`-cover -coverpkg=./internal/venue`). A missing attestation must instead produce exactly `not a test venue: attestation missing` and a newline on stderr, exit 97, write nothing on stdout, and leave the sentinel and every coverage file absent. Never build or run these controls on the developer machine.

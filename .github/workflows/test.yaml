@@ -75,6 +75,13 @@ jobs:
           args: --build-tags process
           skip-cache: true
           verify: false
+      - name: Lint the process and rehearsal build
+        uses: golangci/golangci-lint-action@v9
+        with:
+          install-mode: none
+          args: --build-tags process,rehearsal
+          skip-cache: true
+          verify: false
       - name: Cross-compile for Windows
         run: GOOS=windows GOARCH=amd64 go build ./...
       - name: Check test guards
@@ -94,11 +101,43 @@ jobs:
             jq -j 'select(.Action == "output" or .Action == "build-output") | .Output // empty' "$evidence" || rc=${rc:-$?}
           fi
           exit "${rc:-0}"
+      - name: Set up pinned Node for the process suite
+        id: process_node
+        # After the plain suite, so that Node is never on the plain suite's PATH,
+        # and only on an attested runner.
+        if: ${{ !cancelled() && steps.attest.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.11.1'
+      - name: Provision the process suite's prerequisites
+        id: process_provision
+        # Node, lsof, the pinned source export and its dependencies in a private
+        # copy. Runs after a failed plain suite too, never on an unattested
+        # runner. Installing lsof with apt writes to system paths, which is
+        # acceptable only because a hosted Linux runner is discarded after the
+        # job; macOS ships lsof, which is only verified. Everything else is
+        # written below the ignored .cache directory or the runner's temporary
+        # directory, so the process suite's clean-worktree check still holds.
+        if: ${{ !cancelled() && steps.attest.outcome == 'success' && steps.process_node.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          TMPDIR: ${{ runner.temp }}
+          npm_config_cache: ${{ runner.temp }}/process-provision-npm-cache
+        run: |
+          if [[ $RUNNER_OS == Linux ]] && ! command -v lsof >/dev/null; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lsof
+          fi
+          ./hack/process-provision
       - name: Run process tests
         id: process_tests
         # A failure in the plain suite must not hide the process suite's result.
-        # Both run only on an attested runner.
-        if: ${{ !cancelled() && steps.attest.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        # Both run only on an attested runner, and the process suite only after
+        # its prerequisites were provisioned.
+        if: ${{ !cancelled() && steps.attest.outcome == 'success' && steps.process_provision.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          # Keep temporary fixture Unix socket paths within the AF_UNIX path
+          # limit on both runners.
+          TMPDIR: /tmp
         run: |
           # Disposable hosted Linux runners enforce AppArmor user-namespace
           # restriction; relax it for the process suite's isolated netns test.

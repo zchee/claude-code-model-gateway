@@ -92,6 +92,7 @@ build-windows:
 override fmt_environment := GOFLAGS=-mod=readonly GOWORK=off
 # modernize's -tags flag is a no-op; GOFLAGS passes tags to go list.
 override fmt_process_flags := GOFLAGS='-mod=readonly -tags=process'
+override fmt_rehearsal_flags := GOFLAGS='-mod=readonly -tags=process,rehearsal'
 # modernize fails when its patterns match no package, which is what a directory whose
 # files all carry the process tag gives without the tag. A go list failure is not a skip.
 override no_untagged_packages = { untagged=$$(go list -- $(fmt_packages) 2>/dev/null) && [ -z "$$untagged" ]; }
@@ -103,6 +104,7 @@ fmt:
 	gofumpt -w -extra -- $(fmt_paths) && \
 	{ $(no_untagged_packages) || modernize -fix -test -- $(fmt_packages); } && \
 	$(fmt_process_flags) modernize -fix -test -- $(fmt_packages) && \
+	$(fmt_rehearsal_flags) modernize -fix -test -- $(fmt_packages) && \
 	goimports-rereviser $(imports_flags) -- $(fmt_paths)
 
 # Analyze the requested target, but build the pure-Go envdoc tool for the host.
@@ -118,6 +120,7 @@ fmt-check:
 	check gofumpt -l -extra -- $(fmt_paths); \
 	$(no_untagged_packages) || check modernize -fix -diff -test -- $(fmt_packages); \
 	check env $(fmt_process_flags) modernize -fix -diff -test -- $(fmt_packages); \
+	check env $(fmt_rehearsal_flags) modernize -fix -diff -test -- $(fmt_packages); \
 	check goimports-rereviser $(imports_flags) -list-diff -- $(fmt_paths); \
 	host_os=$$(go env GOHOSTOS) && host_arch=$$(go env GOHOSTARCH) || exit 1; \
 	check env GOOS="$$host_os" GOARCH="$$host_arch" GOAMD64=v1 GOARM64=v8.0 CGO_ENABLED=0 \
@@ -132,6 +135,7 @@ lint:
 	./hack/parity-check structure
 	golangci-lint run
 	golangci-lint run --build-tags process
+	golangci-lint run --build-tags process,rehearsal
 
 check-test-venue:
 	@$(require_test_venue)

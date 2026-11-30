@@ -107,14 +107,17 @@ install_tools() (
 negative_control() (
     local fixture=${1:-./internal/venue/testdata/control} sentinel_var=${2:-MODEL_GATEWAY_VENUE_SENTINEL} tag variant rc target tool failed=0
     local -a flags entries meta counters
+    # Every tag set the project builds, each without and with coverage.
+    local -a variants=(default process process-rehearsal default-cover process-cover process-rehearsal-cover)
     local coverdir control=$run/control sentinel=$run/control/sentinel
     [[ ${GITHUB_ACTIONS:-} != true ]] || fail 'negative control requires a non-CI venue'
     [[ -d $fixture ]] || fail "negative-control fixture package missing from copied tree: $fixture"
     mkdir -p "$control/bin" "$control/positive-coverage" "$control/negative-coverage"
     printf '%-24s %-16s %s\n' SUBJECT ATTESTATION RESULT
-    for variant in default process default-cover process-cover; do
+    for variant in "${variants[@]}"; do
         tag=${variant%-cover}; flags=()
-        if [[ $tag == process ]]; then flags+=(-tags process); fi
+        if [[ $tag == process-rehearsal ]]; then tag=process,rehearsal; fi
+        if [[ $tag != default ]]; then flags+=(-tags "$tag"); fi
         if [[ $variant == *-cover ]]; then flags+=(-cover -coverpkg=./internal/venue); fi
         go test -c "${flags[@]}" -o "$control/$variant" "$fixture"
         coverdir=$control/positive-coverage/$variant
@@ -146,7 +149,7 @@ negative_control() (
     trap 'exit 1' HUP INT TERM
     mv -T "$home/.model-gateway-test-venue" "$saved"
     shopt -s nullglob dotglob
-    for variant in default process default-cover process-cover; do
+    for variant in "${variants[@]}"; do
         mkdir "$control/negative-coverage/$variant"
         rc=0; env "$sentinel_var=$sentinel" GOCOVERDIR="$control/negative-coverage/$variant" "$control/$variant" >| "$control/stdout" 2>| "$control/stderr" || rc=$?
         printf 'not a test venue: attestation missing\n' >| "$control/expected"
@@ -343,6 +346,11 @@ for arg do if [[ $arg == *=* ]]; then export "${arg?}"; fi; done
 for arg do
     if [[ $arg == *=* ]]; then continue; fi
     ./hack/venue-check || exit 97
+    # The process suite's prerequisites, the same as on the hosted runners; a
+    # failed provision is a venue setup failure, not a test verdict.
+    case $arg in test-process|test-process-json|test-process-race|test-process-race-json)
+        ./hack/process-provision >&2 || exit 70 ;;
+    esac
     if [[ $arg == conformance ]]; then
         ./hack/conformance || conformance_failure "$?"
     else make -- "$arg" || exit 81; fi
