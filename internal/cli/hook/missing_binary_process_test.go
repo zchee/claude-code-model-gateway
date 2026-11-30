@@ -259,7 +259,7 @@ func TestMissingBinaryHook(t *testing.T) {
 // read end reaches end of file. The launcher waits for that, at most five seconds, and
 // reports a holder still open then. Every exit after a successful Start then runs one
 // cleanup, stop: it kills the session's process group and only afterwards reaps the
-// shell.
+// shell. A refused group signal passes only as described at stop.
 func hookaTRun(t *testing.T, shell, dir string, env gatewaytest.Environment, command string) hookaTOutcome {
 	t.Helper()
 	entries := make([]string, 0, len(env))
@@ -298,13 +298,31 @@ func hookaTRun(t *testing.T, shell, dir string, env gatewaytest.Environment, com
 	// its process ID, which is the group ID, from being reused, so the signal reaches
 	// only this row's processes. After Wait returns nothing is signalled, and the group
 	// ID is not probed again, because by then it may name another group.
+	//
+	// A refused group signal (EPERM) means the kernel found no member it would signal.
+	// It is accepted only where hookaTLoneZombieLeader confirms a harmless state: on
+	// macOS, whose group signal skips zombies, a census taken before Wait, while the
+	// leader still pins the ID, lists exactly this row's shell as the group's only
+	// member, a zombie child of this process; Wait must then reap it. That confirms
+	// the group held nothing alive at the census, and nothing more. Any other census,
+	// and a refusal on any other system, fails the row.
 	var waitErr error
 	stop := sync.OnceFunc(func() {
 		group := cmd.Process.Pid
+		var census string
 		if err := syscall.Kill(-group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			t.Errorf("kill process group %d: %v", group, err)
+			if census, err = hookaTLoneZombieLeader(err, group); err != nil {
+				t.Errorf("kill process group %d: %v", group, err)
+			}
 		}
 		waitErr = cmd.Wait()
+		if census != "" {
+			if cmd.ProcessState == nil {
+				t.Errorf("kill process group %d refused with a lone zombie leader (%s), but Wait did not reap it: %v", group, census, waitErr)
+			} else {
+				t.Logf("kill process group %d refused; census before the reap: %s; Wait reaped the leader", group, census)
+			}
+		}
 		if err := held.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			t.Error(err)
 		}
