@@ -577,7 +577,9 @@ func natFixScriptTSeamReleased(t *testing.T, s *natFixWorkerTTrial, script Nativ
 // writes until one returns would-block, all within natFixScriptTFillCeiling bytes and natFixScriptTFillRetries
 // attempts without progress. Only that state counts as saturated. The descriptor's flags are read first; when it is
 // blocking, nonblocking is set for the probe only, and on every return path after the flags were read they are
-// restored and read back exactly, before the row starts any child. A fill that never reaches would-block, or a
+// restored and read back, before the row starts any child: the access and blocking modes must equal the original
+// ones. The rest of the word is not compared, because Darwin also reports a flag its kernel sets on an open file once
+// a write moved bytes, and restoring the flags does not clear it. A fill that never reaches would-block, or a
 // restoration that fails, is a fixture failure, never a pass. The read end stays open and undrained until the row
 // ends, so the pipe is still saturated when the row releases.
 func natFixScriptTSaturated(t *testing.T) *os.File {
@@ -608,8 +610,8 @@ func natFixScriptTSaturated(t *testing.T) *os.File {
 			switch got, err := unix.FcntlInt(fd, unix.F_GETFL, 0); {
 			case err != nil:
 				restoreErr = err
-			case got != orig:
-				restoreErr = errors.New("the flags read back differ from the original flags")
+			case got&(unix.O_ACCMODE|unix.O_NONBLOCK) != orig&(unix.O_ACCMODE|unix.O_NONBLOCK):
+				restoreErr = errors.New("the access or blocking mode read back differs from the original")
 			}
 		}()
 		if orig&unix.O_NONBLOCK == 0 {
