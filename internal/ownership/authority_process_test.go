@@ -308,6 +308,22 @@ func (s *signals) record() []sent {
 	return slices.Clone(s.sent)
 }
 
+// pairFixTEvidenceUnavailable is the fixtures' probe with the process evidence of one listener the test started made
+// unavailable: its identity sample answers that inspection established nothing, as the native probe answers for a
+// live process it cannot read. Every other call, the listener lookup and the process table included, is the fixtures'
+// probe; nothing is signalled or probed on its behalf.
+type pairFixTEvidenceUnavailable struct {
+	ownership.Processes
+	pid int
+}
+
+func (p pairFixTEvidenceUnavailable) Identity(ctx context.Context, pid int) (procinfo.Identity, error) {
+	if pid == p.pid {
+		return procinfo.Identity{}, fmt.Errorf("%w: pid %d: incomplete process sample", procinfo.ErrUnknown, pid)
+	}
+	return p.Processes.Identity(ctx, pid)
+}
+
 func realAuthority(root string, s *signals, legacy func([]string) (string, string, bool)) ownership.Authority {
 	return ownership.Authority{
 		Records:   ownership.Store{Root: root},
@@ -482,6 +498,8 @@ type probeFixtures struct {
 	root                                 string
 	own, foreign, legacy, unknown, proxy *child
 	marks                                map[string]fixtureMarks
+	// environ is the caller's complete environment as the fixtures found it, before their first native probe.
+	environ []string
 }
 
 // fixtureMarks are the path argument and the final sentinel argument a probe fixture was launched with: a probe
@@ -494,12 +512,13 @@ func (f probeFixtures) all() map[string]*child {
 
 func startProbeFixtures(t *testing.T, ctx context.Context) probeFixtures {
 	t.Helper()
+	environ := os.Environ()
 	sentinels := map[string]string{}
 	long := func(label string, command ...string) []string {
 		sentinels[label] = "--gw-ps-width-sentinel=" + label + "-" + strconv.FormatInt(time.Now().UnixNano(), 16)
 		return append(command, "--gw-ps-width-padding="+strings.Repeat("p", 160), sentinels[label])
 	}
-	f := probeFixtures{root: stateRoot(t)}
+	f := probeFixtures{root: stateRoot(t), environ: environ}
 	// The installed proxy binary's place under a state root (internal/cli/serveworker/collaborators.go); only the
 	// fixture's command line names it, no file is made there.
 	proxyBinary := filepath.Join(f.root, "bin", "claude-code-proxy")
@@ -523,12 +542,53 @@ func startProbeFixtures(t *testing.T, ctx context.Context) probeFixtures {
 	return f
 }
 
+// pairFixTEnvironmentChange compares two environments, as lists of entries, in memory and describes how they differ
+// by variable names only, never by a value: the names added, removed or changed, or that only the order of the
+// entries differs. It returns the empty string when the two are equal.
+func pairFixTEnvironmentChange(before, after []string) string {
+	if slices.Equal(before, after) {
+		return ""
+	}
+	entries := func(env []string) map[string][]string {
+		m := map[string][]string{}
+		for _, entry := range env {
+			name, _, _ := strings.Cut(entry, "=")
+			m[name] = append(m[name], entry)
+		}
+		return m
+	}
+	was, is := entries(before), entries(after)
+	var added, removed, changed []string
+	for name, old := range was {
+		switch now, ok := is[name]; {
+		case !ok:
+			removed = append(removed, name)
+		case !slices.Equal(old, now):
+			changed = append(changed, name)
+		}
+	}
+	for name := range is {
+		if _, ok := was[name]; !ok {
+			added = append(added, name)
+		}
+	}
+	if len(added)+len(removed)+len(changed) == 0 {
+		return fmt.Sprintf("the same %d entries in another order", len(before))
+	}
+	for _, names := range [][]string{added, removed, changed} {
+		slices.Sort(names)
+	}
+	return fmt.Sprintf("added %q, removed %q, changed %q (values withheld)", added, removed, changed)
+}
+
 // checkProbeEvidence decides, under whatever terminal width and locale the caller set, that the native probe
 // returns complete command lines, start times, parents and table rows, and that ownership follows the records and
 // the Node install roots.
 func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 	t.Helper()
 	environBefore := os.Environ()
+	// environmentLeaf decides the environment; it runs after every other leaf.
+	const environmentLeaf = "success: the probes leave the environment unchanged"
 	p := probe()
 	children := f.all()
 	samples := map[string]procinfo.Identity{}
@@ -567,6 +627,28 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 					}
 				}
 			}
+			// The same-install fixture's whole command, after only the harness's dispatch, is exactly the executable
+			// standing in for Node, the source's Node gateway script with its non-ASCII path, the serve command, the
+			// harness's padding and the fixture's sentinel, in that order and that count. The script and the command
+			// are spelled out here rather than taken from the launch, and nothing is deleted before the comparison: a
+			// fixture that launched another script or command, or added any operand (a second padding included), or a
+			// probe that lost or reordered one, fails.
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantLegacy := []string{
+				exe,
+				"/tmp/模型/.claude/plugins/cache/example/model-gateway/9.9.9/bin/model-gateway.js",
+				"serve",
+				"--gw-ps-width-padding=" + strings.Repeat("p", 160),
+				f.marks["legacy"].sentinel,
+			}
+			for output, argv := range map[string][]string{"sample": samples["legacy"].Argv, "table row": table[f.legacy.pid].Argv} {
+				if diff := gocmp.Diff(wantLegacy, productionShape(argv)); diff != "" {
+					t.Errorf("legacy fixture %s command after the harness's dispatch (-want +got):\n%s", output, diff)
+				}
+			}
 		},
 		"success: process samples": func(t *testing.T) {
 			for name, c := range children {
@@ -578,9 +660,21 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 				if !lstart.MatchString(start) {
 					t.Errorf("%s fixture legacy start %q is not in the C locale's lstart form", name, start)
 				}
-				if want := kernelBirth(t, c.pid); !id.Birth.Truncate(time.Second).Equal(want) {
-					t.Errorf("%s fixture birth %v (%q); the kernel's own record says %v", name, id.Birth, start, want)
+				kernel := kernelBirth(t, c.pid)
+				if !id.Birth.Truncate(time.Second).Equal(kernel) {
+					t.Errorf("%s fixture birth %v (%q); the kernel's own record says %v", name, id.Birth, start, kernel)
 				}
+				// The formatted start itself is the kernel's birth in English, in local time, with the day of the
+				// month padded by a space: a formatter that writes another date, another language or a zero-padded
+				// day fails here, not only one that breaks the shape.
+				if want := kernel.Local().Format("Mon Jan _2 15:04:05 2006"); start != want {
+					t.Errorf("%s fixture legacy start %q; want %q", name, start, want)
+				}
+			}
+			// The source's own start, a day before the tenth: only a space may pad the day, whatever the caller's
+			// locale says.
+			if got, want := procinfo.LegacyStart(time.Date(2026, time.September, 9, 23, 24, 12, 0, time.Local)), "Wed Sep  9 23:24:12 2026"; got != want {
+				t.Errorf("legacy start of 2026-09-09 23:24:12 local time is %q; want %q", got, want)
 			}
 		},
 		"success: the table holds exactly the fixtures as this process's children and agrees with the samples": func(t *testing.T) {
@@ -658,23 +752,44 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 				image  bool
 				// membership asks the install-membership predicate about the foreign fixture's own command line.
 				membership bool
+				// root is the install root the returned owner must carry; it grants no authority, but it is reported.
+				// Catches a resolver that omits the root of a Foreign or LegacyNode owner, or returns another root
+				// (this install's for a foreign holder, for example).
+				root string
+				// unavailable withholds the holder's process evidence: its identity sample establishes nothing.
+				unavailable bool
+				// cause is the short reason an Unknown owner must carry, decided together with its class and PID.
+				cause string
 			}{
 				"success: the recorded worker is ours": {record: "own", c: f.own, want: owner{ownership.Ours, f.own.pid}},
 				"error: the Node gateway of another install root is foreign": {
 					record: "own", c: f.foreign, want: owner{ownership.Foreign, f.foreign.pid},
 					reason: foreignReason(f.foreign.port, f.foreign.pid, fixtureOtherInstall, fixtureThisInstall), image: true,
-					membership: true,
+					membership: true, root: fixtureOtherInstall,
 				},
-				"success: the Node gateway of this install is legacy":   {record: "own", c: f.legacy, want: owner{ownership.LegacyNode, f.legacy.pid}, legacy: true},
+				"success: the Node gateway of this install is legacy": {
+					record: "own", c: f.legacy, want: owner{ownership.LegacyNode, f.legacy.pid}, legacy: true, root: fixtureThisInstall,
+				},
 				"error: an unrecorded process stays unknown":            {record: "unknown", c: f.unknown, want: owner{ownership.Unknown, f.unknown.pid}, reason: unknownRefusal},
 				"error: another fixture's record does not make it ours": {record: "own", c: f.unknown, want: owner{ownership.Unknown, f.unknown.pid}, reason: unknownRefusal},
 				"error: a proxy record for a process that does not run the proxy binary is refused": {
 					record: "proxy", c: f.unknown, want: owner{ownership.Unknown, f.unknown.pid}, reason: unknownRefusal,
 				},
+				// The holder is this install's Node gateway, which readable evidence makes LegacyNode; with its
+				// evidence unavailable it must stay Unknown for the number the listener showed. Catches a wrong
+				// result: another class (Unowned, or LegacyNode read from another source of its command line), another
+				// PID, or another cause.
+				"error: a listener whose process evidence is unavailable stays unknown": {
+					record: "own", c: f.legacy, want: owner{ownership.Unknown, f.legacy.pid}, unavailable: true, cause: "unidentified",
+				},
 			}
 			for name, tt := range tests {
 				t.Run(name, func(t *testing.T) {
-					got, err := resolve(t, auth, ctx, tt.record, tt.c.port)
+					a := auth
+					if tt.unavailable {
+						a.Processes = pairFixTEvidenceUnavailable{Processes: fixtureProbe{probe()}, pid: tt.c.pid}
+					}
+					got, err := resolve(t, a, ctx, tt.record, tt.c.port)
 					if err != nil {
 						t.Fatalf("Resolve: %v", err)
 					}
@@ -690,6 +805,14 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 					if want := samples["foreign"].Image.Path; tt.image && got.Image != want {
 						t.Errorf("observed image %q; want the holder's executable %q", got.Image, want)
 					}
+					if tt.root != "" && got.Root != tt.root {
+						t.Errorf("returned install root %q; want %q", got.Root, tt.root)
+					}
+					if tt.cause != "" {
+						if diff := gocmp.Diff([]any{tt.want.Class, tt.want.PID, tt.cause}, []any{got.Class, got.PID, got.Cause}); diff != "" {
+							t.Errorf("class, PID and cause (-want +got):\n%s", diff)
+						}
+					}
 					if tt.membership {
 						root, current, ours := legacy(samples["foreign"].Argv)
 						if diff := gocmp.Diff([]any{fixtureOtherInstall, fixtureThisInstall, false}, []any{root, current, ours}); diff != "" {
@@ -702,15 +825,26 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 				t.Errorf("resolving sent %d signals", n)
 			}
 		},
-		"success: the probes leave the environment unchanged": func(t *testing.T) {
-			if diff := gocmp.Diff(environBefore, os.Environ()); diff != "" {
-				t.Errorf("environment (-before +after):\n%s", diff)
+		// Run after every other leaf, so that it sees the environment after the last probe of this case. Its
+		// messages name variables, never their values.
+		environmentLeaf: func(t *testing.T) {
+			after := os.Environ()
+			if change := pairFixTEnvironmentChange(environBefore, after); change != "" {
+				t.Errorf("the environment changed while probing: %s", change)
+			}
+			// The same environment as the fixtures found it before their first native probe: a probe that changed it
+			// for good, even before this check's own snapshot, fails here.
+			if change := pairFixTEnvironmentChange(f.environ, after); change != "" {
+				t.Errorf("the environment changed since before the first probe: %s", change)
 			}
 		},
 	}
 	for name, check := range checks {
-		t.Run(name, check)
+		if name != environmentLeaf {
+			t.Run(name, check)
+		}
 	}
+	t.Run(environmentLeaf, checks[environmentLeaf])
 }
 
 // probeBudget is each probe case's own allowance for starting its fixtures and probing them; it is shorter than a
@@ -749,6 +883,15 @@ func TestProbeEvidenceAtTerminalWidth(t *testing.T) {
 // TestProbeEvidenceUnderLocale decides that a French locale in the caller's environment changes nothing the probe or
 // the ownership decision sees, and that probing does not change the caller's environment.
 func TestProbeEvidenceUnderLocale(t *testing.T) {
+	// The caller's complete environment before the locale fixture. This cleanup is registered before the fixture's
+	// own, so it runs after the fixture's environment has been restored and its children joined: a fixture or a probe
+	// that leaves a change behind fails here.
+	outer := slices.Sorted(slices.Values(os.Environ()))
+	t.Cleanup(func() {
+		if change := pairFixTEnvironmentChange(outer, slices.Sorted(slices.Values(os.Environ()))); change != "" {
+			t.Errorf("the caller's environment after the locale fixture's cleanup: %s", change)
+		}
+	})
 	for _, key := range []string{"LANG", "LC_ALL", "LC_TIME"} {
 		t.Setenv(key, "fr_FR.UTF-8")
 	}
