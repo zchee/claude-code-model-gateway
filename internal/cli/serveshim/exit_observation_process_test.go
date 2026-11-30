@@ -27,21 +27,27 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 )
 
-// stopTDialPublic reports whether a connection to the public address is accepted now: true when it is, false when it is
-// refused. Any other outcome fails the test.
-func stopTDialPublic(t *testing.T, public string) bool {
+// stopTDialPublic reports what a connection to the public address shows now. decided is true when the connection is
+// accepted or refused, and accepted tells which. A connection that is reset is not decided: a loopback connect whose
+// handshake completed while the listener was being closed can end in a reset, on Darwin and on Linux, so a reset proves
+// neither that the listener still accepts nor that it is closed, and the caller dials again. Any other outcome fails
+// the test.
+func stopTDialPublic(t *testing.T, public string) (accepted, decided bool) {
 	t.Helper()
-	// The connect timeout is hang protection only; a loopback connect is accepted or refused at once.
+	// The connect timeout is hang protection only; a loopback connect is accepted, refused or reset at once.
 	dialer := net.Dialer{Timeout: stopTBound}
 	conn, err := dialer.DialContext(t.Context(), "tcp4", public)
-	if err == nil {
+	switch {
+	case err == nil:
 		_ = conn.Close()
-		return true
+		return true, true
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return false, true
+	case errors.Is(err, syscall.ECONNRESET):
+		return false, false
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Fatalf("dial the public port %s: %v; want it accepted or refused", public, err)
-	}
-	return false
+	t.Fatalf("dial the public port %s: %v; want it accepted, refused or reset", public, err)
+	return false, false
 }
 
 // TestExitObservationIsSeparateFromCleanup checks that a stop's wait for its worker ends once the worker's exit was
@@ -54,13 +60,23 @@ func TestExitObservationIsSeparateFromCleanup(t *testing.T) {
 	want := func(pid int) []string {
 		return []string{"supervisor-stop-requested fixture-shutdown", fmt.Sprintf("worker-stop-requested %d fixture-shutdown", pid), fmt.Sprintf("worker-exit %d", pid), "supervisor-exit 0"}
 	}
-	// decided polls until the public port refuses or the stop reached its escalation, and reports which came.
+	// decided polls until the public port refuses or the stop reached its escalation, and reports which came. Only an
+	// actual refusal counts as refused; a reset dial is sampled again, and the escalation is read on every iteration,
+	// a reset one included.
 	decided := func(t *testing.T, h *stopTHelper) (refused, escalated, ok bool) {
+		resets := 0
 		ok = stopTPoll(t, stopTBound, "the public port's refusal or the stop's escalation", func() bool {
-			refused = !stopTDialPublic(t, h.public)
+			accepted, sampled := stopTDialPublic(t, h.public)
+			if !sampled {
+				resets++
+			}
+			refused = sampled && !accepted
 			escalated = len(h.calls("Escalating")) > 0
 			return refused || escalated
 		})
+		if !ok {
+			t.Errorf("the public port %s was neither refused nor did the stop reach its escalation; %d of the dials were reset, neither accepted nor refused", h.public, resets)
+		}
 		return refused, escalated, ok
 	}
 	tests := map[string]struct {
@@ -127,7 +143,18 @@ func TestExitObservationIsSeparateFromCleanup(t *testing.T) {
 			if !ok {
 				return
 			}
-			if refused || !stopTDialPublic(t, h.public) {
+			// The listener must accept: a refusal fails at once, while a reset decides nothing and is dialled again.
+			accepted, resets := false, 0
+			if !refused && !stopTPoll(t, stopTBound, "an accepted or refused connection to the public port", func() bool {
+				var sampled bool
+				accepted, sampled = stopTDialPublic(t, h.public)
+				if !sampled {
+					resets++
+				}
+				return sampled
+			}) {
+				t.Errorf("no dial of the public port %s was accepted or refused; %d of them were reset", h.public, resets)
+			} else if refused || !accepted {
 				t.Errorf("the public port %s refuses connections while the stopped worker's exit is not observed; want the stop still waiting for it", h.public)
 			}
 			if n := stopTCount(t, h.state, "worker-exit", child.pid); n != 0 {
