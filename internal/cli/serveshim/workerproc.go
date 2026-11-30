@@ -70,9 +70,10 @@ type shim struct {
 	// stable is the path of the stable binary under the gateway home, or "" when the gateway home cannot be resolved; a
 	// restart candidate is judged against the file found there for that request.
 	stable string
-	// selfIdentity is the supervisor's own process as the kernel's probe showed it once at startup. Its image
-	// establishes the supervisor's launch identity only when Image.DirectFromExecutable is set. Run writes it before the
-	// first task starts, and nothing writes it again.
+	// selfIdentity is the supervisor's own process as the kernel's probe showed it once at startup, or the zero Identity
+	// when no sample succeeded. Its image establishes the supervisor's launch identity only when
+	// Image.DirectFromExecutable is set; it is also the parent every worker's birth record names, and without it no
+	// birth record is written. Run writes it before the first task starts, and nothing writes it again.
 	selfIdentity procinfo.Identity
 
 	// workers holds the listener and drain channel the supervisor reserves for each worker generation, and gives the
@@ -89,10 +90,11 @@ type shim struct {
 	prepCancel context.CancelFunc
 	prepOnce   sync.Once
 
-	// publishMu serializes a worker publication's admission check with its write through the record store, and that
-	// write with the removal of the worker's record at its exit and with the stop's join of an admitted publication, so
-	// that a slow publication of an earlier worker can never land after its replacement's or after its own removal. It
-	// is held across those store calls, whose lock waits are bounded, and is never taken while mu is held.
+	// publishMu serializes a worker publication's admission check with its write through the record store and with the
+	// birth record that write may add, and those writes with the removal of the worker's record and the retirement of
+	// its birth record at its exit and with the stop's join of an admitted publication, so that a slow publication of an
+	// earlier worker can never land after its replacement's or after its own removal. It is held across those calls of
+	// the record store and the birth store, whose lock waits are bounded, and is never taken while mu is held.
 	publishMu sync.Mutex
 
 	mu      sync.Mutex
@@ -238,6 +240,18 @@ type workerProc struct {
 	evidenceErr error
 	// record is the worker's pid record as a publication last committed it, or nil; guarded by the shim's publishMu.
 	record *procinfo.Record
+	// identity and identityErr are the kernel's sample of the worker's process, taken by the spawn while the child is
+	// still pinned and only when the supervisor holds a sample of its own process; they serve the birth record alone,
+	// so a failed sample leaves the worker without one and fails no publication. Immutable once the spawn returned.
+	identity    procinfo.Identity
+	identityErr error
+	// birthTried is set by the one publication that may record the worker's birth record, the provisional one whose
+	// pid record was committed, so that the birth is recorded or attempted at most once; guarded by the shim's
+	// publishMu.
+	birthTried bool
+	// recordedBirth is the birth record the birth store reported published for this worker, which the worker's exit
+	// retires, or nil. It is not birth, the kernel's birth time of the process. Guarded by the shim's publishMu.
+	recordedBirth *workerproc.Birth
 
 	// restart is the drain action an accepted restart claimed for this worker generation, or nil, and lastRequested
 	// the barrier of the newest request record that concerns this worker; both are guarded by the shim's mu.
@@ -678,16 +692,17 @@ func causeText(err error, prefix string) string {
 // reports ready, and keeps the record in s.guardian exactly when its authoritative JSON was committed, also when an
 // error followed the commitment.
 //
-// It also takes, once, the kernel's sample of the supervisor's own process into s.selfIdentity, before any task starts.
-// Only Linux's probe reads the executable through the kernel's own reference to it; on other systems the sample could
-// never establish the launch identity, and on macOS it would run lsof, so it is not taken there. A failed sample only
-// leaves the identity unestablished.
+// It also takes, once, the kernel's sample of the supervisor's own process into s.selfIdentity, before any task starts,
+// on Linux and on macOS, whose probes both sample a process; every worker's birth record names it as the parent. Only
+// Linux's probe reads the executable through the kernel's own reference to it, so only there can the sample establish
+// the launch identity; macOS's image evidence is correlated and never does. A failed sample leaves the identity
+// unestablished and every birth record unwritten.
 func (s *shim) publishSelf(ctx context.Context, publicPort int) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		if id, err := procinfo.New(s.env.lookup).Identity(ctx, s.pid); err == nil {
 			s.selfIdentity = id
 		}
@@ -749,6 +764,79 @@ func (s *shim) birthEvidence(ctx context.Context, pid int) (time.Time, procinfo.
 			return time.Time{}, "", err
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// workerIdentity samples the kernel's identity of the worker process pid for its birth record, retrying a failed
+// sample until one succeeds, birthWait has passed or the stop notice ended. Its caller holds no lock and has not yet
+// started the worker's exit watcher, its only reaper, so pid still names the worker.
+func (s *shim) workerIdentity(pid int) (procinfo.Identity, error) {
+	probe := procinfo.New(s.env.lookup)
+	ctx, cancel := context.WithTimeout(s.preparation(), birthWait)
+	defer cancel()
+	for {
+		id, err := probe.Identity(ctx, pid)
+		if err == nil {
+			return id, nil
+		}
+		select {
+		case <-ctx.Done():
+			return procinfo.Identity{}, err
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// recordBirth records w's birth record for the provisional publication that has just committed w's pid record with
+// token, at most once for w, and returns the birth store's error. The caller holds publishMu, which the exit's
+// retirement of the birth takes too.
+//
+// No birth record is written, and nothing is reported, without the supervisor's own sample, without a sample of the
+// worker taken while it was pinned, when that sample's start token is not token, or when the evidence makes no birth
+// record of a worker this supervisor launched as its child. Otherwise the birth store records it once under the stop
+// notice bounded by birthWait; it never claims an existing record of the same name. The birth is kept for the exit's
+// retirement, and the birthRecorded hook runs, exactly when the store reports the record's name published, also with
+// an error after that.
+func (s *shim) recordBirth(w *workerProc, token procinfo.StartToken) error {
+	if w.birthTried {
+		return nil
+	}
+	w.birthTried = true
+	if s.selfIdentity.PID == 0 || w.identityErr != nil || w.identity.PID != w.pid || w.identity.StartToken != token {
+		return nil
+	}
+	b, err := workerproc.NewBirth(w.identity, s.selfIdentity, s.state, w.generation, w.launch)
+	if errors.Is(err, workerproc.ErrBirth) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(s.preparation(), birthWait)
+	defer cancel()
+	published, err := (workerproc.Births{Root: s.state}).Record(ctx, b)
+	if published {
+		w.recordedBirth = &b
+		if hook := hooksOf(s.lifetime).birthRecorded; hook != nil {
+			hook(w.pid)
+		}
+	}
+	return err
+}
+
+// retireBirth removes the birth record b only while it holds exactly b, and returns the birth store's error. Its lock
+// wait is bounded by birthWait on a fresh context that no stop has ended.
+func (s *shim) retireBirth(b workerproc.Birth) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.lifetime), birthWait)
+	defer cancel()
+	_, err := (workerproc.Births{Root: s.state}).Retire(ctx, b)
+	return err
+}
+
+// warnLine prints what followed by err's message as one warning line, and nothing for a nil err.
+func (s *shim) warnLine(what string, err error) {
+	if err != nil {
+		s.logf("model-gateway: %s: %s\n", what, strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 }
 
@@ -1307,6 +1395,11 @@ func (s *shim) spawn(launch workerproc.Launch, epoch uint64) (*workerProc, error
 	// only reaper, the exit watcher, starts only once the spawn returned. A failed capture is kept: the worker's
 	// publications then fail with it, so it never becomes eligible, and nothing probes the number again.
 	_, _, _, _ = s.workerEvidence(w)
+	// The sample for the worker's birth record is taken here for the same reason, and only when the supervisor holds a
+	// sample of its own process, without which no birth record is written; it is never taken again.
+	if s.selfIdentity.PID != 0 {
+		w.identity, w.identityErr = s.workerIdentity(w.pid)
+	}
 	return w, nil
 }
 
@@ -1431,9 +1524,15 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 }
 
 // publishResult is publish with its outcome. The identity evidence is the one the spawn captured while the child was
-// pinned, read outside every lock. Under publishMu the publication is admitted only while the supervisor is not
-// stopping, w is the current worker and w's exit has not been seen; an attempt not admitted writes nothing and is no
-// failure, and an admitted one whose evidence capture failed fails without writing.
+// pinned, read outside every lock; the publicationAdmission hook follows it, with no lock held. Then, under publishMu,
+// the publication is admitted only while the supervisor is not stopping, w is the current worker and w's exit has not
+// been seen; an attempt not admitted writes nothing and is no failure, and an admitted one whose evidence capture
+// failed fails without writing.
+//
+// The provisional publication, once the record store reported its record committed, also with an error after the
+// commitment, records w's birth record under publishMu through recordBirth; the eligible one never does. A failure of
+// the birth store is printed as one warning line once publishMu is released, and changes neither the outcome nor the
+// error returned.
 //
 // An admitted publication calls the record store once, with a wait for the store's lock bounded by birthWait. The stop
 // ends that wait but does not veto the publication: when the stop has not come yet the wait also ends with the stop,
@@ -1448,6 +1547,12 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 // late publication is refused and is no failure.
 func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publication, error) {
 	image, birth, token, evidenceErr := s.workerEvidence(w)
+	if hook := hooksOf(s.lifetime).publicationAdmission; hook != nil {
+		hook(w.pid)
+	}
+	// Deferred before the unlock, so that it runs after it: a stderr that blocks cannot hold publishMu.
+	var birthErr error
+	defer func() { s.warnLine("could not record the shim worker's birth", birthErr) }()
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	if !s.publicationAdmitted(w) {
@@ -1474,6 +1579,9 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 	}
 	// Decided before the deferred cancel ends storeCtx, so that only the call's own ended wait counts.
 	waitEnded := storeCtx.Err()
+	if published && !eligible {
+		birthErr = s.recordBirth(w, token)
+	}
 	switch {
 	case err != nil && !published && waitEnded != nil && errors.Is(err, waitEnded) && stop.Err() != nil:
 		// The wait for the store's lock ended, by the stop or by its bound, once the stop had come: the stop won.
@@ -1640,14 +1748,20 @@ func (s *shim) awaitExit(w *workerProc) {
 	s.files.Record("worker-exit", fields)
 	// The record the worker's publications last committed is removed after its exit is journaled and before any
 	// replacement is scheduled, under publishMu, so that a publication admitted before the exit has finished and none
-	// can write it again after the removal.
-	var removeErr error
+	// can write it again after the removal. The birth record kept for the worker is read and retired in the same
+	// section, after that removal whatever its outcome: exactly the birth the provisional publication committed, and
+	// none when it committed none.
+	var removeErr, retireErr error
 	s.publishMu.Lock()
 	if w.record != nil {
 		removeErr = s.removeRecord("shim", *w.record)
 	}
+	if w.recordedBirth != nil {
+		retireErr = s.retireBirth(*w.recordedBirth)
+	}
 	s.publishMu.Unlock()
 	s.warnRemoval("shim", removeErr)
+	s.warnLine("could not retire the shim worker's birth record", retireErr)
 	if ownsLiveness {
 		s.closeLiveness(w)
 		close(w.terminated)
