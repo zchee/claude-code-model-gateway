@@ -925,6 +925,62 @@ func rshTClosedListener(t *testing.T) {
 			stored: rshTA, exp: rshTA, samples: []rshTSample{{err: os.ErrNotExist, hold: true, cancel: true}},
 			callerErr: context.Canceled, left: rshTA, noRead: true,
 		},
+		// Catches a final read error mapped through the stop's own results: nothing was asked to stop, so an error of the
+		// record store that also matches the ownership refusal is a storage failure, not a refusal.
+		"error: a final read error that wraps the ownership refusal leaves the stop unfinished with its full text": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, final: rshTCall{fail: recStopRowsTPlanted.readNotOwned},
+			want: "could not finish stopping the shim supervisor on :47123 (PID 4101): " +
+				"process ownership not established: the record lock file belongs to another user",
+			left: rshTA,
+		},
+		// Catches a removal error mapped through the stop's own results and so reported as an ownership refusal.
+		"error: a removal error that wraps the ownership refusal leaves the stop unfinished with its full text": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, remove: rshTCall{fail: recStopRowsTPlanted.removeNotOwned},
+			want: "could not finish stopping the shim supervisor on :47123 (PID 4101): " +
+				"process ownership not established: the record directory belongs to another user",
+			wantRemove: true, left: rshTA,
+		},
+		// Catches a removal error mapped through the stop's own results and so reported as a process still running,
+		// although the exit was proven and nothing was asked to stop.
+		"error: a removal error that wraps the still-running result leaves the stop unfinished with its full text": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, remove: rshTCall{fail: recStopRowsTPlanted.removeStillRunning},
+			want: "could not finish stopping the shim supervisor on :47123 (PID 4101): " +
+				"process exit not confirmed: the record was still present after its removal",
+			wantRemove: true, left: rshTA,
+		},
+		// Catches a removal started without checking the deadline again after the final reading was interpreted: the
+		// reading returns in time, and the deadline passes while its mirror repair error is examined.
+		"error: a deadline that passes while the final reading is interpreted starts no removal": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone},
+			final: rshTCall{extra: recStopRowsTSlowMirror{pause: rshTStopDeadline + rshTPause}},
+			want:  rshTTextLate, left: rshTA,
+		},
+		// Catches a removal started without checking the caller again after the final reading was interpreted: the
+		// reading returns in time, and the caller's own deadline passes while its mirror repair error is examined.
+		"error: a caller that ends while the final reading is interpreted gets its error and no removal": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, callerDeadline: rshTCallerDeadline,
+			final:     rshTCall{extra: recStopRowsTSlowMirror{pause: rshTCallerDeadline + rshTPause}},
+			callerErr: context.DeadlineExceeded, left: rshTA,
+		},
+		// Catches the comparison's record lock detail carried over to the final read: after the proof, a read whose lock
+		// wait failed at the deadline is a result that came too late, reported with the deadline alone.
+		"error: a final read whose record lock outlasts the deadline is unfinished with the deadline alone": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, final: rshTCall{fail: recStopRowsTPlanted.lockWait, hold: true},
+			want: rshTTextLate, left: rshTA,
+		},
+		// Catches the comparison's record lock detail carried over to the removal: a removal whose lock wait failed at
+		// the deadline is a result that came too late, reported with the deadline alone.
+		"error: a removal whose record lock outlasts the deadline is unfinished with the deadline alone": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{rshTGone}, remove: rshTCall{fail: recStopRowsTPlanted.lockWait, hold: true},
+			want: rshTTextLate, wantRemove: true, left: rshTA,
+		},
+		// Catches a proof judged against the deadline again after its error was examined, reported as an unconfirmed
+		// exit, and a final read started after the deadline: the sample proving the exit returns in time, and the
+		// deadline passes while its absence error is examined, so the exit is proven and the retirement cannot start.
+		"error: an exit proven in time whose absence is examined past the deadline is unfinished, with no record read": {
+			stored: rshTA, exp: rshTA, samples: []rshTSample{{err: recStopRowsTSlowError{pause: rshTStopDeadline + rshTPause, err: fs.ErrNotExist}}},
+			want: rshTTextLate, left: rshTA, noRead: true,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1002,6 +1058,8 @@ func rshTReplace(t *testing.T) {
 		unchecked  bool
 		noRead     bool
 		noSample   bool
+		// endInSetup ends the caller's context the first time the step derives a context from it or waits for its end.
+		endInSetup bool
 	}{
 		// Catches a stop requested without its request event, or the event written after the request.
 		"success: a holder that is the expected publication is stopped through its record, after the request event": {
@@ -1148,6 +1206,41 @@ func rshTReplace(t *testing.T) {
 			stored: rshTA, exp: rshTA, class: ownership.Unowned, compare: rshTCall{delay: time.Second}, samples: []rshTSample{rshTLive},
 			want: rshTTextUnconfirmed, left: rshTA,
 		},
+		// Catches a comparison whose record lock outlasted the deadline reported as an unconfirmed exit: the read failed
+		// with the lock wait's error at the deadline, which is a storage failure, not a late reading.
+		"error: with no holder, a comparison read whose record lock outlasts the deadline leaves the stop unfinished with the lock's error": {
+			stored: rshTA, exp: rshTA, class: ownership.Unowned, compare: rshTCall{fail: recStopRowsTPlanted.lockWait, hold: true},
+			want: "could not finish stopping the shim supervisor on :47123 (PID 4101): " +
+				"the wait for the record lock ended before the lock was free: context deadline exceeded",
+			left: rshTA, noSample: true,
+		},
+		// Catches the lock wait's error examined before the caller: the caller ended as the lock wait failed.
+		"error: with no holder, the caller's end as the comparison's record lock outlasts the deadline is the caller's error": {
+			stored: rshTA, exp: rshTA, class: ownership.Unowned, compare: rshTCall{fail: recStopRowsTPlanted.lockWait, hold: true, cancel: true},
+			callerErr: context.Canceled, left: rshTA, noSample: true,
+		},
+		// Catches a comparison read error mapped through the stop's own results: nothing was asked to stop, so an error
+		// of the record store that also matches the ownership refusal is a storage failure, not a refusal.
+		"error: with no holder, a comparison read error that wraps the ownership refusal leaves the stop unfinished with its full text": {
+			stored: rshTA, exp: rshTA, class: ownership.Unowned, compare: rshTCall{fail: recStopRowsTPlanted.readNotOwned},
+			want: "could not finish stopping the shim supervisor on :47123 (PID 4101): " +
+				"process ownership not established: the record lock file belongs to another user",
+			left: rshTA, noSample: true,
+		},
+		// Catches an observation context that has ended taken as the local deadline: the caller was live when the step
+		// was entered and ended while the comparison's observation context was derived from it.
+		"error: with no holder, a caller that ends while the comparison is set up gets its error, not an expired deadline": {
+			stored: rshTA, exp: rshTA, class: ownership.Unowned, endInSetup: true,
+			callerErr: context.Canceled, left: rshTA, noRead: true, noSample: true,
+		},
+		// Catches the deadline judged only after the comparison's error was examined: the read returned in time with
+		// another publication, and the deadline passes while its mirror repair error is examined, so the result is a
+		// replacement, not an unconfirmed exit.
+		"error: with no holder, a replacement returned in time with a slowly examined mirror repair error is a replacement": {
+			stored: rshTBSamePID, exp: rshTA, class: ownership.Unowned,
+			compare: rshTCall{extra: recStopRowsTSlowMirror{pause: rshTReplaceDeadline + rshTPause}},
+			want:    rshTTextReplaced, left: rshTBSamePID, noSample: true,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1158,6 +1251,9 @@ func rshTReplace(t *testing.T) {
 				w.stopErr = map[string]error{"guardian": tt.stopErr}
 				if tt.endedAtEntry {
 					w.endBeforeCall()
+				}
+				if tt.endInSetup {
+					w.caller = &recStopRowsTSetupCaller{Context: w.caller, end: w.endBeforeCall}
 				}
 				exp := tt.exp.record(w.root, "guardian")
 				owner := ownership.Owner{Class: tt.class}
@@ -1225,6 +1321,8 @@ func rshTRelease(t *testing.T) {
 		want           string
 		callerErr      error
 		noProbe        bool
+		// enteredAfter is how long after the observation deadline was set the step is entered, the caller still live.
+		enteredAfter time.Duration
 	}{
 		// Catches a refusal not taken as the release.
 		"success: an in-budget connection refusal establishes the release": {
@@ -1291,6 +1389,15 @@ func rshTRelease(t *testing.T) {
 		"error: the caller's end is checked before the deadline": {
 			pid: 4101, dials: []rshTDial{{answer: rshTRefused, late: true, cancel: true}}, callerErr: context.Canceled,
 		},
+		// Catches a probe dialled without first checking the clock against the deadline: the step is entered at the
+		// deadline, and the probe it must not make would be refused and so report a release.
+		"error: a step entered at the deadline makes no probe": {
+			pid: 4101, dials: []rshTDial{{answer: rshTRefused}}, enteredAfter: rshTReplaceDeadline, want: withPID, noProbe: true,
+		},
+		// Catches the same probe when the deadline passed one poll interval before the step was entered.
+		"error: a step entered after the deadline makes no probe": {
+			pid: 4101, dials: []rshTDial{{answer: rshTRefused}}, enteredAfter: rshTReplaceDeadline + rshTPause, want: withPID, noProbe: true,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1302,6 +1409,9 @@ func rshTRelease(t *testing.T) {
 				}
 				if tt.endedAtEntry {
 					w.endBeforeCall()
+				}
+				if tt.enteredAfter > 0 {
+					time.Sleep(tt.enteredAfter)
 				}
 				ok, reason, err := rshTInvoke(t, func() (string, error) {
 					return launch.RecordedStopAwaitRelease(w.helper(), w.caller, tt.pid, w.deadline)
@@ -1328,6 +1438,7 @@ func rshTRelease(t *testing.T) {
 			})
 		})
 	}
+	recStopRowsTReleaseReturns(t)
 }
 
 // rshTOrphans decides the recorded-orphan pass after a replace-stop: only the worker and proxy records are read and
@@ -1523,6 +1634,238 @@ func rshTFailureTexts(t *testing.T) {
 			if diff := gocmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("StopFailure(%q, %d, %d, %v) (-want +got):\n%s", tt.name, rshTPort, tt.pid, tt.err, diff)
 			}
+		})
+	}
+}
+
+// recStopRowsTPlanted holds the record store failures the stand-ins plant. lockWait is the error of a record lock wait
+// that its context ended at the observation deadline, spelled as the store spells it; the others are storage failures
+// that also match a result of a stop, which no storage failure is.
+var recStopRowsTPlanted = struct {
+	lockWait, readNotOwned, removeNotOwned, removeStillRunning error
+}{
+	lockWait:           fmt.Errorf("the wait for the record lock ended before the lock was free: %w", context.DeadlineExceeded),
+	readNotOwned:       fmt.Errorf("%w: the record lock file belongs to another user", ownership.ErrNotOwned),
+	removeNotOwned:     fmt.Errorf("%w: the record directory belongs to another user", ownership.ErrNotOwned),
+	removeStillRunning: fmt.Errorf("%w: the record was still present after its removal", ownership.ErrStillRunning),
+}
+
+// recStopRowsTSlowMirror is a mirror repair error returned beside a valid record. Examining it takes pause of the
+// bubble's clock every time it is unwrapped, so the clock moves after the read returned and before the step can act on
+// what it read.
+type recStopRowsTSlowMirror struct {
+	pause time.Duration
+}
+
+func (recStopRowsTSlowMirror) Error() string {
+	return "record guardian: the decimal mirror could not be repaired"
+}
+
+func (e recStopRowsTSlowMirror) Unwrap() error {
+	time.Sleep(e.pause)
+	return procinfo.ErrMirrorRepair
+}
+
+// recStopRowsTSetupCaller is a caller's context that is live when the step is entered and ends the first time the step
+// derives a context from it or waits for its end, before the step can make its first call. Its error is not hooked:
+// how often a step asks for it decides nothing.
+type recStopRowsTSetupCaller struct {
+	context.Context
+	end  func()
+	once sync.Once
+}
+
+func (c *recStopRowsTSetupCaller) Deadline() (time.Time, bool) {
+	c.once.Do(c.end)
+	return c.Context.Deadline()
+}
+
+func (c *recStopRowsTSetupCaller) Done() <-chan struct{} {
+	c.once.Do(c.end)
+	return c.Context.Done()
+}
+
+// recStopRowsTSlowError is an error whose examination takes pause of the bubble's clock every time it is unwrapped to
+// err, so the clock moves after the call that returned it and before the step can act on it.
+type recStopRowsTSlowError struct {
+	pause time.Duration
+	err   error
+}
+
+func (e recStopRowsTSlowError) Error() string { return e.err.Error() }
+
+func (e recStopRowsTSlowError) Unwrap() error {
+	time.Sleep(e.pause)
+	return e.err
+}
+
+// recStopRowsTCountedError is an error that counts every time it is unwrapped to err: every errors.Is or errors.As
+// that examines it unwraps it.
+type recStopRowsTCountedError struct {
+	count *atomic.Int32
+	err   error
+}
+
+func (e recStopRowsTCountedError) Error() string { return e.err.Error() }
+
+func (e recStopRowsTCountedError) Unwrap() error {
+	e.count.Add(1)
+	return e.err
+}
+
+// recStopRowsTLagCaller is a caller's context whose end is seen at once through its own Err and Done, and reaches the
+// contexts derived from it only one poll interval of the bubble's clock later. The context package hands such a
+// context's end to its derived contexts through AfterFunc, which this type implements and delays; an ordinary
+// cancellable context would end them in the same call. So when a probe ends it and returns at once, the caller's
+// context has ended and the probe's context has not. Every goroutine it starts is counted in workers, which the row
+// waits for in a cleanup registered before the step is invoked, so the bubble's root outlives them.
+type recStopRowsTLagCaller struct {
+	done    chan struct{}
+	workers *sync.WaitGroup
+	mu      sync.Mutex
+	err     error
+	next    int
+	after   map[int]func()
+}
+
+func (*recStopRowsTLagCaller) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c *recStopRowsTLagCaller) Done() <-chan struct{} { return c.done }
+
+func (c *recStopRowsTLagCaller) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (*recStopRowsTLagCaller) Value(any) any { return nil }
+
+// AfterFunc registers f to run once the context has ended and returns the function that unregisters it.
+func (c *recStopRowsTLagCaller) AfterFunc(f func()) func() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		c.workers.Go(f)
+		return func() bool { return false }
+	}
+	if c.after == nil {
+		c.after = make(map[int]func())
+	}
+	id := c.next
+	c.next++
+	c.after[id] = f
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		_, registered := c.after[id]
+		delete(c.after, id)
+		return registered
+	}
+}
+
+// end cancels the context at once and runs the registered functions one poll interval later.
+func (c *recStopRowsTLagCaller) end() {
+	c.mu.Lock()
+	if c.err != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.err = context.Canceled
+	close(c.done)
+	pending := c.after
+	c.after = nil
+	c.mu.Unlock()
+	c.workers.Go(func() {
+		time.Sleep(rshTPause)
+		for _, f := range pending {
+			f()
+		}
+	})
+}
+
+// recStopRowsTReleaseReturns decides what the release wait does with what a probe returned: a refusal returned before
+// the deadline establishes the release even when examining its error outlasts the deadline, and a caller that had
+// ended by the time a probe returned is answered before the probe's error is examined. The probe of these rows answers
+// the first probe as the row says and refuses any later one; it starts nothing and sends nothing.
+func recStopRowsTReleaseReturns(t *testing.T) {
+	tests := map[string]struct {
+		slowRefusal bool
+		lagCancel   bool
+		want        string
+		callerErr   error
+	}{
+		// Catches a refusal judged against the deadline again after its error was examined: it returned in time, and
+		// the deadline passes only while its error is examined.
+		"success: a refusal returned in time establishes the release, even when examining it outlasts the deadline": {
+			slowRefusal: true,
+		},
+		// Catches the probe's error examined before the caller is checked, and the probe's own context checked in place
+		// of the caller's: the caller ended before the probe returned and its end has not reached the probe's context
+		// yet. The connection returned beside the error is still closed.
+		"error: a caller ended when a probe returns gets its error, with the connection closed and the probe's error unexamined": {
+			lagCancel: true, callerErr: context.Canceled,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := rshTNewWorld(t, rshTReplaceDeadline, rshTPub{}, 0)
+				var lag *recStopRowsTLagCaller
+				if tt.lagCancel {
+					var workers sync.WaitGroup
+					t.Cleanup(workers.Wait)
+					lag = &recStopRowsTLagCaller{done: make(chan struct{}), workers: &workers}
+					w.caller = lag
+				}
+				var dialed, traversals atomic.Int32
+				var conns []*rshTConn
+				h := w.helper()
+				h.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+					w.observe("a connect probe", ctx, true, true)
+					refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+					if !rshTSupervisorEndpoint(network, address) {
+						w.problem("a connect probe went to %s %q, not to the supervisor's endpoint tcp4 127.0.0.1:47123", network, address)
+						return nil, refused
+					}
+					if dialed.Add(1) > 1 {
+						return nil, refused
+					}
+					switch {
+					case tt.slowRefusal:
+						return nil, recStopRowsTSlowError{pause: rshTReplaceDeadline + rshTPause, err: refused}
+					case tt.lagCancel:
+						lag.end()
+						if ctx.Err() != nil {
+							w.problem("the caller's end reached the probe's context before the probe returned, so the row cannot tell the two apart")
+						}
+						conn, peer := net.Pipe()
+						t.Cleanup(func() { _ = peer.Close() })
+						c := &rshTConn{Conn: conn}
+						conns = append(conns, c)
+						return c, recStopRowsTCountedError{count: &traversals, err: refused}
+					}
+					return nil, refused
+				}
+				ok, reason, err := rshTInvoke(t, func() (string, error) {
+					return launch.RecordedStopAwaitRelease(h, w.caller, 4101, w.deadline)
+				})
+				if !ok {
+					return
+				}
+				rshTCheckResult(t, reason, err, tt.want, tt.callerErr)
+				if got := dialed.Load(); got != 1 {
+					t.Errorf("%d probes were made, want exactly 1", got)
+				}
+				if got := traversals.Load(); got != 0 {
+					t.Errorf("the probe's error was examined %d times after the caller had ended, want 0", got)
+				}
+				for i, c := range conns {
+					if !c.closed.Load() {
+						t.Errorf("the connection returned by probe %d was not closed by the time the step returned", i+1)
+					}
+				}
+				w.report()
+			})
 		})
 	}
 }
