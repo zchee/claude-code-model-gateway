@@ -26,8 +26,11 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
 
-// healthLimit bounds the worker's health document the relay reads to add the supervisor's identity, so that a health
-// probe never allocates in proportion to an unbounded worker answer.
+// healthLimit is 1 MiB, inclusive, and serves as two bounds of the health document. It bounds the worker's raw
+// document, which the relay reads under it before anything is removed or added, so that a health probe never allocates
+// in proportion to an unbounded worker answer. It bounds again the document the relay would write when that document
+// carries the supervisor's startup ID, so that the answer stays readable by a health reader that refuses more than
+// 1 MiB. A document without a startup ID is not bounded again and may grow past 1 MiB by the supervisor's members.
 const healthLimit = 1 << 20
 
 // relayAnswer relays the worker's final response (lib/commands.js:2393-2418). The head is written and flushed at once,
@@ -102,12 +105,16 @@ func bodyAllowed(method string, status int) bool {
 
 // relayHealth adds the supervisor's identity to the worker's health document (lib/commands.js:2402-2414): its version,
 // its process identifier and proxyRecovery, assigned as JavaScript assigns properties, so that a member the worker
-// already sent keeps its place. Every other member, compat included, stays as the worker sent it: the supervisor
-// neither adds nor overwrites compat, which belongs to the remote control feature. The worker's status and fields are
-// kept, with the length of the new document. A document that is not a JSON object, or is larger than healthLimit, is
-// answered 502; a worker failure while it is read breaks the client connection. The request context is consulted
-// again after decoding, after the head is committed and immediately before the body is written, and before the
-// normal return, as relayAnswer does.
+// already sent keeps its place. The supervisor alone owns supervisorGeneration: every outer member of that name the
+// worker sent is removed, and, only when the supervisor was given a nonempty startup ID, its own member of that name is
+// appended last, once. Every other member, compat included, keeps its value and the established order of the
+// properties; spelling and whitespace are the encoder's. The supervisor neither adds nor overwrites compat, which
+// belongs to the remote control feature. The worker's status and fields are kept, with the length of the new document.
+// The worker's raw document is read under healthLimit before anything is removed from it; a document that is not a JSON
+// object, a raw document larger than healthLimit, and a written document that carries the startup ID and is larger than
+// healthLimit are answered 502 with no body and none of the worker's fields. A worker failure while the document is
+// read breaks the client connection. The request context is consulted again after decoding, after the head is committed
+// and immediately before the body is written, and before the normal return, as relayAnswer does.
 func (h *handler) relayHealth(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, healthLimit+1))
 	switch {
@@ -139,18 +146,35 @@ func (h *handler) relayHealth(ctx context.Context, w http.ResponseWriter, resp *
 	abortIfDeparted(ctx)
 }
 
-// augmentHealth returns the worker's health document with the supervisor's identity, or false when data is not a JSON
-// object.
+// augmentHealth decodes the worker's health document once and encodes the supervisor's document once. It removes every
+// outer member whose decoded name is supervisorGeneration, unit for unit and whatever its value; a member of that name
+// inside a nested object, or one whose name differs in case or only begins with it, stays. It then assigns the
+// supervisor's three members in their places and, only for a nonempty startup ID, appends supervisorGeneration last
+// with the ID as a JSON string. It returns false when data is not a JSON object, and, for a document that carries the
+// startup ID, when the encoded bytes exceed healthLimit; the document is never truncated. An ID whose own bytes exceed
+// healthLimit fails before its JSON string is built, because JSON never writes a string in fewer bytes than its UTF-8.
 func (h *handler) augmentHealth(data []byte) ([]byte, bool) {
+	if len(h.startupGeneration) > healthLimit {
+		return nil, false
+	}
 	health, err := jsonx.DecodeWire(data)
 	if err != nil || health.Kind != '{' {
 		return nil, false
 	}
+	// DecodeWire keeps one member per name, but the comparison removes every match regardless.
+	reserved := utf16Units("supervisorGeneration")
+	health.Members = slices.DeleteFunc(health.Members, func(m jsonx.Member) bool { return slices.Equal(m.Name, reserved) })
 	setMember(&health, "supervisorVersion", wireString(h.version))
 	setMember(&health, "supervisorPid", jsonx.WireValue{Kind: '0', Number: float64(h.pid)})
 	setMember(&health, "proxyRecovery", jsonx.WireValue{Kind: 't'})
+	if h.startupGeneration != "" {
+		health.Members = append(health.Members, jsonx.Member{Name: reserved, Value: wireString(h.startupGeneration)})
+	}
 	out, err := jsonx.EncodeWire(health)
 	if err != nil {
+		return nil, false
+	}
+	if h.startupGeneration != "" && len(out) > healthLimit {
 		return nil, false
 	}
 	return out, true

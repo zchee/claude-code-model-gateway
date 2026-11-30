@@ -75,9 +75,11 @@ func NewPublic(o PublicOptions) (http.Handler, error) {
 		return nil, errors.New("model-gateway: the supervisor needs a wait between delivery attempts")
 	}
 	// Every lease the underlying source hands over passes through deliverySource first, so that the public listener
-	// knows when an exchange is committed.
+	// knows when an exchange is committed. The drain relay is built from these same options with only its worker
+	// source replaced, so both relays add the same identity, the startup ID included, to the health document.
 	options := relay.Options{
 		Workers: deliverySource{workers: o.Workers}, Lost: o.Lost, Wait: halfCloseAware(o.Wait), Version: o.Version, SupervisorPID: o.SupervisorPID,
+		StartupGeneration: o.StartupGeneration,
 	}
 	ordinary, err := relay.New(options)
 	if err != nil {

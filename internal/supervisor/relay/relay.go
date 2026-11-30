@@ -78,7 +78,11 @@ func New(o Options) (http.Handler, error) {
 	if lost == nil {
 		lost = func(Lost) {}
 	}
-	return &handler{workers: o.Workers, lost: lost, wait: o.Wait, version: o.Version, pid: o.SupervisorPID}, nil
+	// The startup ID is copied here once; the handler only reads it afterwards, for every request alike.
+	return &handler{
+		workers: o.Workers, lost: lost, wait: o.Wait, version: o.Version, pid: o.SupervisorPID,
+		startupGeneration: o.StartupGeneration,
+	}, nil
 }
 
 // OneGeneration marks ctx so that, once a lease was handed over for the request, the request is never offered to another lease.
@@ -113,6 +117,8 @@ type handler struct {
 	wait    func(context.Context, time.Duration) error
 	version string
 	pid     int
+	// startupGeneration is the supervisor's startup ID, independent of the worker lease.
+	startupGeneration string
 }
 
 // ServeHTTP buffers the request body, delivers it to a worker generation and relays the worker's answer. Every
