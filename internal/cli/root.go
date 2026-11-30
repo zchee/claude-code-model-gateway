@@ -34,6 +34,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/paths"
 )
 
 // Process holds the facts about the running process that the commands may need. A nil function stands for a fact
@@ -374,4 +375,17 @@ func causeText(err error, prefix string) string {
 		}
 	}
 	return msg
+}
+
+// lockHost returns the host name that the lifecycle lock's owner record carries. A lookup that fails, or that
+// returns an empty name, is an error: a lock whose host is empty would match another owner's empty host.
+func lockHost(hostname func() (string, error)) (string, error) {
+	panic("not implemented")
+}
+
+// installationRoot returns the root that tells this installation's Node gateway from another installation's: the
+// plugin root when the environment names one, and the gateway home otherwise. The executable, the state directory and
+// the working directory never decide it.
+func installationRoot(lookup func(string) (string, bool), resolver paths.Resolver) (string, error) {
+	panic("not implemented")
 }
