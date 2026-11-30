@@ -161,10 +161,11 @@ func TestNodeGatewayInstallRoot(t *testing.T) {
 		type verdict struct {
 			Class  ownership.Class
 			PID    int
+			Root   string
 			Reason string
 		}
-		want := verdict{ownership.Foreign, holderPID, foreignReason(publicPort, holderPID, n.foreignNamed, n.current)}
-		if diff := gocmp.Diff(want, verdict{owner.Class, owner.PID, owner.Reason}); diff != "" {
+		want := verdict{ownership.Foreign, holderPID, n.foreignNamed, foreignReason(publicPort, holderPID, n.foreignNamed, n.current)}
+		if diff := gocmp.Diff(want, verdict{owner.Class, owner.PID, owner.Root, owner.Reason}); diff != "" {
 			t.Errorf("owner (-want +got):\n%s", diff)
 		}
 	})

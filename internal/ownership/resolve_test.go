@@ -158,6 +158,8 @@ func TestResolveClasses(t *testing.T) {
 		reason string
 		// image is the observed executable path, when the case decides it.
 		image string
+		// cause is the owner's short cause, when the case decides it.
+		cause string
 	}{
 		"success: a recorded supervisor whose fresh sample matches every field is ours": {
 			prepare: recorded(nil),
@@ -379,6 +381,7 @@ func TestResolveClasses(t *testing.T) {
 			},
 			want:   owner{ownership.Unknown, nextPID},
 			reason: unidentifiedReason(publicPort, nextPID),
+			cause:  "unidentified",
 		},
 		"success: an inconclusive first sample is retried once": {
 			prepare: both(recorded(nil), func(t *testing.T, s *resolveSetup) {
@@ -418,6 +421,11 @@ func TestResolveClasses(t *testing.T) {
 			if tt.image != "" {
 				if diff := gocmp.Diff(tt.image, got.Image); diff != "" {
 					t.Errorf("observed image (-want +got):\n%s", diff)
+				}
+			}
+			if tt.cause != "" {
+				if diff := gocmp.Diff(tt.cause, got.Cause); diff != "" {
+					t.Errorf("short cause (-want +got):\n%s", diff)
 				}
 			}
 			if n := s.host.count("signal"); n != 0 {
@@ -476,6 +484,13 @@ func TestResolveBudget(t *testing.T) {
 			},
 			wantPID: holderPID, queries: 2, identities: 1,
 		},
+		"error: an absent listener reported on the retry after the budget ended": {
+			prepare: func(h *fakeHost) {
+				h.listener = []listenerAnswer{listenerState(procinfo.ListenerAmbiguous), listenerState(procinfo.ListenerAbsent)}
+				h.confirmDelay = late
+			},
+			queries: 2, identities: 0,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -495,6 +510,9 @@ func TestResolveBudget(t *testing.T) {
 				if diff := gocmp.Diff(timeoutReason(publicPort, tt.wantPID, budgetMS), got.Reason); diff != "" {
 					t.Errorf("refusal text (-want +got):\n%s", diff)
 				}
+				if diff := gocmp.Diff("timeout", got.Cause); diff != "" {
+					t.Errorf("short cause (-want +got):\n%s", diff)
+				}
 				if tt.queries > 0 {
 					if diff := gocmp.Diff([]int{tt.queries, tt.identities}, []int{h.count("listener"), h.count("identity")}); diff != "" {
 						t.Errorf("listener queries and identity samples (-want +got):\n%s", diff)
@@ -511,9 +529,11 @@ func TestResolveRetriesOnce(t *testing.T) {
 	tests := map[string]struct {
 		unreadable error
 		reason     string
+		// cause is the owner's short cause.
+		cause string
 	}{
-		"error: an identity sample that keeps running out of budget": {unreadable: errProbeTimeout, reason: timeoutReason(publicPort, holderPID, budgetMS)},
-		"error: an identity sample that stays inconclusive":          {unreadable: errInconclusive, reason: unidentifiedReason(publicPort, holderPID)},
+		"error: an identity sample that keeps running out of budget": {unreadable: errProbeTimeout, reason: timeoutReason(publicPort, holderPID, budgetMS), cause: "timeout"},
+		"error: an identity sample that stays inconclusive":          {unreadable: errInconclusive, reason: unidentifiedReason(publicPort, holderPID), cause: "unidentified"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -536,6 +556,9 @@ func TestResolveRetriesOnce(t *testing.T) {
 				if diff := gocmp.Diff(tt.reason, got.Reason); diff != "" {
 					t.Errorf("refusal text (-want +got):\n%s", diff)
 				}
+				if diff := gocmp.Diff(tt.cause, got.Cause); diff != "" {
+					t.Errorf("short cause (-want +got):\n%s", diff)
+				}
 				if diff := gocmp.Diff([]int{2, 2}, []int{h.count("listener"), h.count("identity")}); diff != "" {
 					t.Errorf("listener queries and identity samples (-want +got): two attempts with budget left, no absence check:\n%s", diff)
 				}
@@ -545,7 +568,9 @@ func TestResolveRetriesOnce(t *testing.T) {
 }
 
 // TestResolveRefusalTexts decides that a refusal for an exhausted budget names the budget and the override variable
-// and differs from the refusal for an unrecognized holder, which names neither.
+// and differs from the refusal for an unrecognized holder, which names neither, and that the owner's short cause tells
+// the two apart too: an exhausted budget is a timeout, whether the identity sample or the holder lookup spent it, and
+// an unrecognized holder is unidentified.
 func TestResolveRefusalTexts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := stateRoot(t)
@@ -578,6 +603,27 @@ func TestResolveRefusalTexts(t *testing.T) {
 		}
 		if strings.Contains(unidentified.Reason, "CODEX_GATEWAY_PROBE_TIMEOUT_MS") || strings.Contains(unidentified.Reason, "budget") {
 			t.Errorf("unidentified refusal %q names the probe budget", unidentified.Reason)
+		}
+		if diff := gocmp.Diff([]string{"timeout", "unidentified"}, []string{timedOut.Cause, unidentified.Cause}); diff != "" {
+			t.Errorf("short causes of the exhausted and the unrecognized holder (-want +got):\n%s", diff)
+		}
+		// The holder lookup itself spends the budget: its answer names an unrecognized holder but arrives after the
+		// deadline. Its own context starts now, after the two resolutions above, which advanced no time.
+		spent := newHost(sampleOf(holderPID, procinfo.Image{Path: "/usr/bin/unrecognized", Device: 1, Inode: 3}, "unrecognized", "command"))
+		spent.listener = []listenerAnswer{identified(holderPID)}
+		spent.listenerDelay = budgetMS*time.Millisecond + time.Millisecond
+		spentCtx, cancelSpent := context.WithTimeout(t.Context(), budgetMS*time.Millisecond)
+		defer cancelSpent()
+		lookupSpent, err := resolve(t, authorityOn(root, spent), spentCtx, recordName, publicPort)
+		if err != nil {
+			t.Fatalf("Resolve with a holder lookup that spent the budget: %v", err)
+		}
+		type verdict struct {
+			Class ownership.Class
+			Cause string
+		}
+		if diff := gocmp.Diff(verdict{ownership.Unknown, "timeout"}, verdict{lookupSpent.Class, lookupSpent.Cause}); diff != "" {
+			t.Errorf("owner whose holder lookup spent the budget (-want +got):\n%s\nevents: %s", diff, describe(spent.snapshot()))
 		}
 	})
 }

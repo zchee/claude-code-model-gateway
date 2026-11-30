@@ -287,6 +287,9 @@ func TestStopRefusals(t *testing.T) {
 				h.processes[workerPID].unreadable = errInconclusive
 			},
 		},
+		"error: a sample with the recorded birth and start token but no command line keeps the record": {
+			prepare: live(func(id *procinfo.Identity) { id.Argv = nil }),
+		},
 		"error: a live sample without a start token": {
 			prepare: live(func(id *procinfo.Identity) { id.StartToken = "" }),
 		},
