@@ -88,6 +88,9 @@ type Hooks struct {
 	// forces no preparation and changes no scheduling. The function it is given makes the decision the restart route
 	// makes on this supervisor, commits nothing, and ends with the supervisor's stop.
 	RestartChooser func(choose func(ctx context.Context, body []byte) (workerproc.Launch, error))
+
+	// SupervisorReady exposes the initialized supervisor before serving or launching a worker.
+	SupervisorReady func(*shim)
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -104,5 +107,7 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		serveEnded: hooks.ServeEnded,
 		joining:    hooks.Joining,
 		drainClaim: hooks.DrainClaim,
+
+		supervisorReady: hooks.SupervisorReady,
 	})
 }

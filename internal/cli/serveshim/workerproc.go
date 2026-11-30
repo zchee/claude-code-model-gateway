@@ -147,6 +147,30 @@ type shim struct {
 	losses []error
 	// stopRequests wakes Run once a control stop has won the shutdown decision; it holds at most one wake.
 	stopRequests chan struct{}
+
+	// startSeq counts the tickets given to scheduled starts, and pendingStart is the ticket of the newest pending
+	// start, zero for none; pendingImmediate reports that the pending start runs without the crash pause. ending is the
+	// worker whose exit was observed and whose cleanup has not finished, and launchAction the drain action claimed for
+	// a launch in progress. lastRequested is the barrier of the newest request record. All of them are guarded by mu.
+	startSeq         uint64
+	pendingStart     uint64
+	pendingImmediate bool
+	ending           *workerProc
+	launchAction     *restartAction
+	lastRequested    chan struct{}
+
+	// restartSlot, of capacity one, serializes the acceptance of restart requests; it is not guarded by mu.
+	restartSlot chan struct{}
+}
+
+// restartAction is the one accepted drain of a worker generation; a later restart never renews or cancels it.
+type restartAction struct {
+	// requested is closed once the request record that claimed this action was journaled.
+	requested chan struct{}
+	// deadline is the drain's single timer, armed at most once by the drain transaction.
+	deadline *time.Timer
+	// expired is set under the shim's mu by the one expiry that claimed it.
+	expired bool
 }
 
 type workerProc struct {
@@ -213,6 +237,11 @@ type workerProc struct {
 	evidenceErr error
 	// record is the worker's pid record as a publication last committed it, or nil; guarded by the shim's publishMu.
 	record *procinfo.Record
+
+	// restart is the drain action an accepted restart claimed for this worker generation, or nil, and lastRequested
+	// the barrier of the newest request record that concerns this worker; both are guarded by the shim's mu.
+	restart       *restartAction
+	lastRequested chan struct{}
 }
 
 // workerEvidence returns w's identity evidence, the image of the launch it runs and the kernel's birth time and start
@@ -851,6 +880,16 @@ func (s *shim) startWorker() {
 	s.tasks.Go(func() { s.awaitExit(w) })
 	s.mu.Unlock()
 	recordStart()
+}
+
+// startWorkerTicket starts a worker only if ticket still owns the pending start.
+func (s *shim) startWorkerTicket(ticket uint64) {
+	panic("not implemented")
+}
+
+// restart commits the requested launch and journals the action accepted for the worker slot.
+func (s *shim) restart(ctx context.Context, body []byte) error {
+	panic("not implemented")
 }
 
 func (s *shim) isStopped() bool {
@@ -1581,6 +1620,9 @@ type testHooks struct {
 	// forces no preparation and changes no scheduling. The function it is given makes the decision the restart route
 	// makes on this supervisor, commits nothing, and ends with the supervisor's stop.
 	restartChooser func(choose func(ctx context.Context, body []byte) (workerproc.Launch, error))
+
+	// supervisorReady exposes the initialized supervisor before serving or launching a worker.
+	supervisorReady func(*shim)
 }
 
 // hooksKey is the private context key of a testHooks value.
