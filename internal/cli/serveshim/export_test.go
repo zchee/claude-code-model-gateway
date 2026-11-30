@@ -16,7 +16,11 @@
 
 package serveshim
 
-import "context"
+import (
+	"context"
+
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+)
 
 // Hooks are the points at which a test holds or observes a supervisor that Run starts with the context WithHooks
 // returns. A nil function does nothing.
@@ -76,6 +80,14 @@ type Hooks struct {
 	// before the supervisor takes its lock to decide whether that worker takes the drain; it decides only once it
 	// returns.
 	DrainClaim func(pid int)
+	// LaunchCheck runs in each start of a worker under the start fence, after the stop-marker check and before the
+	// final inspection of the executable to be launched and the admission of the start; both happen only once it
+	// returns.
+	LaunchCheck func()
+	// RestartChooser runs once, outside every lock, with the supervisor's own restart decision; it does not block,
+	// forces no preparation and changes no scheduling. The function it is given makes the decision the restart route
+	// makes on this supervisor, commits nothing, and ends with the supervisor's stop.
+	RestartChooser func(choose func(ctx context.Context, body []byte) (workerproc.Launch, error))
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -88,6 +100,7 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		livenessClosing: hooks.LivenessClosing,
 		waiting:         hooks.Waiting, selected: hooks.Selected, stopAnswered: hooks.StopAnswered, awaitingAnswer: hooks.AwaitingAnswer,
 		escalating: hooks.Escalating, reportExpiring: hooks.ReportExpiring,
+		launchCheck: hooks.LaunchCheck, restartChooser: hooks.RestartChooser,
 		serveEnded: hooks.ServeEnded,
 		joining:    hooks.Joining,
 		drainClaim: hooks.DrainClaim,

@@ -1374,6 +1374,14 @@ type testHooks struct {
 	// drainClaim runs in the pre-step of an authenticated public drain, with the pid of the lease's worker, before the
 	// supervisor takes its lock to decide whether that worker takes the drain; it decides only once it returns.
 	drainClaim func(pid int)
+	// launchCheck runs in each start of a worker under the start fence, after the stop-marker check and before the
+	// final inspection of the executable to be launched and the admission of the start; both happen only once it
+	// returns.
+	launchCheck func()
+	// restartChooser runs once, outside every lock, with the supervisor's own restart decision; it does not block,
+	// forces no preparation and changes no scheduling. The function it is given makes the decision the restart route
+	// makes on this supervisor, commits nothing, and ends with the supervisor's stop.
+	restartChooser func(choose func(ctx context.Context, body []byte) (workerproc.Launch, error))
 }
 
 // hooksKey is the private context key of a testHooks value.
