@@ -325,9 +325,13 @@ func (p pairFixTEvidenceUnavailable) Identity(ctx context.Context, pid int) (pro
 }
 
 func realAuthority(root string, s *signals, legacy func([]string) (string, string, bool)) ownership.Authority {
+	// The fixture's probe supplies both the evidence and the budget, so a busy venue gets its longer budget for
+	// every resolution, lock wait and observation, not only inside the probe's own queries.
+	p := probe()
 	return ownership.Authority{
 		Records:   ownership.Store{Root: root},
-		Processes: fixtureProbe{probe()},
+		Processes: fixtureProbe{p},
+		Probe:     &p,
 		Signal:    s.deliver,
 		Wait:      timerWait,
 		Legacy:    legacy,

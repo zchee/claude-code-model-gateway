@@ -103,7 +103,7 @@ func TestOwnerRecordRendered(t *testing.T) {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(time.Hour)
-			r := &resolver{a: Authority{Records: store}, ctx: t.Context(), name: handleTRenderName, port: handleTRenderPort, deadline: deadline, budget: time.Until(deadline)}
+			r := &resolver{a: Authority{Records: store}, caller: t.Context(), ctx: t.Context(), name: handleTRenderName, port: handleTRenderPort, deadline: deadline, budget: time.Until(deadline)}
 			f := r.classify(handleTRenderSample())
 			if tt.replaced != "" {
 				if err := store.Publish(handleTRenderName, handleTRenderRecord(root, tt.replaced, handleTRenderToken)); err != nil {
