@@ -47,7 +47,6 @@ func TestRunStubs(t *testing.T) {
 		"error: setup":          {command: "setup"},
 		"error: login":          {command: "login"},
 		"error: start":          {command: "start"},
-		"error: stop":           {command: "stop"},
 		"error: ensure":         {command: "ensure"},
 		"error: recover":        {command: "recover"},
 		"error: readiness-gate": {command: "readiness-gate"},
