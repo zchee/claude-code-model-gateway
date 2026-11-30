@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -71,6 +72,12 @@ enum {
   OP_ANNOUNCE = 12,
   OP_PRINTED = 13,
   OP_RECEIVED = 14,
+  OP_WORKER_TERM = 15,
+  OP_WORKER_REFUSED = 16,
+  OP_WORKER_RETIRED = 17,
+  OP_WORKER_EXIT = 18,
+  OP_WORKER_EXITING = 19,
+  OP_WORKER_DENIED = 20,
 };
 
 #define FRAME_HEADER   10
@@ -83,6 +90,16 @@ enum {
 #define REPORT_RECORD  34
 #define DETACHED_ADMIT 17
 
+// The worker family. One staged image answers "version" and "serve-worker"; the tickets file beside it holds a bank
+// of one-use tickets for each, and the CHALLENGE names the ticket the controller expects by its index in the bank.
+#define MAX_BANK             16
+#define TICKETS_FIXED        2
+#define WORKER_ADMIT         (1 + SECRET_LEN + 2 + 2 * SECRET_LEN)
+#define WORKER_EVENT         (SECRET_LEN + 4 + 8)
+#define WORKER_EXIT          (3 * SECRET_LEN + 1)
+#define MODE_EXIT_AFTER_TERM 1
+#define MODE_STAY_AFTER_TERM 2
+
 static const char job_hex[] = FIXTURE_JOB;
 
 // Role lifetimes, measured from image entry (or from the fork for the grandchild). The protocol uses the whole
@@ -93,6 +110,8 @@ static const char job_hex[] = FIXTURE_JOB;
 #define LONG_LIFETIME_S      20
 #define SHORT_LIFETIME_NS    (SHORT_LIFETIME_S * NS_PER_SEC)
 #define LONG_LIFETIME_NS     (LONG_LIFETIME_S * NS_PER_SEC)
+#define WORKER_LIFETIME_S    60
+#define WORKER_LIFETIME_NS   (WORKER_LIFETIME_S * NS_PER_SEC)
 #define STANDIN_PROTOCOL_NS  (12 * NS_PER_SEC)
 #define STANDIN_REAP_NS      (INT64_C(14500) * NS_PER_MS)
 #define PAUSE_NS             (5 * NS_PER_MS)
@@ -108,6 +127,12 @@ struct fixture {
   int64_t entry;
   int sock;
   int lifeline;  // Read end held by the grandchild; end-of-file means the stand-in wants it gone.
+  int liveness;  // A worker's liveness slot while it waits for admission; end-of-file means the supervisor left.
+  int indexed;   // A worker-family launch: the CHALLENGE names a ticket of bank by its index.
+  uint64_t tickets_dev;  // The worker family's tickets file, by the identity the basename names.
+  uint64_t tickets_ino;
+  uint8_t bank_count;
+  uint8_t bank[MAX_BANK][SECRET_LEN];
   char exe[PATH_MAX];
 };
 
@@ -220,8 +245,9 @@ static int arm_alarm(const struct itimerval *timer) {
   return sigprocmask(SIG_UNBLOCK, &alarm_only, NULL);
 }
 
-// Shortens the running alarm so that it expires lifetime seconds after start.
-static void tighten_alarm(int64_t start, int lifetime) {
+// Sets the running alarm to expire lifetime seconds after start. The roles that run less than the initial fail-safe
+// shorten it; the worker extends it once, measured from the same entry, as soon as its invocation is identified.
+static void alarm_from_entry(int64_t start, int lifetime) {
   int64_t left = start + (int64_t)lifetime * NS_PER_SEC - monotonic_ns();
   struct itimerval timer;
   if (left <= 0) {
@@ -347,8 +373,27 @@ static int parse_hex_field(const char **cursor, uint8_t *out, char *text) {
   return 0;
 }
 
+// Parses a canonical unsigned decimal that fits in 64 bits; returns the end of the digits or NULL.
+static const char *parse_u64(const char *p, uint64_t *out) {
+  uint64_t value = 0;
+  if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) {
+    return NULL;
+  }
+  while (*p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (value > (UINT64_MAX - digit) / 10) {
+      return NULL;
+    }
+    value = value * 10 + digit;
+    p++;
+  }
+  *out = value;
+  return p;
+}
+
 // The basename grammar is mgwf1.<role>.<controller-pid>.<id>.<cap>[.<gcap>]; only a stand-in may carry gcap and the
-// grandchild role is never accepted at image entry.
+// grandchild role is never accepted at image entry. The worker family carries no capability in its name:
+// mgwf1.w.<controller-pid>.<id>.<tickets-dev>.<tickets-ino> names the tickets file beside the image by its identity.
 static int parse_locator(struct fixture *f) {
   const char *base;
   const char *p;
@@ -366,6 +411,7 @@ static int parse_locator(struct fixture *f) {
     case 's':
     case 'v':
     case 'h':
+    case 'w':
       f->role = *p;
       break;
     default:
@@ -381,6 +427,14 @@ static int parse_locator(struct fixture *f) {
   }
   if (parse_hex_field(&p, id_bytes, f->id) != 0 || *p++ != '.') {
     return -1;
+  }
+  if (f->role == 'w') {
+    p = parse_u64(p, &f->tickets_dev);
+    if (p == NULL || *p++ != '.') {
+      return -1;
+    }
+    p = parse_u64(p, &f->tickets_ino);
+    return p != NULL && *p == '\0' ? 0 : -1;
   }
   if (parse_hex_field(&p, f->cap, NULL) != 0) {
     return -1;
@@ -408,9 +462,66 @@ static int poll_timeout(int64_t deadline) {
   return left > INT_MAX ? INT_MAX : (int)left;
 }
 
-// Waits until fd is ready for events. The grandchild's lifeline ends it without a signal.
+// TERM is observed by its handler alone, which records it and wakes the worker's event loop through the self-pipe.
+static volatile sig_atomic_t term_seen = 0;
+
+// Set once the end of liveness was seen while a handled TERM took precedence; liveness is not polled after that.
+static int liveness_over = 0;
+
+// Reads the liveness slot once poll found it ready; as its only reader the worker cannot block here. Returns 1 at
+// its end. A byte on it carries no message and is discarded. The end is only an observation; the caller decides.
+static int liveness_ended(int fd) {
+  uint8_t sink[64];
+  ssize_t n = read(fd, sink, sizeof sink);
+  if (n == 0) {
+    return 1;
+  }
+  if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+    finish(EXIT_OBSERVATION);
+  }
+  return 0;
+}
+
+// Acts on an observed end of liveness. The flag is read again here, at the decision: a TERM the handler already
+// handled wins, whether it arrived in this wakeup or an earlier one, and the worker goes on to acknowledge it
+// without watching liveness again. Otherwise the supervisor left first, a clean exit with nothing more reported.
+static void decide_liveness_end(void) {
+  if (term_seen) {
+    liveness_over = 1;
+    return;
+  }
+  _exit(0);
+}
+
+// Polls liveness without waiting, retrying an interrupted poll, and returns 1 once its end was seen.
+static int liveness_gone(int fd) {
+  struct pollfd pfd;
+  if (liveness_over) {
+    return 1;
+  }
+  for (;;) {
+    int n;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    n = poll(&pfd, 1, 0);
+    if (n > 0) {
+      return liveness_ended(fd);
+    }
+    if (n == 0) {
+      return 0;
+    }
+    if (errno != EINTR) {
+      finish(EXIT_OBSERVATION);
+    }
+  }
+}
+
+// Waits until fd is ready for events. The grandchild's lifeline ends it without a signal; the end of a worker's
+// liveness, watched while it waits for admission, ends it cleanly.
 static void await_ready(const struct fixture *f, int fd, short events, int64_t deadline) {
   for (;;) {
+    int watched = f->lifeline >= 0 ? f->lifeline : (liveness_over ? -1 : f->liveness);
     struct pollfd fds[2];
     nfds_t count = 1;
     int timeout = poll_timeout(deadline);
@@ -421,8 +532,8 @@ static void await_ready(const struct fixture *f, int fd, short events, int64_t d
     fds[0].fd = fd;
     fds[0].events = events;
     fds[0].revents = 0;
-    if (f->lifeline >= 0) {
-      fds[1].fd = f->lifeline;
+    if (watched >= 0) {
+      fds[1].fd = watched;
       fds[1].events = POLLIN;
       fds[1].revents = 0;
       count = 2;
@@ -438,7 +549,12 @@ static void await_ready(const struct fixture *f, int fd, short events, int64_t d
       continue;  // The next iteration decides whether the deadline passed.
     }
     if (count == 2 && fds[1].revents != 0) {
-      _exit(EXIT_OBSERVATION);
+      if (f->lifeline >= 0) {
+        _exit(EXIT_OBSERVATION);
+      }
+      if (liveness_ended(f->liveness)) {
+        decide_liveness_end();
+      }
     }
     if (fds[0].revents & POLLNVAL) {
       finish(EXIT_OBSERVATION);
@@ -623,23 +739,33 @@ static void connect_controller(struct fixture *f, int64_t deadline) {
   }
 }
 
-// Authenticates over the control connection and receives ADMIT into admission, whose capacity is the detached
-// role's admission payload for that role and zero for the others.
+// Authenticates over the control connection and receives ADMIT into admission, whose capacity is the role's
+// admission payload: the detached role and the worker receive one, the others none. A worker-family launch reads
+// the ticket index the CHALLENGE names before its nonce and presents that ticket of its bank instead of cap; an
+// index beyond the bank ends it with no AUTH.
 static void handshake(struct fixture *f, const uint8_t *cap, uint8_t *admission, size_t capacity, int64_t deadline) {
-  uint8_t challenge[SECRET_LEN];
+  uint8_t challenge[1 + SECRET_LEN];
   uint8_t auth[3 * SECRET_LEN + 4];
   uint8_t tag[SECRET_LEN];
+  size_t prefix = f->indexed ? 1 : 0;
+  size_t admit = f->role == 'd' ? DETACHED_ADMIT : f->role == 'w' ? WORKER_ADMIT : 0;
   if (decode_hex(job_hex, strlen(job_hex), tag) != 0) {
     finish(EXIT_UNADMITTED);
   }
   connect_controller(f, deadline);
-  expect_frame(f, OP_CHALLENGE, challenge, sizeof challenge, sizeof challenge, deadline);
-  memcpy(auth, challenge, SECRET_LEN);
+  expect_frame(f, OP_CHALLENGE, challenge, sizeof challenge, prefix + SECRET_LEN, deadline);
+  if (f->indexed) {
+    if (challenge[0] >= f->bank_count) {
+      finish(EXIT_PROTOCOL);
+    }
+    cap = f->bank[challenge[0]];
+  }
+  memcpy(auth, challenge + prefix, SECRET_LEN);
   memcpy(auth + SECRET_LEN, cap, SECRET_LEN);
   put_u32(auth + 2 * SECRET_LEN, (uint32_t)getpid());
   memcpy(auth + 2 * SECRET_LEN + 4, tag, SECRET_LEN);
   send_frame(f, OP_AUTH, auth, sizeof auth, deadline);
-  expect_frame(f, OP_ADMIT, admission, capacity, f->role == 'd' ? DETACHED_ADMIT : 0, deadline);
+  expect_frame(f, OP_ADMIT, admission, capacity, admit, deadline);
 }
 
 static void encode_slot_mode(struct slot *s, const struct stat *st, int flags) {
@@ -1108,6 +1234,1204 @@ static int run_hang(struct fixture *f) {
   _exit(EXIT_PROTOCOL);
 }
 
+static uint64_t device_of(const struct stat *st) {
+#if defined(__APPLE__)
+  return (uint64_t)(uint32_t)st->st_dev;  // Darwin's dev_t is signed; the controller names its bit pattern.
+#else
+  return (uint64_t)st->st_dev;
+#endif
+}
+
+// Loads the bank of the invoked role from the tickets file beside the executed image, before the controller is
+// contacted. The file is opened relative to the image's directory without following a link, and its descriptor must
+// be this user's read-only, single-link regular file with the identity the basename names and the length its two
+// counts give before any byte of it is used. A role with an empty bank has nothing that admits it. Every failure
+// exits 64 without a connection.
+static void load_tickets(struct fixture *f, int for_worker) {
+  char dir[PATH_MAX];
+  char *slash;
+  struct stat st;
+  uint8_t data[TICKETS_FIXED + 2 * MAX_BANK * SECRET_LEN + 1];
+  size_t got = 0;
+  size_t versions;
+  size_t workers;
+  size_t count;
+  int dfd;
+  int fd;
+  memcpy(dir, f->exe, sizeof dir);
+  slash = strrchr(dir, '/');
+  if (slash == NULL || slash == dir) {
+    _exit(EXIT_UNADMITTED);
+  }
+  *slash = '\0';
+  dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dfd < 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  if (fstat(dfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) != 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  fd = openat(dfd, "tickets", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0 || close(dfd) != 0 || fstat(fd, &st) != 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 07777) != 0400 || st.st_nlink != 1 ||
+      device_of(&st) != f->tickets_dev || (uint64_t)st.st_ino != f->tickets_ino || st.st_size < TICKETS_FIXED ||
+      st.st_size >= (off_t)sizeof data) {
+    _exit(EXIT_UNADMITTED);
+  }
+  for (;;) {
+    ssize_t n = read(fd, data + got, sizeof data - got);
+    if (n > 0) {
+      got += (size_t)n;
+      if (got == sizeof data) {
+        break;
+      }
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      _exit(EXIT_UNADMITTED);
+    }
+  }
+  if (close(fd) != 0 || (off_t)got != st.st_size) {
+    _exit(EXIT_UNADMITTED);
+  }
+  versions = data[0];
+  workers = data[1];
+  if (versions > MAX_BANK || workers > MAX_BANK || versions + workers == 0 ||
+      got != TICKETS_FIXED + (versions + workers) * SECRET_LEN) {
+    _exit(EXIT_UNADMITTED);
+  }
+  count = for_worker ? workers : versions;
+  if (count == 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  memcpy(f->bank, data + TICKETS_FIXED + (for_worker ? versions * SECRET_LEN : 0), count * SECRET_LEN);
+  f->bank_count = (uint8_t)count;
+  memset(data, 0, sizeof data);
+}
+
+// The worker's inherited slots, in the order they are checked, and its refusal reasons, which are wire values.
+enum { SLOT_REPORT = 3, SLOT_LIVENESS = 4, SLOT_LISTENER = 5, SLOT_DRAIN = 6, SLOTS = 4 };
+enum {
+  REFUSED_ENVIRONMENT = 1,
+  REFUSED_REPORT = 2,  // REFUSED_REPORT + i is the reason of slot SLOT_REPORT + i.
+  REFUSED_ALIAS = 6,
+  REFUSED_IDENTITY = 7,
+};
+
+// What the worker found in its handoff before it opened anything: the settings, the state of each slot, and the
+// first defect by precedence, or zero.
+struct handoff {
+  char generation_text[2 * SECRET_LEN + 1];
+  uint8_t generation[SECRET_LEN];
+  uint16_t port;
+  int present[SLOTS];
+  int flags[SLOTS];
+  struct stat st[SLOTS];
+  int reason;
+};
+
+// Finds the entry name=value; returns 1 with *value set, 0 when it is absent and -1 when it is repeated.
+static int env_single(const char *name, const char **value) {
+  size_t len = strlen(name);
+  int found = 0;
+  for (char **e = environ; *e != NULL; e++) {
+    if (strncmp(*e, name, len) == 0 && (*e)[len] == '=') {
+      if (found) {
+        return -1;
+      }
+      found = 1;
+      *value = *e + len + 1;
+    }
+  }
+  return found;
+}
+
+// Parses the canonical decimal of a port, 1 to 65535.
+static int parse_port(const char *text, uint16_t *port) {
+  uint32_t value = 0;
+  size_t len = strlen(text);
+  if (len == 0 || len > 5 || text[0] == '0') {
+    return -1;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (text[i] < '0' || text[i] > '9') {
+      return -1;
+    }
+    value = value * 10 + (uint32_t)(text[i] - '0');
+  }
+  if (value > 65535) {
+    return -1;
+  }
+  *port = (uint16_t)value;
+  return 0;
+}
+
+// The shim's spawn profile: one occurrence of each handoff setting with its exact value, an explicit test sandbox,
+// usage reporting disabled, and neither a fixture channel nor the image key.
+static int check_environment(struct handoff *h) {
+  static const char *const exact[][2] = {
+      {"MODEL_GATEWAY_CONTROL_FDS",        "3,4"},
+      {"MODEL_GATEWAY_WORKER_LISTENER_FD", "5"  },
+      {"MODEL_GATEWAY_WORKER_DRAIN_FD",    "6"  },
+      {"CODEX_GATEWAY_USAGE_ENDPOINT",     "0"  },
+  };
+  const char *value = NULL;
+  for (size_t i = 0; i < sizeof exact / sizeof exact[0]; i++) {
+    if (env_single(exact[i][0], &value) != 1 || strcmp(value, exact[i][1]) != 0) {
+      return -1;
+    }
+  }
+  if (env_single("MODEL_GATEWAY_TEST_SANDBOX", &value) != 1 || env_single("NODE_CHANNEL_FD", &value) != 0 ||
+      env_single("MODEL_GATEWAY_TEST_NATIVE_IMAGE", &value) != 0) {
+    return -1;
+  }
+  if (env_single("CODEX_GATEWAY_WORKER_PORT", &value) != 1 || parse_port(value, &h->port) != 0) {
+    return -1;
+  }
+  if (env_single("MODEL_GATEWAY_WORKER_GENERATION", &value) != 1 ||
+      decode_hex(value, strlen(value), h->generation) != 0) {
+    return -1;
+  }
+  memcpy(h->generation_text, value, 2 * SECRET_LEN);
+  h->generation_text[2 * SECRET_LEN] = '\0';
+  return 0;
+}
+
+static int socket_type(int fd) {
+  int type = 0;
+  socklen_t len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || len != sizeof type) {
+    return -1;
+  }
+  return type;
+}
+
+// The listener slot: an IPv4 stream socket bound to exactly 127.0.0.1 and the setting's port, with no peer, that
+// listens. Both systems are asked without taking a connection from the queue or changing the socket's flags, so a
+// refused handoff leaves every queued connection where it was. Linux answers SO_ACCEPTCONN and SO_PROTOCOL, TCP or
+// MPTCP. XNU's getsockopt has no SO_ACCEPTCONN case, so on Darwin the socket's own options and protocol are read
+// through proc_pidfdinfo, which copies so_options, where listen() sets SO_ACCEPTCONN, and the protocol, TCP.
+static int listener_usable(const struct handoff *h) {
+  int fd = SLOT_LISTENER;
+  struct sockaddr_storage addr;
+  const struct sockaddr_in *in = (const struct sockaddr_in *)&addr;
+  const uint8_t *ip;
+  const uint8_t *port;
+  socklen_t len = sizeof addr;
+  if (!S_ISSOCK(h->st[2].st_mode) || (h->flags[2] & O_ACCMODE) != O_RDWR || socket_type(fd) != SOCK_STREAM) {
+    return 0;
+  }
+  memset(&addr, 0, sizeof addr);
+  if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0 || addr.ss_family != AF_INET ||
+      len < (socklen_t)sizeof(struct sockaddr_in)) {
+    return 0;
+  }
+  ip = (const uint8_t *)&in->sin_addr;
+  port = (const uint8_t *)&in->sin_port;
+  if (ip[0] != 127 || ip[1] != 0 || ip[2] != 0 || ip[3] != 1 || (uint16_t)((port[0] << 8) | port[1]) != h->port) {
+    return 0;
+  }
+  len = sizeof addr;
+  if (getpeername(fd, (struct sockaddr *)&addr, &len) == 0 || errno != ENOTCONN) {
+    return 0;
+  }
+#if defined(__linux__)
+  #ifndef IPPROTO_MPTCP
+    #define IPPROTO_MPTCP 262
+  #endif
+  {
+    int accepting = 0;
+    int protocol = 0;
+    len = sizeof accepting;
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &len) != 0 || len != sizeof accepting || accepting != 1) {
+      return 0;
+    }
+    len = sizeof protocol;
+    if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) != 0 || len != sizeof protocol ||
+        (protocol != IPPROTO_TCP && protocol != IPPROTO_MPTCP)) {
+      return 0;
+    }
+  }
+#else
+  {
+    struct socket_fdinfo info;
+    int n;
+    do {
+      memset(&info, 0, sizeof info);
+      n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, (int)sizeof info);
+    } while (n <= 0 && errno == EINTR);
+    if (n != (int)sizeof info || (info.psi.soi_options & SO_ACCEPTCONN) == 0 || info.psi.soi_protocol != IPPROTO_TCP) {
+      return 0;
+    }
+  }
+#endif
+  return 1;
+}
+
+// The drain slot: a connected local stream socket whose supervisor end is still open. This is stricter than the
+// real worker, which also accepts a channel whose parent already ended.
+static int drain_usable(const struct handoff *h) {
+  int fd = SLOT_DRAIN;
+  struct sockaddr_storage addr;
+  struct pollfd pfd;
+  socklen_t len = sizeof addr;
+  if (!S_ISSOCK(h->st[3].st_mode) || (h->flags[3] & O_ACCMODE) != O_RDWR || socket_type(fd) != SOCK_STREAM) {
+    return 0;
+  }
+  memset(&addr, 0, sizeof addr);
+  if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0 || addr.ss_family != AF_UNIX) {
+    return 0;
+  }
+  len = sizeof addr;
+  if (getpeername(fd, (struct sockaddr *)&addr, &len) != 0) {
+    return 0;
+  }
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  if (poll(&pfd, 1, 0) < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+    return 0;
+  }
+  if (pfd.revents & POLLIN) {
+    uint8_t byte;
+    ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// Inspects the inherited handoff before the worker opens anything, so that nothing it creates can stand in for a
+// missing slot, and records the first defect by precedence: the environment, a missing slot, one file in two
+// slots, then each slot's own role in order. The admitted identity is compared after admission. The slots are only
+// stated and queried here: nothing is read from them, no connection is taken and no flag is changed.
+static void inspect_handoff(struct handoff *h) {
+  memset(h, 0, sizeof *h);
+  for (int i = 0; i < SLOTS; i++) {
+    h->flags[i] = fcntl(SLOT_REPORT + i, F_GETFL);
+    h->present[i] = h->flags[i] >= 0 && fstat(SLOT_REPORT + i, &h->st[i]) == 0;
+  }
+  if (check_environment(h) != 0) {
+    h->reason = REFUSED_ENVIRONMENT;
+    return;
+  }
+  for (int i = 0; i < SLOTS; i++) {
+    if (!h->present[i]) {
+      h->reason = REFUSED_REPORT + i;
+      return;
+    }
+  }
+  // One identity in two slots is an alias. Some systems give sockets inode zero instead of an identity, and that
+  // is not one.
+  for (int i = 0; i < SLOTS; i++) {
+    for (int j = i + 1; j < SLOTS; j++) {
+      if (h->st[i].st_ino != 0 && h->st[i].st_ino == h->st[j].st_ino && h->st[i].st_dev == h->st[j].st_dev) {
+        h->reason = REFUSED_ALIAS;
+        return;
+      }
+    }
+  }
+  if (!S_ISFIFO(h->st[0].st_mode) || (h->flags[0] & O_ACCMODE) != O_WRONLY) {
+    h->reason = REFUSED_REPORT;
+  } else if (!S_ISFIFO(h->st[1].st_mode) || (h->flags[1] & O_ACCMODE) != O_RDONLY) {
+    h->reason = REFUSED_REPORT + 1;
+  } else if (!listener_usable(h)) {
+    h->reason = REFUSED_REPORT + 2;
+  } else if (!drain_usable(h)) {
+    h->reason = REFUSED_REPORT + 3;
+  }
+}
+
+static size_t append_text(char *out, size_t at, const char *text) {
+  size_t len = strlen(text);
+  memcpy(out + at, text, len);
+  return at + len;
+}
+
+static size_t append_decimal(char *out, size_t at, uint32_t value) {
+  char digits[10];
+  size_t n = 0;
+  do {
+    digits[n++] = (char)('0' + value % 10);
+    value /= 10;
+  } while (value != 0);
+  while (n > 0) {
+    out[at++] = digits[--n];
+  }
+  return at;
+}
+
+// One drain channel message, {"type":"<kind>","generation":"<G>"} and a line feed.
+static size_t drain_line(char *out, const char *kind, const char *generation) {
+  size_t n = append_text(out, 0, "{\"type\":\"");
+  n = append_text(out, n, kind);
+  n = append_text(out, n, "\",\"generation\":\"");
+  n = append_text(out, n, generation);
+  return append_text(out, n, "\"}\n");
+}
+
+static int same_secret(const uint8_t *a, const uint8_t *b, size_t len) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < len; i++) {
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+// The TERM handler sets term_seen and writes one wakeup byte; it touches nothing else, and a full pipe already holds
+// a wakeup. The pipe stays open until the process exits.
+static int term_pipe[2] = {-1, -1};
+
+static void observe_term(int signo) {
+  static const uint8_t wake = 1;
+  int saved = errno;
+  ssize_t n;
+  (void)signo;
+  term_seen = 1;
+  n = write(term_pipe[1], &wake, 1);
+  (void)n;
+  errno = saved;
+}
+
+static int set_nonblocking(int fd) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return -1;
+  }
+  return fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+// TERM is blocked while the self-pipe and the handler are set up and unblocked after, so one that arrives in that
+// window is held and then handled, never taken by the handler before its pipe exists. This says nothing about a TERM
+// sent before this function runs: that one meets the disposition the worker inherited.
+static void install_term_handler(void) {
+  struct sigaction action;
+  sigset_t term_only;
+  if (sigemptyset(&term_only) != 0 || sigaddset(&term_only, SIGTERM) != 0 ||
+      sigprocmask(SIG_BLOCK, &term_only, NULL) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  if (pipe(term_pipe) != 0 || set_nonblocking(term_pipe[0]) != 0 || set_nonblocking(term_pipe[1]) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  memset(&action, 0, sizeof action);
+  action.sa_handler = observe_term;
+  if (sigemptyset(&action.sa_mask) != 0 || sigaction(SIGTERM, &action, NULL) != 0 ||
+      sigprocmask(SIG_UNBLOCK, &term_only, NULL) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+}
+
+// The fixture's HTTP limits and timing. A client gets one request and its answer; after the answer the worker shuts
+// down its sending side and discards what the client still sends, so an unread request never turns into a reset
+// before the client read the answer.
+#define MAX_CLIENTS   4
+#define HEAD_LIMIT    8192
+#define BODY_LIMIT    4096
+#define ANSWER_LIMIT  256
+#define LINE_LIMIT    256
+#define CLIENT_NS     (10 * NS_PER_SEC)
+#define LINGER_NS     (2 * NS_PER_SEC)
+#define RETIREMENT_NS (5 * NS_PER_SEC)
+
+enum { CLIENT_FREE, CLIENT_READING, CLIENT_WRITING, CLIENT_LINGERING };
+enum { NOTICE_NONE, NOTICE_SENDING, NOTICE_AWAITING, NOTICE_RETIRED };
+
+struct span {
+  const char *p;
+  size_t len;
+};
+
+// What the head of one request says, as spans into the client's buffer.
+struct request {
+  struct span method;
+  struct span target;
+  struct span host;
+  struct span type;
+  struct span token;
+  int hosts;
+  int types;
+  int tokens;
+  int lengths;
+  int encoded;
+  size_t length;
+};
+
+struct client {
+  int fd;
+  int phase;
+  int64_t deadline;
+  size_t have;
+  size_t head_end;  // Zero until the blank line was read; then the offset just after it.
+  int drain;        // The answer is an accepted drain; its notice follows the answer's last byte.
+  size_t out_len;
+  size_t out_done;
+  struct request req;
+  char in[HEAD_LIMIT + BODY_LIMIT];
+  char out[ANSWER_LIMIT];
+};
+
+struct worker {
+  struct fixture *f;
+  const struct handoff *h;
+  uint8_t mode;
+  uint8_t token[2 * SECRET_LEN];
+  char host[sizeof "127.0.0.1:65535"];
+  uint64_t sequence;  // The sequence number of the last emitted event.
+  int term_acked;
+  int watch_liveness;
+  int notice;
+  int64_t reply_deadline;
+  char line[LINE_LIMIT];  // The notice being sent, then the reply being read.
+  size_t line_len;
+  size_t line_done;
+  uint8_t control[FRAME_HEADER + WORKER_EXIT];
+  size_t control_have;
+  struct client clients[MAX_CLIENTS];
+};
+
+static struct worker the_worker;
+
+// Emits the next event of the launch's stream: generation, process ID and sequence number, big-endian. Every
+// frame of the worker is sent from the one event loop, in emission order. The send is synchronous, so the worker
+// relies on its controller to keep reading what it sends, with one command outstanding at a time: a raw controller
+// that stops reading can stall a control write, and with it the event loop, up to the process's hard bound.
+static void send_event(struct worker *w, uint8_t op) {
+  uint8_t payload[WORKER_EVENT];
+  memcpy(payload, w->h->generation, SECRET_LEN);
+  put_u32(payload + SECRET_LEN, (uint32_t)getpid());
+  put_u64(payload + SECRET_LEN + 4, ++w->sequence);
+  send_frame(w->f, op, payload, sizeof payload, w->f->entry + WORKER_LIFETIME_NS);
+}
+
+// Acknowledges the first handled TERM, once. The exit mode exits right after the complete frame; the stay mode
+// keeps running and no longer takes the end of its liveness for an exit.
+static void handle_term(struct worker *w) {
+  uint8_t sink[64];
+  while (read(term_pipe[0], sink, sizeof sink) > 0) {
+  }
+  if (!term_seen || w->term_acked) {
+    return;
+  }
+  w->term_acked = 1;
+  send_event(w, OP_WORKER_TERM);
+  if (w->mode == MODE_EXIT_AFTER_TERM) {
+    _exit(0);
+  }
+  w->watch_liveness = 0;
+}
+
+static void close_client(struct client *c) {
+  (void)close(c->fd);
+  c->fd = -1;
+  c->phase = CLIENT_FREE;
+}
+
+static void accept_client(struct worker *w, int fd) {
+  struct client *c = NULL;
+  for (int i = 0; i < MAX_CLIENTS && c == NULL; i++) {
+    if (w->clients[i].phase == CLIENT_FREE) {
+      c = &w->clients[i];
+    }
+  }
+  if (c == NULL || set_nonblocking(fd) != 0) {
+    (void)close(fd);
+    return;
+  }
+  c->fd = fd;
+  c->phase = CLIENT_READING;
+  c->deadline = monotonic_ns() + CLIENT_NS;
+  c->have = 0;
+  c->head_end = 0;
+  c->drain = 0;
+}
+
+static int span_is(struct span s, const char *text) {
+  return s.len == strlen(text) && memcmp(s.p, text, s.len) == 0;
+}
+
+// Compares s with lower, which is lowercase, ignoring the case of ASCII letters in s.
+static int span_is_folded(struct span s, const char *lower) {
+  if (s.len != strlen(lower)) {
+    return 0;
+  }
+  for (size_t i = 0; i < s.len; i++) {
+    char c = s.p[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (char)(c - 'A' + 'a');
+    }
+    if (c != lower[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int token_char(char c) {
+  return c > ' ' && c < 0x7f && strchr("\"(),/:;<=>?@[\\]{}", c) == NULL;
+}
+
+// Parses the head in c->in[0, c->head_end), which ends with an empty line. Each line ends with CRLF; folded
+// lines, bytes that are not visible, and a malformed request line or header line refuse the request.
+static int parse_head(struct client *c) {
+  struct request *r = &c->req;
+  const char *p = c->in;
+  const char *end = c->in + c->head_end - 2;  // Every line before the final empty one, each with its CRLF.
+  const char *eol;
+  const char *sp;
+  memset(r, 0, sizeof *r);
+  for (eol = p; eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n'); eol++) {
+  }
+  if (eol + 1 >= end) {
+    return -1;
+  }
+  sp = memchr(p, ' ', (size_t)(eol - p));
+  if (sp == NULL || sp == p) {
+    return -1;
+  }
+  r->method = (struct span){p, (size_t)(sp - p)};
+  p = sp + 1;
+  sp = memchr(p, ' ', (size_t)(eol - p));
+  if (sp == NULL || sp == p || *p != '/') {
+    return -1;
+  }
+  r->target = (struct span){p, (size_t)(sp - p)};
+  if (!span_is((struct span){sp + 1, (size_t)(eol - sp - 1)}, "HTTP/1.1") &&
+      !span_is((struct span){sp + 1, (size_t)(eol - sp - 1)}, "HTTP/1.0")) {
+    return -1;
+  }
+  for (size_t i = 0; i < r->method.len; i++) {
+    if (r->method.p[i] < 'A' || r->method.p[i] > 'Z') {
+      return -1;
+    }
+  }
+  for (size_t i = 0; i < r->target.len; i++) {
+    if (r->target.p[i] <= ' ' || r->target.p[i] == 0x7f) {
+      return -1;
+    }
+  }
+  for (p = eol + 2; p < end; p = eol + 2) {
+    const char *colon = NULL;
+    struct span name;
+    struct span value;
+    for (eol = p; eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n'); eol++) {
+      if (colon == NULL && *eol == ':') {
+        colon = eol;
+      }
+    }
+    if (eol + 1 >= end || colon == NULL || colon == p) {
+      return -1;
+    }
+    name = (struct span){p, (size_t)(colon - p)};
+    for (size_t i = 0; i < name.len; i++) {
+      if (!token_char(name.p[i])) {
+        return -1;
+      }
+    }
+    value = (struct span){colon + 1, (size_t)(eol - colon - 1)};
+    while (value.len > 0 && (value.p[0] == ' ' || value.p[0] == '\t')) {
+      value.p++;
+      value.len--;
+    }
+    while (value.len > 0 && (value.p[value.len - 1] == ' ' || value.p[value.len - 1] == '\t')) {
+      value.len--;
+    }
+    for (size_t i = 0; i < value.len; i++) {
+      if ((value.p[i] < ' ' && value.p[i] != '\t') || value.p[i] == 0x7f) {
+        return -1;
+      }
+    }
+    if (span_is_folded(name, "host")) {
+      r->host = value;
+      r->hosts++;
+    } else if (span_is_folded(name, "content-type")) {
+      r->type = value;
+      r->types++;
+    } else if (span_is_folded(name, "x-model-gateway-control-token")) {
+      r->token = value;
+      r->tokens++;
+    } else if (span_is_folded(name, "transfer-encoding")) {
+      r->encoded++;
+    } else if (span_is_folded(name, "content-length")) {
+      size_t length = 0;
+      if (value.len == 0 || value.len > 5 || (value.p[0] == '0' && value.len > 1)) {
+        return -1;
+      }
+      for (size_t i = 0; i < value.len; i++) {
+        if (value.p[i] < '0' || value.p[i] > '9') {
+          return -1;
+        }
+        length = length * 10 + (size_t)(value.p[i] - '0');
+      }
+      r->length = length;
+      r->lengths++;
+    }
+  }
+  // One request per connection with an exactly declared entity: no transfer coding, at most one length, within
+  // the entity limit.
+  if (r->encoded != 0 || r->lengths > 1 || r->length > BODY_LIMIT) {
+    return -1;
+  }
+  return 0;
+}
+
+static int json_type(struct span s) {
+  struct span media = s;
+  const char *semicolon = memchr(s.p, ';', s.len);
+  if (semicolon != NULL) {
+    media.len = (size_t)(semicolon - s.p);
+    while (media.len > 0 && (media.p[media.len - 1] == ' ' || media.p[media.len - 1] == '\t')) {
+      media.len--;
+    }
+  }
+  return span_is_folded(media, "application/json");
+}
+
+// The drain request's credentials: the inherited listener's own authority, the JSON content type and the admitted
+// run token, each given once. A failure is refused with 403, the status the real worker uses. This endpoint is
+// deliberately NARROWER evidence than the production worker's authorization, not parity with it: it accepts a
+// parameterised or case-variant JSON content type, does not reject an Origin header, discards bytes coalesced after
+// the request instead of refusing them, and serves one request per connection.
+static int drain_authorized(const struct worker *w, const struct request *r) {
+  uint8_t token[2 * SECRET_LEN];
+  if (r->hosts != 1 || !span_is(r->host, w->host) || r->types != 1 || !json_type(r->type) || r->tokens != 1 ||
+      r->token.len != 4 * SECRET_LEN || decode_hex(r->token.p, 2 * SECRET_LEN, token) != 0 ||
+      decode_hex(r->token.p + 2 * SECRET_LEN, 2 * SECRET_LEN, token + SECRET_LEN) != 0) {
+    return 0;
+  }
+  return same_secret(token, w->token, sizeof token);
+}
+
+static void answer(struct client *c, int status) {
+  static const char accepted[] = "{\"ok\":true,\"draining\":true,\"activeRequests\":0}";
+  const char *reason = "Bad Request";
+  const char *body = "{\"ok\":false}";
+  size_t n;
+  switch (status) {
+    case 200:
+      reason = "OK";
+      body = "{\"ok\":true}";
+      break;
+    case 202:
+      reason = "Accepted";
+      body = accepted;
+      break;
+    case 403:
+      reason = "Forbidden";
+      break;
+    case 404:
+      reason = "Not Found";
+      break;
+    default:
+      status = 400;
+      break;
+  }
+  n = append_text(c->out, 0, "HTTP/1.1 ");
+  n = append_decimal(c->out, n, (uint32_t)status);
+  n = append_text(c->out, n, " ");
+  n = append_text(c->out, n, reason);
+  n = append_text(c->out, n, "\r\nContent-Type: application/json\r\nContent-Length: ");
+  n = append_decimal(c->out, n, (uint32_t)strlen(body));
+  n = append_text(c->out, n, "\r\nConnection: close\r\n\r\n");
+  c->out_len = append_text(c->out, n, body);
+  c->out_done = 0;
+  c->phase = CLIENT_WRITING;
+}
+
+// Decides the answer to a complete request. Only an accepted drain is marked for the notice.
+static void route(const struct worker *w, struct client *c) {
+  const struct request *r = &c->req;
+  if (span_is(r->method, "GET") && span_is(r->target, "/healthz")) {
+    answer(c, 200);
+  } else if (span_is(r->method, "POST") && span_is(r->target, "/drain")) {
+    c->drain = drain_authorized(w, r);
+    answer(c, c->drain ? 202 : 403);
+  } else {
+    answer(c, 404);
+  }
+}
+
+// Reads one chunk of a request, decides its framing once the head is complete and answers once the declared
+// entity is complete. A client that leaves first is closed with no answer.
+static void client_read(const struct worker *w, struct client *c) {
+  ssize_t n;
+  if (c->phase == CLIENT_LINGERING) {
+    char sink[512];
+    n = read(c->fd, sink, sizeof sink);
+    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+      close_client(c);
+    }
+    return;
+  }
+  n = read(c->fd, c->in + c->have, sizeof c->in - c->have);
+  if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+    close_client(c);
+    return;
+  }
+  if (n < 0) {
+    return;
+  }
+  c->have += (size_t)n;
+  if (c->head_end == 0) {
+    for (size_t i = 0; i + 3 < c->have; i++) {
+      if (memcmp(c->in + i, "\r\n\r\n", 4) == 0) {
+        c->head_end = i + 4;
+        break;
+      }
+    }
+    if (c->head_end == 0) {
+      if (c->have >= HEAD_LIMIT) {
+        answer(c, 400);
+      }
+      return;
+    }
+    if (c->head_end > HEAD_LIMIT || parse_head(c) != 0) {
+      answer(c, 400);
+      return;
+    }
+  }
+  if (c->have >= c->head_end + c->req.length) {
+    route(w, c);
+  }
+}
+
+// Writes the answer; after its last byte an accepted drain starts the notice, the first one only, and the sending
+// side is shut down while what the client still sends is discarded.
+static void client_write(struct worker *w, struct client *c) {
+  ssize_t n = write(c->fd, c->out + c->out_done, c->out_len - c->out_done);
+  if (n < 0) {
+    if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      close_client(c);
+    }
+    return;
+  }
+  c->out_done += (size_t)n;
+  if (c->out_done < c->out_len) {
+    return;
+  }
+  if (c->drain && w->notice == NOTICE_NONE) {
+    w->line_len = drain_line(w->line, "draining", w->h->generation_text);
+    w->line_done = 0;
+    w->notice = NOTICE_SENDING;
+  }
+  if (shutdown(c->fd, SHUT_WR) != 0) {
+    close_client(c);
+    return;
+  }
+  c->phase = CLIENT_LINGERING;
+  c->deadline = monotonic_ns() + LINGER_NS;
+}
+
+// Sends the drain notice on the inherited channel, then reads the supervisor's reply: exactly the retirement line
+// of this generation within the bound, after which RETIRED is emitted. A wrong or malformed reply, a lost channel
+// and a missing reply are fixture failures, never a retirement.
+static void drain_channel(struct worker *w, short revents) {
+  char want[LINE_LIMIT];
+  size_t want_len;
+  ssize_t n;
+  char *lf;
+  if (w->notice == NOTICE_SENDING) {
+    n = write(SLOT_DRAIN, w->line + w->line_done, w->line_len - w->line_done);
+    if (n < 0) {
+      if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        finish(EXIT_OBSERVATION);
+      }
+      return;
+    }
+    w->line_done += (size_t)n;
+    if (w->line_done == w->line_len) {
+      w->notice = NOTICE_AWAITING;
+      w->line_len = 0;
+      w->reply_deadline = monotonic_ns() + RETIREMENT_NS;
+    }
+    return;
+  }
+  if ((revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+    return;
+  }
+  // A full buffer without a line feed already ended the worker, so room remains; the check states that bound for
+  // the compiler, whose fortified read otherwise cannot rule out a wrapped length.
+  if (w->line_len >= sizeof w->line) {
+    finish(EXIT_PROTOCOL);
+  }
+  n = read(SLOT_DRAIN, w->line + w->line_len, sizeof w->line - w->line_len);
+  if (n == 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  if (n < 0) {
+    if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      finish(EXIT_OBSERVATION);
+    }
+    return;
+  }
+  w->line_len += (size_t)n;
+  lf = memchr(w->line, '\n', w->line_len);
+  if (lf == NULL) {
+    if (w->line_len == sizeof w->line) {
+      finish(EXIT_PROTOCOL);
+    }
+    return;
+  }
+  want_len = drain_line(want, "retired", w->h->generation_text);
+  if ((size_t)(lf - w->line) + 1 != w->line_len || w->line_len != want_len || memcmp(w->line, want, want_len) != 0) {
+    finish(EXIT_PROTOCOL);
+  }
+  w->notice = NOTICE_RETIRED;
+  send_event(w, OP_WORKER_RETIRED);
+}
+
+// Reads the controller's exit commands. Each is answered once: EXITING and an exit with the commanded status when
+// both the generation and the run token are the admitted ones, DENIED otherwise. Any other frame is a protocol
+// failure, and the end of the connection is the controller's loss, a fixture failure.
+static void control_read(struct worker *w) {
+  size_t need = w->control_have < FRAME_HEADER ? FRAME_HEADER : FRAME_HEADER + WORKER_EXIT;
+  const uint8_t *frame = w->control;
+  ssize_t n;
+  // A complete frame resets the count, so it is always below need; the check states that bound for the compiler,
+  // whose fortified read otherwise cannot rule out a wrapped length.
+  if (w->control_have >= need) {
+    finish(EXIT_PROTOCOL);
+  }
+  n = read(w->f->sock, w->control + w->control_have, need - w->control_have);
+  if (n == 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  if (n < 0) {
+    if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      finish(EXIT_OBSERVATION);
+    }
+    return;
+  }
+  w->control_have += (size_t)n;
+  if (w->control_have == FRAME_HEADER) {
+    if (memcmp(frame, "MGWF", 4) != 0 || frame[4] != 1 || frame[5] != 'w' || frame[6] != OP_WORKER_EXIT ||
+        frame[7] != 0 || (((size_t)frame[8] << 8) | frame[9]) != WORKER_EXIT) {
+      finish(EXIT_PROTOCOL);
+    }
+    return;
+  }
+  if (w->control_have < FRAME_HEADER + WORKER_EXIT) {
+    return;
+  }
+  w->control_have = 0;
+  frame += FRAME_HEADER;
+  if (memcmp(frame, w->h->generation, SECRET_LEN) == 0 && same_secret(frame + SECRET_LEN, w->token, sizeof w->token)) {
+    // This command ends the worker, so a TERM already handled is acknowledged first and wins: the exit mode ends
+    // with that acknowledgment, and the stay mode acknowledges it and then carries out the command.
+    if (term_seen && !w->term_acked) {
+      handle_term(w);
+    }
+    send_event(w, OP_WORKER_EXITING);
+    _exit(frame[3 * SECRET_LEN]);
+  }
+  send_event(w, OP_WORKER_DENIED);
+}
+
+// The worker's one event loop. Every wait is a poll bounded by the nearest client or reply deadline, or by nothing
+// but the process alarm when nothing is due; every descriptor in it is nonblocking, so neither a stalled client nor
+// a withheld reply can delay the TERM acknowledgment. The flag is checked before each wait as well as on wakeup.
+static _Noreturn void serve(struct worker *w) {
+  enum { TERM_WAKE, CONTROL, LIVENESS, LISTENER, DRAIN, FIXED };
+  for (;;) {
+    struct pollfd fds[FIXED + MAX_CLIENTS];
+    int64_t due = NO_DEADLINE;
+    int64_t now;
+    int free_slots = 0;
+    int n;
+    if (term_seen && !w->term_acked) {
+      handle_term(w);
+    }
+    for (int i = 0; i < FIXED + MAX_CLIENTS; i++) {
+      fds[i].fd = -1;  // Negative descriptors are skipped by poll.
+      fds[i].events = 0;
+      fds[i].revents = 0;
+    }
+    fds[TERM_WAKE].fd = term_pipe[0];
+    fds[TERM_WAKE].events = POLLIN;
+    fds[CONTROL].fd = w->f->sock;
+    fds[CONTROL].events = POLLIN;
+    if (w->watch_liveness) {
+      fds[LIVENESS].fd = SLOT_LIVENESS;
+      fds[LIVENESS].events = POLLIN;
+    }
+    if (w->notice == NOTICE_SENDING || w->notice == NOTICE_AWAITING) {
+      fds[DRAIN].fd = SLOT_DRAIN;
+      fds[DRAIN].events = w->notice == NOTICE_SENDING ? POLLOUT : POLLIN;
+    }
+    if (w->notice == NOTICE_AWAITING) {
+      due = w->reply_deadline;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      struct client *c = &w->clients[i];
+      if (c->phase == CLIENT_FREE) {
+        free_slots++;
+        continue;
+      }
+      fds[FIXED + i].fd = c->fd;
+      fds[FIXED + i].events = c->phase == CLIENT_WRITING ? POLLOUT : POLLIN;
+      due = c->deadline < due ? c->deadline : due;
+    }
+    if (free_slots > 0) {
+      fds[LISTENER].fd = SLOT_LISTENER;
+      fds[LISTENER].events = POLLIN;
+    }
+    n = poll(fds, FIXED + MAX_CLIENTS, poll_timeout(due));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      finish(EXIT_OBSERVATION);
+    }
+    if (fds[TERM_WAKE].revents != 0) {
+      handle_term(w);
+    }
+    if (fds[CONTROL].revents & POLLNVAL) {
+      finish(EXIT_OBSERVATION);
+    }
+    if (fds[CONTROL].revents != 0) {
+      control_read(w);
+    }
+    // The end of liveness is decided against the flag as it is now, not as it was when the wakeup began: a TERM
+    // handled at any earlier moment is acknowledged instead, and the exit mode ends with that acknowledgment.
+    if (w->watch_liveness && fds[LIVENESS].revents != 0 && liveness_ended(SLOT_LIVENESS)) {
+      decide_liveness_end();
+      w->watch_liveness = 0;
+      handle_term(w);
+    }
+    if (fds[DRAIN].revents & POLLNVAL) {
+      finish(EXIT_OBSERVATION);
+    }
+    if (fds[DRAIN].revents != 0) {
+      drain_channel(w, fds[DRAIN].revents);
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      struct client *c = &w->clients[i];
+      if (c->phase == CLIENT_FREE || fds[FIXED + i].revents == 0) {
+        continue;
+      }
+      if (c->phase == CLIENT_WRITING) {
+        client_write(w, c);
+      } else {
+        client_read(w, c);
+      }
+    }
+    if (fds[LISTENER].revents & (POLLERR | POLLNVAL)) {
+      finish(EXIT_OBSERVATION);
+    }
+    if (fds[LISTENER].revents & POLLIN) {
+      int fd = accept(SLOT_LISTENER, NULL, NULL);
+      if (fd >= 0) {
+        accept_client(w, fd);
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ECONNABORTED) {
+        finish(EXIT_OBSERVATION);
+      }
+    }
+    now = monotonic_ns();
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      if (w->clients[i].phase != CLIENT_FREE && now >= w->clients[i].deadline) {
+        close_client(&w->clients[i]);
+      }
+    }
+    if (w->notice == NOTICE_AWAITING && now >= w->reply_deadline) {
+      finish(EXIT_DEADLINE);
+    }
+  }
+}
+
+// Returns 1 when the controller connection has ended: a hang-up or an error, or an end of file that is only readable,
+// as Darwin can report it. Nothing is read: a command that is already waiting stays unread, and *pending says so.
+static int controller_closed(int fd, int *pending) {
+  struct pollfd pfd;
+  uint8_t byte;
+  ssize_t n;
+  int ready;
+  *pending = 0;
+  for (;;) {
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    ready = poll(&pfd, 1, 0);
+    if (ready >= 0) {
+      break;
+    }
+    if (errno != EINTR) {
+      finish(EXIT_OBSERVATION);
+    }
+  }
+  if (ready == 0) {
+    return 0;
+  }
+  if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+    return 1;
+  }
+  do {
+    n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n > 0) {
+    *pending = 1;
+    return 0;
+  }
+  return n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+}
+
+// Decides what the worker has seen before its report is written whole, in this order: an end of liveness ends it
+// cleanly with status zero, with nothing more reported, no READY and no TERM acknowledgment, also when a TERM was
+// handled before it, because before the report the end of liveness suppresses readiness; otherwise a closed
+// controller ends it as a lost controller, status 74, with no READY; otherwise the write goes on. It is applied before
+// every write, after every wakeup of the wait and after a failed write, not only to events one poll saw together.
+// Returns whether a controller command is waiting unread.
+static int report_check(const struct fixture *f) {
+  int pending;
+  if (liveness_gone(SLOT_LIVENESS)) {
+    _exit(0);
+  }
+  if (controller_closed(f->sock, &pending)) {
+    finish(EXIT_OBSERVATION);
+  }
+  return pending;
+}
+
+// While the report cannot be written, waits in one poll made for it: room on the report slot, the end of liveness
+// and the closure of the controller, an interrupted poll retried. A controller command that is already waiting is
+// not read here; the controller is then left out of the poll, which would otherwise report it at once and every
+// time, and is checked again at a short interval instead, so its closure still ends the wait.
+#define REPORT_RECHECK_MS 50
+static void await_report_room(const struct fixture *f, int pending) {
+  struct pollfd fds[3];
+  int timeout = poll_timeout(f->entry + WORKER_LIFETIME_NS);
+  int n;
+  if (timeout == 0) {
+    finish(EXIT_DEADLINE);
+  }
+  fds[0].fd = SLOT_REPORT;
+  fds[0].events = POLLOUT;
+  fds[1].fd = SLOT_LIVENESS;
+  fds[1].events = POLLIN;
+  fds[2].fd = pending ? -1 : f->sock;
+  fds[2].events = POLLIN;
+  if (pending && (timeout < 0 || timeout > REPORT_RECHECK_MS)) {
+    timeout = REPORT_RECHECK_MS;
+  }
+  for (int i = 0; i < 3; i++) {
+    fds[i].revents = 0;
+  }
+  n = poll(fds, 3, timeout);
+  if (n < 0 && errno != EINTR) {
+    finish(EXIT_OBSERVATION);
+  }
+  if (n > 0 && (fds[0].revents & POLLNVAL)) {
+    finish(EXIT_OBSERVATION);
+  }
+}
+
+// Writes the listening report through the report slot, which is nonblocking by now, and closes it, so the supervisor
+// reads it through its end. report_check decides before every write, after every wait and after a failed write; a
+// write that fails is otherwise a fixture failure. READY is never sent unless the report was written whole; after
+// that the order is READY, then a TERM handled earlier is acknowledged.
+static void write_report(struct fixture *f, const struct handoff *h) {
+  char line[LINE_LIMIT];
+  size_t len = append_text(line, 0, "{\"type\":\"listening\",\"port\":");
+  size_t done = 0;
+  len = append_decimal(line, len, h->port);
+  len = append_text(line, len, ",\"generation\":\"");
+  len = append_text(line, len, h->generation_text);
+  len = append_text(line, len, "\"}\n");
+  while (done < len) {
+    int pending = report_check(f);
+    ssize_t n = write(SLOT_REPORT, line + done, len - done);
+    if (n > 0) {
+      done += (size_t)n;
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      await_report_room(f, pending);
+    } else if (n == 0 || errno != EINTR) {
+      (void)report_check(f);
+      finish(EXIT_OBSERVATION);
+    }
+  }
+  if (close(SLOT_REPORT) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+}
+
+// The supervised worker. main armed the 20-second fail-safe right after initialising its local timer value and
+// then saved the entry instant; run_worker_family re-timed that alarm once, to 60 seconds from the saved entry, and
+// nothing renews it. Then, in order: the inherited slots are inspected before anything is opened, the tickets are
+// loaded, the controller authenticates it and admits it, a refused handoff is answered with its one reason and exit
+// 64, the TERM handler is installed, the report is written whole and closed while the end of liveness and the
+// controller's closure are watched, READY is sent, and only then are requests served.
+static int run_worker(struct fixture *f) {
+  struct handoff h;
+  uint8_t admission[WORKER_ADMIT] = {0};
+  int64_t handshake_deadline = f->entry + HANDSHAKE_NS;
+  int64_t deadline = f->entry + WORKER_LIFETIME_NS;
+  uint16_t port;
+  inspect_handoff(&h);
+  load_tickets(f, 1);
+  if (h.reason == 0) {
+    f->liveness = SLOT_LIVENESS;  // Its end before the report is a clean departure of the supervisor.
+  }
+  handshake(f, NULL, admission, sizeof admission, handshake_deadline);
+  port = (uint16_t)((admission[1 + SECRET_LEN] << 8) | admission[2 + SECRET_LEN]);
+  if ((admission[0] != MODE_EXIT_AFTER_TERM && admission[0] != MODE_STAY_AFTER_TERM) || port == 0) {
+    finish(EXIT_PROTOCOL);
+  }
+  if (h.reason == 0 && (memcmp(admission + 1, h.generation, SECRET_LEN) != 0 || port != h.port)) {
+    h.reason = REFUSED_IDENTITY;
+  }
+  if (h.reason != 0) {
+    uint8_t reason = (uint8_t)h.reason;
+    f->liveness = -1;
+    send_frame(f, OP_WORKER_REFUSED, &reason, 1, deadline);
+    _exit(EXIT_UNADMITTED);
+  }
+  for (int fd = SLOT_REPORT; fd <= SLOT_DRAIN; fd++) {
+    if (set_nonblocking(fd) != 0) {
+      finish(EXIT_OBSERVATION);
+    }
+  }
+  install_term_handler();
+  write_report(f, &h);
+  f->liveness = -1;  // From here on the event loop watches it.
+  memset(&the_worker, 0, sizeof the_worker);
+  the_worker.f = f;
+  the_worker.h = &h;
+  the_worker.mode = admission[0];
+  memcpy(the_worker.token, admission + 1 + SECRET_LEN + 2, sizeof the_worker.token);
+  {
+    size_t n = append_text(the_worker.host, 0, "127.0.0.1:");
+    the_worker.host[append_decimal(the_worker.host, n, h.port)] = '\0';
+  }
+  the_worker.watch_liveness = !liveness_over;
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    the_worker.clients[i].fd = -1;
+  }
+  send_event(&the_worker, OP_READY);
+  serve(&the_worker);
+}
+
+// The worker family dispatches on its exact argument list. "version" is the authenticated version exchange on a
+// version ticket, with no worker check; "serve-worker" first re-times the running 20-second alarm to 60 seconds from
+// the entry instant main saved, once and before it touches any slot. Anything else exits 64 silently.
+static int run_worker_family(struct fixture *f, int argc, char **argv) {
+  if (argc != 2) {
+    return EXIT_UNADMITTED;
+  }
+  f->indexed = 1;
+  if (strcmp(argv[1], "version") == 0) {
+    f->role = 'v';
+    load_tickets(f, 0);
+    return run_version(f);
+  }
+  if (strcmp(argv[1], "serve-worker") != 0) {
+    return EXIT_UNADMITTED;
+  }
+  alarm_from_entry(f->entry, WORKER_LIFETIME_S);
+  return run_worker(f);
+}
+
 int main(int argc, char **argv) {
   struct itimerval timer;
   struct fixture f;
@@ -1120,6 +2444,7 @@ int main(int argc, char **argv) {
   f.entry = monotonic_ns();
   f.sock = -1;
   f.lifeline = -1;
+  f.liveness = -1;
   if (ignore_sigpipe() != 0) {
     return EXIT_OBSERVATION;
   }
@@ -1128,15 +2453,17 @@ int main(int argc, char **argv) {
   }
   switch (f.role) {
     case 'd':
-      tighten_alarm(f.entry, SHORT_LIFETIME_S);
+      alarm_from_entry(f.entry, SHORT_LIFETIME_S);
       return run_detached(&f, argc, argv);
     case 's':
-      tighten_alarm(f.entry, SHORT_LIFETIME_S);
+      alarm_from_entry(f.entry, SHORT_LIFETIME_S);
       return run_standin(&f);
     case 'v':
       return run_version(&f);
     case 'h':
       return run_hang(&f);
+    case 'w':
+      return run_worker_family(&f, argc, argv);
     default:
       return EXIT_UNADMITTED;
   }

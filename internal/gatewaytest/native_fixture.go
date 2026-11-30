@@ -31,6 +31,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +87,7 @@ const (
 	nativeAcceptLimit  = 10 * time.Second
 	nativeShortLife    = 15 * time.Second
 	nativeLongLife     = 20 * time.Second
+	nativeWorkerLife   = 60 * time.Second
 	nativeLifeMargin   = time.Second
 	nativeReportFixed  = 57
 	nativeReportRecord = 34
@@ -272,10 +274,16 @@ type NativeTrial struct {
 	listener   *net.UnixListener
 	pending    map[NativeRole][nativeSecretLen]byte
 	consumed   map[NativeRole]bool
-	grandchild bool
-	spawned    int
-	peers      []*NativePeer
-	closed     bool
+	// tickets holds a worker trial's banks by role and burned marks each ticket an accept consumed or cancelled;
+	// ticketsFile is the trial's own tickets file, by which Close recognizes the entry. All three are nil in other
+	// trials.
+	tickets     map[NativeRole][][nativeSecretLen]byte
+	burned      map[NativeRole][]bool
+	ticketsFile *os.File
+	grandchild  bool
+	spawned     int
+	peers       []*NativePeer
+	closed      bool
 }
 
 // PrepareNativeFixture verifies the job image and stages one role in a private sandbox directory.
@@ -296,7 +304,7 @@ func PrepareNativeFixture(env Environment, dir string, role NativeRole, withGran
 	return prepareNativeFixture(env, dir, role, withGrandchild, nativeFixtureIdentity)
 }
 
-func prepareNativeFixture(env Environment, dir string, role NativeRole, withGrandchild bool, linked string) (_ *NativeTrial, err error) {
+func prepareNativeFixture(env Environment, dir string, role NativeRole, withGrandchild bool, linked string) (*NativeTrial, error) {
 	switch role {
 	case NativeDetached, NativeStandIn, NativeVersion, NativeVersionHang:
 	default:
@@ -305,6 +313,29 @@ func prepareNativeFixture(env Environment, dir string, role NativeRole, withGran
 	if withGrandchild && role != NativeStandIn {
 		return nil, fmt.Errorf("%w: only the stand-in may create a grandchild", ErrNativeImage)
 	}
+	return stageNativeTrial(env, dir, role, linked, func(t *NativeTrial, trialID string) (string, error) {
+		var capability, secondary [nativeSecretLen]byte
+		for _, secret := range []*[nativeSecretLen]byte{&capability, &secondary} {
+			if _, err := rand.Read(secret[:]); err != nil {
+				return "", err
+			}
+		}
+		t.pending[role] = capability
+		name := fmt.Sprintf("mgwf1.%c.%d.%s.%s", rune(role), os.Getpid(), trialID, hex.EncodeToString(capability[:]))
+		if withGrandchild {
+			t.grandchild = true
+			t.pending[NativeGrandchild] = secondary
+			name += "." + hex.EncodeToString(secondary[:])
+		}
+		return name, nil
+	})
+}
+
+// stageNativeTrial verifies the job image and creates the trial's private socket directory, its listener and its
+// dedicated image directory. name then adds the role's capabilities and any entry of its own to the still writable
+// image directory and returns the staged basename; the verified bytes are staged under it and the directory is made
+// read-only. On any failure Close undoes what was created.
+func stageNativeTrial(env Environment, dir string, role NativeRole, linked string, name func(t *NativeTrial, trialID string) (string, error)) (_ *NativeTrial, err error) {
 	if _, explicit := env[sandboxKey]; !explicit {
 		return nil, ErrOutsideSandbox
 	}
@@ -323,7 +354,7 @@ func prepareNativeFixture(env Environment, dir string, role NativeRole, withGran
 		return nil, err
 	}
 
-	t := &NativeTrial{role: role, id: id, pending: make(map[NativeRole][nativeSecretLen]byte), consumed: make(map[NativeRole]bool), grandchild: withGrandchild}
+	t := &NativeTrial{role: role, id: id, pending: make(map[NativeRole][nativeSecretLen]byte), consumed: make(map[NativeRole]bool)}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, t.Close())
@@ -340,16 +371,11 @@ func prepareNativeFixture(env Environment, dir string, role NativeRole, withGran
 		return nil, err
 	}
 
-	var secrets [4][nativeSecretLen]byte
-	for i := range secrets {
-		if _, err := rand.Read(secrets[i][:]); err != nil {
+	var trialID, dirID [nativeSecretLen]byte
+	for _, secret := range []*[nativeSecretLen]byte{&trialID, &dirID} {
+		if _, err := rand.Read(secret[:]); err != nil {
 			return nil, err
 		}
-	}
-	trialID, capability, secondary, dirID := secrets[0], secrets[1], secrets[2], secrets[3]
-	t.pending[role] = capability
-	if withGrandchild {
-		t.pending[NativeGrandchild] = secondary
 	}
 	if err := t.listen(hex.EncodeToString(trialID[:])); err != nil {
 		return nil, redact(err)
@@ -366,9 +392,8 @@ func prepareNativeFixture(env Environment, dir string, role NativeRole, withGran
 		return nil, err
 	}
 	t.imagePath = filepath.Join(resolved, t.imageName)
-	t.stagedName = fmt.Sprintf("mgwf1.%c.%d.%s.%s", rune(role), os.Getpid(), hex.EncodeToString(trialID[:]), hex.EncodeToString(capability[:]))
-	if withGrandchild {
-		t.stagedName += "." + hex.EncodeToString(secondary[:])
+	if t.stagedName, err = name(t, hex.EncodeToString(trialID[:])); err != nil {
+		return nil, redact(err)
 	}
 	if err := t.stage(data); err != nil {
 		return nil, redact(err)
@@ -535,10 +560,14 @@ func (t *NativeTrial) sameEntries(path string) error {
 }
 
 func lifetime(role NativeRole) time.Duration {
-	if role == NativeVersion || role == NativeVersionHang {
+	switch role {
+	case NativeWorker:
+		return nativeWorkerLife
+	case NativeVersion, NativeVersionHang:
 		return nativeLongLife
+	default:
+		return nativeShortLife
 	}
-	return nativeShortLife
 }
 
 // watchContext runs expire once ctx is done. The returned release must be called when the guarded operation ends;
@@ -607,6 +636,13 @@ func (t *NativeTrial) Accept(ctx context.Context, role NativeRole) (*NativePeer,
 }
 
 func (p *NativePeer) authenticate(ctx context.Context, capability [nativeSecretLen]byte, deadline time.Time) error {
+	return p.authenticatePrefixed(ctx, nil, capability, deadline)
+}
+
+// authenticatePrefixed is the one AUTH comparison of every role: the CHALLENGE carries prefix before the fresh
+// nonce (a worker trial's ticket index, nothing for the other roles), and the AUTH must return that nonce, the
+// capability, the kernel's process ID of the peer and the linked job tag.
+func (p *NativePeer) authenticatePrefixed(ctx context.Context, prefix []byte, capability [nativeSecretLen]byte, deadline time.Time) error {
 	uid, pid, err := peerCredentials(p.conn)
 	if err != nil {
 		return fmt.Errorf("%w: peer credentials: %w", ErrNativeProtocol, err)
@@ -618,7 +654,7 @@ func (p *NativePeer) authenticate(ctx context.Context, capability [nativeSecretL
 	if _, err := rand.Read(challenge[:]); err != nil {
 		return err
 	}
-	if err := p.send(ctx, deadline, nativeOpChallenge, challenge[:]); err != nil {
+	if err := p.send(ctx, deadline, nativeOpChallenge, slices.Concat(prefix, challenge[:])); err != nil {
 		return err
 	}
 	auth, err := p.receive(ctx, deadline, nativeOpAuth, 3*nativeSecretLen+4)
@@ -689,6 +725,18 @@ func (t *NativeTrial) Close() error {
 	if t.imageDir != nil {
 		errs = append(errs, t.imageDir.Chmod(0o700))
 	}
+	if t.ticketsFile != nil {
+		if info, err := t.imageRoot.Lstat(nativeTicketsName); err == nil {
+			if held, err := t.ticketsFile.Stat(); err == nil && os.SameFile(info, held) {
+				errs = append(errs, redact(t.imageRoot.Remove(nativeTicketsName)))
+			} else {
+				errs = append(errs, redact(err), fmt.Errorf("%w: tickets entry replaced; left in place", ErrNativeImage))
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, redact(err))
+		}
+		errs = append(errs, redact(t.ticketsFile.Close()))
+	}
 	if t.staged != nil {
 		if info, err := t.imageRoot.Lstat(t.stagedName); err == nil {
 			if held, err := t.staged.Stat(); err == nil && os.SameFile(info, held) {
@@ -747,6 +795,7 @@ type NativePeer struct {
 	closed atomic.Bool // Set by Close without the transition lock, so closing never waits for a transition.
 	mu     sync.Mutex
 	state  nativeState
+	worker *nativeWorkerState // Set by AdmitWorker; guarded by mu like state.
 }
 
 // NativeReport is the detached role's observation of its own process.
@@ -870,7 +919,8 @@ func (p *NativePeer) receive(ctx context.Context, deadline time.Time, op byte, l
 		return nil, fmt.Errorf("%w: malformed frame header", ErrNativeProtocol)
 	}
 	if header[6] != op || (length >= 0 && size != length) {
-		return nil, fmt.Errorf("%w: got opcode %d with %d bytes, want opcode %d", ErrNativeProtocol, header[6], size, op)
+		// The received opcode is not quoted: errors carry counts and classes, never a byte the peer chose.
+		return nil, fmt.Errorf("%w: unexpected opcode or a payload of %d bytes, want opcode %d", ErrNativeProtocol, size, op)
 	}
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(p.conn, payload); err != nil {
@@ -896,9 +946,10 @@ func (p *NativePeer) bind(bound int) error {
 
 // Admit admits a non-detached peer after the consumer bound it to the launch it intended. bound is the process ID
 // the consumer owns: its still-owned child, or for the grandchild the PID the stand-in reported by Spawn. A peer
-// whose kernel process ID differs is refused and closed, and its capability stays consumed.
+// whose kernel process ID differs is refused and closed, and its capability stays consumed. A worker peer is
+// admitted only by AdmitWorker.
 func (p *NativePeer) Admit(bound int) error {
-	return p.transition(p.role != NativeDetached, []nativeState{nativeAuthenticated}, func() error {
+	return p.transition(p.role != NativeDetached && p.role != NativeWorker, []nativeState{nativeAuthenticated}, func() error {
 		if err := p.bind(bound); err != nil {
 			return err
 		}
