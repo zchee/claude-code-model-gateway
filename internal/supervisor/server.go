@@ -101,9 +101,27 @@ type server struct {
 
 // Serve dispatches requests received on the bound public listener until cancellation or listener failure.
 // The handler receives each request with Host set to the Host header exactly as the client sent it.
-// After cancellation it returns once in-flight requests have finished or the shutdown grace has passed, with nil
-// unless the listener had already failed on its own: a listener failure is returned even when cancellation races it.
+// Serve returns only once every request handler it started has returned, on every path. On a listener failure with
+// no cancellation observed when the accept loop has ended, it closes every connection, cancels the context of each
+// request whose cancellation is installed at that moment (a connection that becomes active just after installs its
+// own afterwards, and the close does not cancel that request's context) and then waits for the handlers. When
+// cancellation is already observed by then, it takes the graceful path even if the accept loop also returned a real
+// failure: it closes idle connections at once and lets in-flight requests finish within the shutdown grace; once the
+// grace has passed it closes the remaining connections, cancels the request contexts installed at that moment and
+// still waits for their handlers. It then returns nil unless the listener had failed on its own: such a failure is
+// returned even when cancellation raced it.
 func Serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	return ServeNotify(ctx, listener, handler, nil)
+}
+
+// ServeNotify is Serve that also reports a listener failure before it waits for the request handlers. When its result
+// will be a listener failure, failed, unless nil, is called once with that very error on the goroutine that called
+// ServeNotify, with no lock held, before any connection is closed for the failure and before the wait for the
+// handlers, on both paths alike: with no cancellation observed, and with cancellation already observed, where the
+// graceful shutdown path is taken although the accept loop returned a real failure; ServeNotify then returns that same
+// error. A temporary accept error, an accept loop that cancellation ended and a listener closed because of the
+// cancellation call nothing. failed must not block: the wait for the handlers begins only once it returned.
+func ServeNotify(ctx context.Context, listener net.Listener, handler http.Handler, failed func(err error)) error {
 	s := &server{handler: handler, base: context.WithoutCancel(ctx), conns: make(map[*conn]struct{})}
 	accepted := make(chan error, 1)
 	go func() { accepted <- s.accept(ctx, listener) }()
@@ -114,16 +132,20 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 		_ = listener.Close()
 		err = <-accepted
 	}
-	if ctx.Err() == nil {
+	cancelled := ctx.Err() != nil
+	if cancelled && errors.Is(err, net.ErrClosed) {
+		// The listener was closed because of the cancellation, here or by the caller; that is not a failure.
+		err = nil
+	}
+	if err != nil && failed != nil {
+		failed(err)
+	}
+	if !cancelled {
 		s.closeAll()
 		s.wg.Wait()
 		return err
 	}
 	s.shutdown()
-	if errors.Is(err, net.ErrClosed) {
-		// The listener was closed because of the cancellation, here or by the caller; that is not a failure.
-		return nil
-	}
 	return err
 }
 

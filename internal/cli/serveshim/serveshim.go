@@ -59,12 +59,16 @@ type Options struct {
 // on Stdout and starts the worker with the report and liveness pipes and the listener and drain channel it reserved
 // for the worker's generation; the relay reaches the worker only through that listener. SIGTERM, SIGINT and, under the test guard,
 // the fixture channel's shutdown message stop it in order: the stop is recorded, the worker is disconnected and
-// awaited, then the listener closes (lib/commands.js:2547-2575,2895-2905). The supervisor answers its identity proof
-// and an authenticated stop on the public listener itself; such a stop is the same ordered stop, and the listener
-// closes only once the stop's answer was written or failed. Every reason to stop competes for one decision: the
-// first claim decides the records and the exit status, and a failure that lost is printed once. Run returns nil after
-// an orderly stop and an error when the supervisor stops with exit status 1. It prints only non-fatal diagnostics on
-// Stderr; the caller reports the returned error.
+// awaited, then the listener closes (lib/commands.js:2547-2575,2895-2905). The supervisor answers its identity proof,
+// an authenticated restart and an authenticated stop on the public listener itself; such a stop is the same ordered
+// stop, and the listener closes only once the stop's answer was written or failed. Every reason to stop competes for
+// one decision: the first claim decides the records and the exit status, and a failure that lost is printed once. A
+// failure of the public listener is reported by the serving loop before it joins its request handlers, and that notice
+// competes with the other reasons to stop from then on; a handler may still finish before the claim, a restart that
+// committed before the claim is not undone, and once that notice's claim has won no restart commits. Run still returns
+// only once the serving loop has joined its handlers. Run returns nil after an orderly stop and an error when the
+// supervisor stops with exit status 1. It prints only non-fatal diagnostics on Stderr; the caller reports the returned
+// error.
 //
 // Once its own pid record is committed, immediately before the readiness line, it removes the startup-failure record
 // an earlier supervisor left. Every return after the startup generation is chosen writes that record once, with this
@@ -192,8 +196,12 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopServe()
 	served := make(chan error, 1)
+	// The serving loop sends its listener failure here before it waits for its request handlers, so that the failure
+	// can claim the stop, and end the restarts those handlers run under it, while they still run. It sends at most
+	// once, into room for one, so the send never blocks, whether or not the wait still receives.
+	failed := make(chan error, 1)
 	go func() {
-		err := supervisor.Serve(serveCtx, listener, gateway)
+		err := supervisor.ServeNotify(serveCtx, listener, gateway, func(err error) { failed <- err })
 		if hook := hooksOf(s.lifetime).serveEnded; hook != nil {
 			hook(err)
 		}
@@ -227,6 +235,8 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 			if stop {
 				sel, waiting = selection{kind: shutdownSignal, cause: "fixture-shutdown"}, false
 			}
+		case err := <-failed:
+			sel, waiting = selection{kind: shutdownListener, err: listenerStopped(err), listenerNoticed: true}, false
 		case err := <-served:
 			sel, waiting = selection{kind: shutdownListener, err: listenerStopped(err), listenerRead: true}, false
 		case err := <-s.fatal:
@@ -275,7 +285,14 @@ func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) er
 		<-d.acknowledged
 	}
 	stopServe()
-	if !sel.listenerRead {
+	switch {
+	case sel.listenerNoticed:
+		// The one receive from served. Its result is the failure the wait took from the notice, which the claim above
+		// already accounted, as the winner or as a loss kept and printed once; it is recorded as the listener's result
+		// and is no second failure.
+		<-served
+		s.noteListener(sel.err, false)
+	case !sel.listenerRead:
 		// The one receive from served that the wait did not make, nil included.
 		var err error
 		if got := <-served; got != nil {

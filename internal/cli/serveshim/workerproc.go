@@ -2066,6 +2066,10 @@ type selection struct {
 	cause string
 	// listenerRead reports that the wait itself consumed the public listener's result.
 	listenerRead bool
+	// listenerNoticed reports that the wait took the public listener's failure from the notice the serving loop sends
+	// before it waits for its request handlers; the serving loop's result is still to be received, and it is that same
+	// failure.
+	listenerNoticed bool
 }
 
 // shutdownDecision is the one winning reason to stop, whose winning fields are set once under the shim's mu.
