@@ -55,10 +55,6 @@ const (
 	// probeBudgetTReadLimit bounds a read of a record file the fixture has just seeded; later reads are bounded by the
 	// seeded size.
 	probeBudgetTReadLimit = 64 << 10
-	// probeBudgetTBusyText is the text of the store's busy error, which a stop's result carries when another operation
-	// kept the record lock past the stop's own bound. The external test package cannot match the unexported error
-	// itself.
-	probeBudgetTBusyText = "the ownership records were busy"
 )
 
 // probeBudgetTAbort stops the test binary from a goroutine of its own and never returns, so that the testing package
@@ -385,9 +381,13 @@ type probeBudgetTStopped struct {
 // separately by the earlier of the caller's deadline and the configured probe budget: the reading of the record at
 // the start, and the removal of the record of a process that is gone. When the budget ends first, the stop reports
 // the store busy while its caller still lives, sends nothing more and leaves the record files as they were; when the
-// caller's deadline ends first, the result is the caller's own error, returned only once the caller has ended. Each
-// row holds the lock on a file the fixture created and plants what a read or a removal under the held lock would
-// change. How long an acquisition itself waited is not observed: the rows only bound when the stop returned.
+// caller's deadline ends first, the result is the caller's own error, returned only once the caller has ended. On a
+// real clock the caller's own timer for that deadline can publish the caller's end later than the stop's watch of the
+// caller, probeTieTWatch past the deadline: a busy result that carries no caller error and was observed returned at or
+// after that instant is accepted as the legal result of the tie and logged; any other busy result of those rows fails.
+// TestProbeTieStopAtTheCallerDeadline decides the precedence in fake time. Each row holds the lock on a file the
+// fixture created and plants what a read or a removal under the held lock would change. How long an acquisition
+// itself waited is not observed: the rows only bound when the stop returned.
 func TestProbeBudgetStopLockWait(t *testing.T) {
 	terminate := []sent{{PID: workerPID, Signal: syscall.SIGTERM}}
 	const capped = 50 * time.Millisecond
@@ -437,7 +437,10 @@ func TestProbeBudgetStopLockWait(t *testing.T) {
 			launched := time.Now()
 			call := probeBudgetTStart(func() probeBudgetTStopped {
 				o := capture(func() error { return a.Stop(ctx, workerName, expected) })
-				return probeBudgetTStopped{outcome: o, callerErr: ctx.Err(), at: time.Now()}
+				// at is read first, before the caller's Err: an observed upper bound of the return, not its exact
+				// instant.
+				at := time.Now()
+				return probeBudgetTStopped{outcome: o, callerErr: ctx.Err(), at: at}
 			})
 			release := func() {
 				root.release()
@@ -480,7 +483,15 @@ func TestProbeBudgetStopLockWait(t *testing.T) {
 			if errors.Is(got.err, ownership.ErrNotOwned) || errors.Is(got.err, ownership.ErrStillRunning) {
 				t.Errorf("Stop = %v; a held record lock neither disproves ownership nor confirms a survivor", got.err)
 			}
-			if busy && got.callerErr != nil {
+			// A caller deadline earlier than the budget ends the wait for the lock on a timer of its own at the instant the
+			// caller's own timer ends the caller, and the stop watches the caller only until probeTieTWatch past that
+			// deadline: a caller whose end a real clock published later than that leaves the store's busy error a legal
+			// result, only when it carries no caller error. A busy result observed returned before that instant, or one
+			// that also carries a caller error, stays a failure. TestProbeTieStopAtTheCallerDeadline decides the
+			// precedence in fake time.
+			deadline, _ := ctx.Deadline()
+			tie := !tt.busy && busy && !callerError && !got.at.Before(deadline.Add(probeTieTWatch))
+			if busy && got.callerErr != nil && !tie {
 				t.Errorf("Stop = %v once its caller had ended (%v); an ended caller's wait has the caller's error", got.err, got.callerErr)
 			}
 			if callerError && got.callerErr == nil {
@@ -504,7 +515,6 @@ func TestProbeBudgetStopLockWait(t *testing.T) {
 			if tt.retirement {
 				anchor = takenAt
 			}
-			deadline, _ := ctx.Deadline()
 			switch {
 			case !held && got.callerErr != nil && errors.Is(got.err, got.callerErr):
 				t.Logf("not decided on this system: the caller's deadline ended %v after launch, before the stop reached its retirement", deadline.Sub(launched))
@@ -520,6 +530,10 @@ func TestProbeBudgetStopLockWait(t *testing.T) {
 				t.Errorf("signals (-want +got):\n%s", diff)
 			}
 			if !tt.busy {
+				if tie {
+					t.Logf("Stop = %v %v after the caller's deadline, with the caller's context %v: arbitrated as busy at the tie (legal)", got.err, got.at.Sub(deadline), got.callerErr)
+					return
+				}
 				if !errors.Is(got.err, context.DeadlineExceeded) || busy {
 					t.Errorf("Stop = %v; a wait that the caller's earlier deadline ended has the caller's error, not the store's busy one", got.err)
 				}

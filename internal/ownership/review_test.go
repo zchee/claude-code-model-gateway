@@ -1370,10 +1370,26 @@ func (p *goneWatch) Alive(ctx context.Context, pid int) (bool, error) {
 	return alive, err
 }
 
+const (
+	// probeTieTWatch is how long past a caller's reported deadline a stop whose wait for the record lock ended at that
+	// deadline still watches the caller's context before it classifies the result. A caller whose own end a real clock
+	// published later than that leaves the store's busy error a legal result of the tie. It is the test's own value,
+	// not the body's: the fake-time rows of TestProbeTieStopAtTheCallerDeadline fail when the body's watch differs.
+	probeTieTWatch = 25 * time.Millisecond
+	// probeBudgetTBusyText is the text of the store's busy error, which a stop's result carries when another operation
+	// kept the record lock past the stop's own bound. The external test package cannot match the unexported error
+	// itself.
+	probeBudgetTBusyText = "the ownership records were busy"
+)
+
 // TestStopRetirementWhileTheStoreIsBusy decides the stop whose process is gone after the signal but whose record
 // cannot be retired, because another operation holds the store's exclusion until the caller's deadline has passed:
-// the error is the caller's context.DeadlineExceeded, matches neither ErrNotOwned nor ErrStillRunning, and the record
-// files are exactly as they were, so that a later stop retires them. The process exits only once the holder is
+// the error is the caller's context.DeadlineExceeded, returned once the caller has ended, matches neither ErrNotOwned
+// nor ErrStillRunning, and the record files are exactly as they were, so that a later stop retires them. On a real
+// clock the caller's own timer can publish the caller's end later than the stop's watch of the caller, probeTieTWatch
+// past the deadline: a busy result that carries no caller error and was observed returned at or after that instant is
+// accepted as the legal result of the tie and logged; any other busy result fails. TestProbeTieStopAtTheCallerDeadline
+// decides the precedence in fake time. The process exits only once the holder is
 // confirmed to hold the exclusion, and the stop must have been told that the process is gone before the outcome is
 // judged, so that the deadline cannot end an exit wait instead of the retirement. It rejects a stop that reports the
 // gone process as still running or as not owned, that claims success without retiring the record, or that removes the
@@ -1438,7 +1454,19 @@ func TestStopRetirementWhileTheStoreIsBusy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	done := make(chan outcome, 1)
-	go func() { done <- capture(func() error { return a.Stop(ctx, workerName, expected) }) }()
+	// returnedAt, an observed upper bound of the return and not its exact instant, and callerAtReturn, the caller's
+	// Err as soon as Stop returned, are taken on the goroutine that called Stop before any release or cancel, written
+	// before the send on done and read only after the receive.
+	var (
+		returnedAt     time.Time
+		callerAtReturn error
+	)
+	go func() {
+		o := capture(func() error { return a.Stop(ctx, workerName, expected) })
+		returnedAt = time.Now()
+		callerAtReturn = ctx.Err()
+		done <- o
+	}()
 	var got outcome
 	select {
 	case got = <-done:
@@ -1467,11 +1495,24 @@ func TestStopRetirementWhileTheStoreIsBusy(t *testing.T) {
 	if diff := gocmp.Diff([]sent{{workerPID, syscall.SIGTERM}}, h.signals()); diff != "" {
 		t.Errorf("signals (-want +got):\n%s\nevents: %s", diff, describe(events))
 	}
+	// The wait for the exclusion ends on a timer of its own at the instant the caller's own timer ends the caller, and
+	// the stop watches the caller only until probeTieTWatch past that deadline: a caller whose end was published later
+	// than that leaves the store's busy error a legal result, only when it carries no caller error. A busy result is the
+	// busy outcome whatever else it wraps: observed returned before that instant, or carrying a caller error, it fails.
+	deadline, _ := ctx.Deadline()
+	busy := got.err != nil && strings.Contains(got.err.Error(), probeBudgetTBusyText)
+	callerError := errors.Is(got.err, context.DeadlineExceeded) || errors.Is(got.err, context.Canceled)
 	switch {
-	case !errors.Is(got.err, context.DeadlineExceeded):
-		t.Errorf("Stop = %v; want an error matching the caller's context.DeadlineExceeded\nevents: %s", got.err, describe(events))
 	case errors.Is(got.err, ownership.ErrNotOwned), errors.Is(got.err, ownership.ErrStillRunning):
 		t.Errorf("Stop = %v; a record that could not be retired neither disproves ownership nor confirms a survivor", got.err)
+	case busy && !callerError && !returnedAt.Before(deadline.Add(probeTieTWatch)):
+		t.Logf("Stop = %v %v after the caller's deadline, with the caller's context %v at its return: arbitrated as busy at the tie (legal)", got.err, returnedAt.Sub(deadline), callerAtReturn)
+	case busy:
+		t.Errorf("Stop = %v, observed returned %v after the caller's deadline; the store's busy error is a legal result only at or after %v past the deadline and only without a caller error\nevents: %s", got.err, returnedAt.Sub(deadline), probeTieTWatch, describe(events))
+	case !errors.Is(got.err, context.DeadlineExceeded):
+		t.Errorf("Stop = %v; want an error matching the caller's context.DeadlineExceeded\nevents: %s", got.err, describe(events))
+	case !errors.Is(callerAtReturn, context.DeadlineExceeded):
+		t.Errorf("Stop = %v while the caller's context was %v when it returned; the caller's error comes only once the caller has ended", got.err, callerAtReturn)
 	}
 	if diff := gocmp.Diff(before, readRaw(t, root, workerName)); diff != "" {
 		t.Errorf("the record files changed although the exclusion was never granted (-before +after):\n%s", diff)
