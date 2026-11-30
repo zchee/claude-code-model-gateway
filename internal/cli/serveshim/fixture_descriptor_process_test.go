@@ -43,7 +43,7 @@ func writeStubWorker(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "stub-worker")
 	// Exit cleanly as soon as the supervisor closes the liveness pipe on descriptor 4.
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec cat <&4 >/dev/null 2>&1\n"), 0o700); err != nil {
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec cat <&4 >/dev/null 2>&1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -587,7 +587,7 @@ func pdcTStart(t *testing.T, hooks serveshim.Hooks) (*ownedShim, *pdcTJournalFil
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "drain-claim-worker-launcher")
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec '"+exe+"' -test.run='^TestPublicDrainClaimWorker$' "+pdcTWorkerArg+" \"$@\"\n"), 0o700); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+exe+"' -test.run='^TestPublicDrainClaimWorker$' "+pdcTWorkerArg+" \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

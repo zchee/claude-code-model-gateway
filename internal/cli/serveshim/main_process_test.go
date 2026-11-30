@@ -42,8 +42,29 @@ const (
 // only in the environment of a supervisor whose test expects that worker.
 const ownedWorkerKey = "SERVESHIM_OWNED_FIXTURE_WORKER"
 
+// verFirstTScriptGuard is the first statement after the shebang of every launcher script a test hands to Run as the
+// worker executable. A supervisor may ask its worker executable for its version, by running it with the single
+// argument version, before it launches it as a worker; the guard answers with fixtureVersion on one line and exit
+// status 0, so that the question never runs the script's worker command, which starts this test binary under a test
+// selector. An invocation whose first argument is not version runs the worker command as before.
+const verFirstTScriptGuard = `[ "$1" = version ] && { echo ` + fixtureVersion + `; exit 0; }` + "\n"
+
 func TestMain(m *testing.M) {
 	venue.Require()
+	// A supervisor whose worker executable is this test binary may ask it for its version, by running it with the
+	// single argument version, before it launches it as a worker. That invocation never runs the package's tests:
+	// without the sandbox guard it is refused with a nonzero status and runs nothing; under the guard it prints
+	// fixtureVersion on one line and exits 0.
+	if slices.Equal(os.Args[1:], []string{"version"}) {
+		if os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") == "" {
+			fmt.Fprintln(os.Stderr, "serveshim test binary: refusing the version invocation: MODEL_GATEWAY_TEST_SANDBOX is not set")
+			os.Exit(2)
+		}
+		if _, err := fmt.Println(fixtureVersion); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if slices.Equal(os.Args[1:], []string{"serve-worker"}) && os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") != "" {
 		if err := ownedFixtureWorker(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

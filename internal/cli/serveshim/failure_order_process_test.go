@@ -207,7 +207,7 @@ func startOrderedShim(t *testing.T, env map[string]string, wraps ...func(context
 		t.Fatalf("test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "worker-launcher")
-	script := "#!/bin/sh\nexec '" + exe + "' -test.run='^TestReportTimeoutAgainstStop$'\n"
+	script := "#!/bin/sh\n" + verFirstTScriptGuard + "exec '" + exe + "' -test.run='^TestReportTimeoutAgainstStop$'\n"
 	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

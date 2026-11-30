@@ -261,7 +261,7 @@ func stopTLauncher(t *testing.T, home string, kind stopTChildKind) string {
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "worker-launcher")
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec '"+exe+"' -test.run='^"+test+"$'\n"), 0o700); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+exe+"' -test.run='^"+test+"$'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return launcher

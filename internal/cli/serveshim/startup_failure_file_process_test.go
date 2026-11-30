@@ -523,7 +523,7 @@ func sffTScript(t *testing.T, homeFD int, name, selector, sentinel string) {
 	if strings.ContainsRune(exe, '\'') {
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for a launcher script", exe)
 	}
-	sffTWriteNew(t, homeFD, name, []byte("#!/bin/sh\nexec '"+exe+"' '"+selector+"' -- "+sentinel+"\n"), 0o700)
+	sffTWriteNew(t, homeFD, name, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+exe+"' '"+selector+"' -- "+sentinel+"\n"), 0o700)
 }
 
 // sffTDescribe reports what the entry name in the directory dirfd is, without following a link and without opening

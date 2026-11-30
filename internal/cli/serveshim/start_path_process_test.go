@@ -360,7 +360,9 @@ func TestStopDuringLaunchDisconnectsWorker(t *testing.T) {
 		t.Fatalf("test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "worker-launcher")
-	script := "#!/bin/sh\nexec '" + exe + "' -test.run='^TestStopDuringLaunchDisconnectsWorker$'\n"
+	// The first statement answers a supervisor that asks the worker executable for its version before it launches it,
+	// with the supervisor's version and exit status 0, without running the worker command.
+	script := "#!/bin/sh\n[ \"$1\" = version ] && { echo 1.2.3; exit 0; }\nexec '" + exe + "' -test.run='^TestStopDuringLaunchDisconnectsWorker$'\n"
 	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -373,6 +375,11 @@ func TestStopDuringLaunchDisconnectsWorker(t *testing.T) {
 	// Both are written by the launch before it returns and read after launched is closed.
 	var started atomic.Pointer[exec.Cmd]
 	var startErr error
+	// startedPID is the process number of the held start's process, taken when its start succeeded, for diagnostics
+	// only: the supervisor detaches the command's process handle when it cannot reap the worker, so the handle may be
+	// gone when the test reports. Like startErr, it is written by the launch before it returns and read after launched
+	// is closed.
+	var startedPID int
 	// transfer holds the files the start hands over, copied when the start was asked for.
 	var transfer []*os.File
 	s := startPathShim(t, func(cmd *exec.Cmd) error {
@@ -383,11 +390,13 @@ func TestStopDuringLaunchDisconnectsWorker(t *testing.T) {
 			startErr = err
 			return err
 		}
+		startedPID = cmd.Process.Pid
 		started.Store(cmd)
 		// The child is started by the supervisor's own launch, so gatewaytest cannot run it; a child the supervisor
-		// failed to end is killed here.
+		// failed to end is killed here, through the command's own handle. A handle the supervisor detached is not
+		// used: the child is then no longer known to be this process's, and no process is looked up by its number.
 		t.Cleanup(func() {
-			if cmd.ProcessState == nil {
+			if cmd.ProcessState == nil && cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
 		})
@@ -478,7 +487,7 @@ func TestStopDuringLaunchDisconnectsWorker(t *testing.T) {
 	}
 	// The supervisor reaped it: its own command carries the exit, which a process number could not prove.
 	if cmd := started.Load(); cmd.ProcessState == nil {
-		t.Errorf("the worker %d started after the stop was not waited for", cmd.Process.Pid)
+		t.Errorf("the worker %d started after the stop was not waited for", startedPID)
 	}
 	// The worker's descriptors are closed and nothing reserved for it is left open.
 	if diff := gocmp.Diff(before, openDescriptors()); diff != "" {

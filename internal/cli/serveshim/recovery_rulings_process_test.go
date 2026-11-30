@@ -196,7 +196,7 @@ func startRecoveryShim(t *testing.T, stderr *recoveryStderr, hooks serveshim.Hoo
 	// The launcher runs this binary again as the owned eligibility child, which TestEndpointEligibility dispatches on
 	// the control key; the pattern must name that test exactly, or the child runs no test and never reports.
 	launcher := filepath.Join(home, "worker-launcher")
-	script := "#!/bin/sh\nexec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
+	script := "#!/bin/sh\n" + verFirstTScriptGuard + "exec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
 	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

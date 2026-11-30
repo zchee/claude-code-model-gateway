@@ -583,7 +583,7 @@ func startOwnedShim(t *testing.T, env map[string]string, wrap func(context.Conte
 		t.Fatalf("test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "worker-launcher")
-	script := "#!/bin/sh\nexec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
+	script := "#!/bin/sh\n" + verFirstTScriptGuard + "exec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
 	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

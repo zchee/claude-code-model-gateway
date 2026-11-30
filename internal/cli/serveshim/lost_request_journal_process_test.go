@@ -452,7 +452,7 @@ func lwtTStart(t *testing.T, hooks serveshim.Hooks) (*ownedShim, *lwtTJournalFil
 		t.Fatalf("test infrastructure: test executable path %q cannot be quoted for the launcher script", exe)
 	}
 	launcher := filepath.Join(home, "test-worker-launcher")
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec '"+exe+"' -test.run='^TestLostRequestJournal$'\n"), 0o700); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n"+verFirstTScriptGuard+"exec '"+exe+"' -test.run='^TestLostRequestJournal$'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
