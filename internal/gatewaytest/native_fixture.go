@@ -91,6 +91,7 @@ const (
 	nativeLifeMargin   = time.Second
 	nativeReportFixed  = 57
 	nativeReportRecord = 34
+	nativeImageIDLen   = 16 // The scripted AUTH's executed-image device and inode, big-endian.
 )
 
 const (
@@ -274,9 +275,9 @@ type NativeTrial struct {
 	listener   *net.UnixListener
 	pending    map[NativeRole][nativeSecretLen]byte
 	consumed   map[NativeRole]bool
-	// tickets holds a worker trial's banks by role and burned marks each ticket an accept consumed or cancelled;
-	// ticketsFile is the trial's own tickets file, by which Close recognizes the entry. All three are nil in other
-	// trials.
+	// tickets holds a worker or scripted trial's banks by role and burned marks each ticket an accept consumed or
+	// cancelled; ticketsFile is the trial's own tickets file, by which Close recognizes the entry. All three are nil
+	// in other trials.
 	tickets     map[NativeRole][][nativeSecretLen]byte
 	burned      map[NativeRole][]bool
 	ticketsFile *os.File
@@ -284,6 +285,9 @@ type NativeTrial struct {
 	spawned     int
 	peers       []*NativePeer
 	closed      bool
+	// probes is a scripted trial's environment selection, fixed when it is staged and never changed after; every
+	// ADMIT of the trial carries it.
+	probes NativeVersionEnv
 }
 
 // PrepareNativeFixture verifies the job image and stages one role in a private sandbox directory.
@@ -563,7 +567,7 @@ func lifetime(role NativeRole) time.Duration {
 	switch role {
 	case NativeWorker:
 		return nativeWorkerLife
-	case NativeVersion, NativeVersionHang:
+	case NativeVersion, NativeVersionHang, NativeScriptedVersion:
 		return nativeLongLife
 	default:
 		return nativeShortLife
@@ -640,8 +644,9 @@ func (p *NativePeer) authenticate(ctx context.Context, capability [nativeSecretL
 }
 
 // authenticatePrefixed is the one AUTH comparison of every role: the CHALLENGE carries prefix before the fresh
-// nonce (a worker trial's ticket index, nothing for the other roles), and the AUTH must return that nonce, the
-// capability, the kernel's process ID of the peer and the linked job tag.
+// nonce (a ticket index in a worker or scripted trial, nothing for the other roles), and the AUTH must return that
+// nonce, the capability, the kernel's process ID of the peer and the linked job tag. The scripted role's AUTH also
+// carries the device and inode of the image it executes, which must be the trial's retained staged file.
 func (p *NativePeer) authenticatePrefixed(ctx context.Context, prefix []byte, capability [nativeSecretLen]byte, deadline time.Time) error {
 	uid, pid, err := peerCredentials(p.conn)
 	if err != nil {
@@ -657,11 +662,16 @@ func (p *NativePeer) authenticatePrefixed(ctx context.Context, prefix []byte, ca
 	if err := p.send(ctx, deadline, nativeOpChallenge, slices.Concat(prefix, challenge[:])); err != nil {
 		return err
 	}
-	auth, err := p.receive(ctx, deadline, nativeOpAuth, 3*nativeSecretLen+4)
+	length := 3*nativeSecretLen + 4
+	if p.role == NativeScriptedVersion {
+		length += nativeImageIDLen
+	}
+	auth, err := p.receive(ctx, deadline, nativeOpAuth, length)
 	if err != nil {
 		return err
 	}
 	claimed := binary.BigEndian.Uint32(auth[2*nativeSecretLen:])
+	image := auth[3*nativeSecretLen+4:]
 	switch {
 	case subtle.ConstantTimeCompare(auth[:nativeSecretLen], challenge[:]) != 1:
 		return fmt.Errorf("%w: challenge mismatch", ErrNativeProtocol)
@@ -669,8 +679,10 @@ func (p *NativePeer) authenticatePrefixed(ctx context.Context, prefix []byte, ca
 		return fmt.Errorf("%w: capability mismatch", ErrNativeProtocol)
 	case int64(claimed) != int64(pid):
 		return fmt.Errorf("%w: reported process differs from the kernel peer", ErrNativeProtocol)
-	case !bytes.Equal(auth[2*nativeSecretLen+4:], p.trial.id.tag[:]):
+	case !bytes.Equal(auth[2*nativeSecretLen+4:3*nativeSecretLen+4], p.trial.id.tag[:]):
 		return fmt.Errorf("%w: job tag differs from the linked tag", ErrNativeProtocol)
+	case p.role == NativeScriptedVersion && (binary.BigEndian.Uint64(image) != p.trial.stagedID.dev || binary.BigEndian.Uint64(image[8:]) != p.trial.stagedID.ino):
+		return fmt.Errorf("%w: executed image is not the staged image", ErrNativeProtocol)
 	}
 	p.pid = pid
 	p.state = nativeAuthenticated
@@ -781,6 +793,8 @@ const (
 	nativePrinted
 	nativeFinished
 	nativeFailed
+	nativeReleased // A scripted exit script was released; its PRINTED is due.
+	nativeHeld     // A scripted hold was released; nothing more is read or sent.
 )
 
 // NativePeer is one authenticated fixture connection. Its methods are the protocol's typed transitions; an operation
@@ -796,6 +810,7 @@ type NativePeer struct {
 	mu     sync.Mutex
 	state  nativeState
 	worker *nativeWorkerState // Set by AdmitWorker; guarded by mu like state.
+	hold   bool               // Set by AdmitScripted for a hold script; guarded by mu like state.
 }
 
 // NativeReport is the detached role's observation of its own process.
@@ -947,9 +962,9 @@ func (p *NativePeer) bind(bound int) error {
 // Admit admits a non-detached peer after the consumer bound it to the launch it intended. bound is the process ID
 // the consumer owns: its still-owned child, or for the grandchild the PID the stand-in reported by Spawn. A peer
 // whose kernel process ID differs is refused and closed, and its capability stays consumed. A worker peer is
-// admitted only by AdmitWorker.
+// admitted only by AdmitWorker and a scripted peer only by AdmitScripted.
 func (p *NativePeer) Admit(bound int) error {
-	return p.transition(p.role != NativeDetached && p.role != NativeWorker, []nativeState{nativeAuthenticated}, func() error {
+	return p.transition(p.role != NativeDetached && p.role != NativeWorker && p.role != NativeScriptedVersion, []nativeState{nativeAuthenticated}, func() error {
 		if err := p.bind(bound); err != nil {
 			return err
 		}
@@ -1182,9 +1197,10 @@ func (p *NativePeer) RequestVersion(ctx context.Context) error {
 	})
 }
 
-// Acknowledge sends RECEIVED to a version role that reported PRINTED; only then may the fixture exit.
+// Acknowledge sends RECEIVED to a version role, or to a scripted exit script, that reported PRINTED; only then may
+// the fixture exit. A scripted hold never reports PRINTED and is never acknowledged.
 func (p *NativePeer) Acknowledge(ctx context.Context) error {
-	return p.transition(p.role == NativeVersion, []nativeState{nativePrinted}, func() error {
+	return p.transition(p.role == NativeVersion || p.role == NativeScriptedVersion, []nativeState{nativePrinted}, func() error {
 		if err := p.send(ctx, p.end, nativeOpReceived, nil); err != nil {
 			return err
 		}

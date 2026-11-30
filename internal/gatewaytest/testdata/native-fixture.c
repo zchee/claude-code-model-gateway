@@ -100,6 +100,18 @@ enum {
 #define MODE_EXIT_AFTER_TERM 1
 #define MODE_STAY_AFTER_TERM 2
 
+// The scripted role. Its AUTH ends with the executed image's device and inode; its ADMIT is the environment mask,
+// what follows the output (0 exit, 1 hold), the exit status, the output kind and a length-prefixed operand.
+#define IMAGE_ID           16
+#define SCRIPT_ADMIT_FIXED 6
+#define SCRIPT_MAX_LINE    96
+#define SCRIPT_ADMIT_MAX   (SCRIPT_ADMIT_FIXED + SCRIPT_MAX_LINE)
+#define SCRIPT_MAX_PART    UINT32_C(999999999)
+#define SCRIPT_MIN_COUNT   8
+#define SCRIPT_MAX_COUNT   8192
+#define SCRIPT_MAX_EXIT    4096
+#define SCRIPT_CATALOG     2  // The environment catalog's keys; every mask bit from this one up is reserved.
+
 static const char job_hex[] = FIXTURE_JOB;
 
 // Role lifetimes, measured from image entry (or from the fork for the grandchild). The protocol uses the whole
@@ -392,8 +404,9 @@ static const char *parse_u64(const char *p, uint64_t *out) {
 }
 
 // The basename grammar is mgwf1.<role>.<controller-pid>.<id>.<cap>[.<gcap>]; only a stand-in may carry gcap and the
-// grandchild role is never accepted at image entry. The worker family carries no capability in its name:
-// mgwf1.w.<controller-pid>.<id>.<tickets-dev>.<tickets-ino> names the tickets file beside the image by its identity.
+// grandchild role is never accepted at image entry. The worker family and the scripted role carry no capability in
+// their name: mgwf1.<w|a>.<controller-pid>.<id>.<tickets-dev>.<tickets-ino> names the tickets file beside the image
+// by its identity.
 static int parse_locator(struct fixture *f) {
   const char *base;
   const char *p;
@@ -412,6 +425,7 @@ static int parse_locator(struct fixture *f) {
     case 'v':
     case 'h':
     case 'w':
+    case 'a':
       f->role = *p;
       break;
     default:
@@ -428,7 +442,7 @@ static int parse_locator(struct fixture *f) {
   if (parse_hex_field(&p, id_bytes, f->id) != 0 || *p++ != '.') {
     return -1;
   }
-  if (f->role == 'w') {
+  if (f->role == 'w' || f->role == 'a') {
     p = parse_u64(p, &f->tickets_dev);
     if (p == NULL || *p++ != '.') {
       return -1;
@@ -668,11 +682,20 @@ static void expect_frame(const struct fixture *f, uint8_t op, uint8_t *payload, 
   }
 }
 
-static int peer_matches(int fd, pid_t controller) {
+// Returns 1 when the connected peer is the controller by its kernel UID and PID, and 0 otherwise. When gone is not
+// NULL and a credential query failed only because the other end has already disconnected (ENOTCONN), *gone is set:
+// that is a lost controller, not a credential that failed to verify. Either way the peer is not accepted.
+static int peer_credentials(int fd, pid_t controller, int *gone) {
 #if defined(__linux__)
   struct ucred cred;
   socklen_t len = sizeof cred;
-  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len != sizeof cred) {
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+    if (gone != NULL && errno == ENOTCONN) {
+      *gone = 1;
+    }
+    return 0;
+  }
+  if (len != sizeof cred) {
     return 0;
   }
   return cred.uid == geteuid() && cred.pid == controller;
@@ -681,15 +704,30 @@ static int peer_matches(int fd, pid_t controller) {
   pid_t pid = 0;
   socklen_t len = sizeof cred;
   socklen_t pid_len = sizeof pid;
-  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len) != 0 || len != sizeof cred ||
-      cred.cr_version != XUCRED_VERSION) {
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len) != 0) {
+    if (gone != NULL && errno == ENOTCONN) {
+      *gone = 1;
+    }
     return 0;
   }
-  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_len) != 0 || pid_len != sizeof pid) {
+  if (len != sizeof cred || cred.cr_version != XUCRED_VERSION) {
+    return 0;
+  }
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_len) != 0) {
+    if (gone != NULL && errno == ENOTCONN) {
+      *gone = 1;
+    }
+    return 0;
+  }
+  if (pid_len != sizeof pid) {
     return 0;
   }
   return cred.cr_uid == geteuid() && pid == controller;
 #endif
+}
+
+static int peer_matches(int fd, pid_t controller) {
+  return peer_credentials(fd, controller, NULL);
 }
 
 static void connect_controller(struct fixture *f, int64_t deadline) {
@@ -734,21 +772,31 @@ static void connect_controller(struct fixture *f, int64_t deadline) {
     }
     finish(EXIT_OBSERVATION);
   }
+  if (f->role == 'a') {
+    // The scripted role tells a controller that disconnected before its credentials could be read (74) from
+    // credentials that differ or cannot be verified (64); both end it before any AUTH.
+    int gone = 0;
+    if (!peer_credentials(f->sock, f->controller, &gone)) {
+      finish(gone ? EXIT_OBSERVATION : EXIT_UNADMITTED);
+    }
+    return;
+  }
   if (!peer_matches(f->sock, f->controller)) {
     finish(EXIT_UNADMITTED);
   }
 }
 
-// Authenticates over the control connection and receives ADMIT into admission, whose capacity is the role's
-// admission payload: the detached role and the worker receive one, the others none. A worker-family launch reads
-// the ticket index the CHALLENGE names before its nonce and presents that ticket of its bank instead of cap; an
-// index beyond the bank ends it with no AUTH.
-static void handshake(struct fixture *f, const uint8_t *cap, uint8_t *admission, size_t capacity, int64_t deadline) {
+// Connects and answers the CHALLENGE with AUTH: the nonce, the capability, this process's ID and the job tag. A
+// worker-family or scripted launch reads the ticket index the CHALLENGE names before its nonce and presents that
+// ticket of its bank instead of cap; an index beyond the bank, like a CHALLENGE of another length, ends it with
+// status 65 and no AUTH. image is NULL for every role but the scripted one, whose AUTH then also carries the
+// executed image's device and inode.
+static void authenticate(struct fixture *f, const uint8_t *cap, const uint8_t *image, int64_t deadline) {
   uint8_t challenge[1 + SECRET_LEN];
-  uint8_t auth[3 * SECRET_LEN + 4];
+  uint8_t auth[3 * SECRET_LEN + 4 + IMAGE_ID];
+  size_t auth_len = 3 * SECRET_LEN + 4;
   uint8_t tag[SECRET_LEN];
   size_t prefix = f->indexed ? 1 : 0;
-  size_t admit = f->role == 'd' ? DETACHED_ADMIT : f->role == 'w' ? WORKER_ADMIT : 0;
   if (decode_hex(job_hex, strlen(job_hex), tag) != 0) {
     finish(EXIT_UNADMITTED);
   }
@@ -764,7 +812,18 @@ static void handshake(struct fixture *f, const uint8_t *cap, uint8_t *admission,
   memcpy(auth + SECRET_LEN, cap, SECRET_LEN);
   put_u32(auth + 2 * SECRET_LEN, (uint32_t)getpid());
   memcpy(auth + 2 * SECRET_LEN + 4, tag, SECRET_LEN);
-  send_frame(f, OP_AUTH, auth, sizeof auth, deadline);
+  if (image != NULL) {
+    memcpy(auth + auth_len, image, IMAGE_ID);
+    auth_len += IMAGE_ID;
+  }
+  send_frame(f, OP_AUTH, auth, auth_len, deadline);
+}
+
+// Authenticates and receives ADMIT into admission, whose capacity is the role's admission payload: the detached
+// role and the worker receive one, the others none.
+static void handshake(struct fixture *f, const uint8_t *cap, uint8_t *admission, size_t capacity, int64_t deadline) {
+  size_t admit = f->role == 'd' ? DETACHED_ADMIT : f->role == 'w' ? WORKER_ADMIT : 0;
+  authenticate(f, cap, NULL, deadline);
   expect_frame(f, OP_ADMIT, admission, capacity, admit, deadline);
 }
 
@@ -1280,6 +1339,11 @@ static void load_tickets(struct fixture *f, int for_worker) {
       st.st_size >= (off_t)sizeof data) {
     _exit(EXIT_UNADMITTED);
   }
+  // The scripted role's file has exactly one shape, the header and one version ticket; its size is checked on the
+  // open descriptor before any byte is read.
+  if (f->role == 'a' && st.st_size != TICKETS_FIXED + SECRET_LEN) {
+    _exit(EXIT_UNADMITTED);
+  }
   for (;;) {
     ssize_t n = read(fd, data + got, sizeof data - got);
     if (n > 0) {
@@ -1298,6 +1362,9 @@ static void load_tickets(struct fixture *f, int for_worker) {
   }
   versions = data[0];
   workers = data[1];
+  if (f->role == 'a' && (versions != 1 || workers != 0)) {
+    _exit(EXIT_UNADMITTED);  // The scripted role's counts are exactly one version ticket and no worker ticket.
+  }
   if (versions > MAX_BANK || workers > MAX_BANK || versions + workers == 0 ||
       got != TICKETS_FIXED + (versions + workers) * SECRET_LEN) {
     _exit(EXIT_UNADMITTED);
@@ -2432,6 +2499,324 @@ static int run_worker_family(struct fixture *f, int argc, char **argv) {
   return run_worker(f);
 }
 
+// The executed image's device and inode, from the kernel's record of the image this process runs and never from
+// argv or a path: on Linux the file /proc/self/exe resolves to, on macOS the file-backed region that holds this
+// function's own code. Any other answer, or no file-backed region holding that address, is a failure.
+static int self_image(uint64_t *dev, uint64_t *ino) {
+#if defined(__linux__)
+  struct stat st;
+  if (stat("/proc/self/exe", &st) != 0 || !S_ISREG(st.st_mode)) {
+    return -1;
+  }
+  *dev = device_of(&st);
+  *ino = (uint64_t)st.st_ino;
+#else
+  struct proc_regionwithpathinfo info;
+  uint64_t probe = (uint64_t)(uintptr_t)&self_image;
+  int n;
+  memset(&info, 0, sizeof info);
+  n = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, probe, &info, (int)sizeof info);
+  if (n != (int)sizeof info || info.prp_prinfo.pri_address > probe ||
+      probe - info.prp_prinfo.pri_address >= info.prp_prinfo.pri_size || info.prp_vip.vip_path[0] == '\0' ||
+      (info.prp_vip.vip_vi.vi_stat.vst_mode & S_IFMT) != S_IFREG) {
+    return -1;
+  }
+  *dev = (uint64_t)info.prp_vip.vip_vi.vi_stat.vst_dev;  // Already the unsigned bit pattern of Darwin's dev_t.
+  *ino = info.prp_vip.vip_vi.vi_stat.vst_ino;
+#endif
+  return 0;
+}
+
+// Establishes the scripted role's own image identity before anything else is used and refuses an alias: the entry
+// its locator names, looked up in its directory without following a final symlink, must be this user's regular file
+// with exactly the executed image's identity. Every refusal exits 64 before the controller is contacted.
+static void verify_executed_image(const struct fixture *f, uint8_t *image) {
+  char dir[PATH_MAX];
+  char *slash;
+  struct stat st;
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  int dfd;
+  int rc;
+  if (self_image(&dev, &ino) != 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  memcpy(dir, f->exe, sizeof dir);
+  slash = strrchr(dir, '/');
+  if (slash == NULL || slash == dir) {
+    _exit(EXIT_UNADMITTED);
+  }
+  *slash = '\0';
+  dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dfd < 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  rc = fstatat(dfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW);
+  if (close(dfd) != 0 || rc != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || device_of(&st) != dev ||
+      (uint64_t)st.st_ino != ino) {
+    _exit(EXIT_UNADMITTED);
+  }
+  put_u64(image, dev);
+  put_u64(image + 8, ino);
+}
+
+// One validated script: what it selected and the exact stdout bytes it writes.
+struct script {
+  uint8_t mask;
+  uint8_t after;
+  uint8_t status;
+  char out[SCRIPT_MAX_COUNT];
+  size_t len;
+};
+
+// Receives ADMIT within the handshake deadline and validates it whole before anything else happens. A frame that
+// is not ADMIT, or whose advertised length no script has, ends the process from its header, before a payload byte is
+// read; a reserved mask bit, an unknown after or output kind, a hold with a nonzero status, an operand length that
+// is not the rest of the payload, or an operand its kind does not allow ends it after. All of these exit 65; an end
+// of stream inside the frame exits 74. The expanded output is built here, never carried by a frame.
+static void receive_script(struct fixture *f, struct script *s, int64_t deadline) {
+  uint8_t admit[SCRIPT_ADMIT_MAX];
+  const uint8_t *operand = admit + SCRIPT_ADMIT_FIXED;
+  size_t len = 0;
+  size_t operand_len;
+  uint8_t kind;
+  if (recv_header(f, &len, deadline) != OP_ADMIT || len < SCRIPT_ADMIT_FIXED || len > sizeof admit) {
+    finish(EXIT_PROTOCOL);
+  }
+  read_exact(f, admit, len, deadline);
+  s->mask = admit[0];
+  s->after = admit[1];
+  s->status = admit[2];
+  kind = admit[3];
+  operand_len = ((size_t)admit[4] << 8) | admit[5];
+  if ((s->mask >> SCRIPT_CATALOG) != 0 || s->after > 1 || (s->after == 1 && s->status != 0) ||
+      SCRIPT_ADMIT_FIXED + operand_len != len) {
+    finish(EXIT_PROTOCOL);
+  }
+  switch (kind) {
+    case 0:
+      if (operand_len != 0) {
+        finish(EXIT_PROTOCOL);
+      }
+      s->len = 0;
+      break;
+    case 1:
+      if (operand_len < 1 || operand_len > SCRIPT_MAX_LINE) {
+        finish(EXIT_PROTOCOL);
+      }
+      for (size_t i = 0; i < operand_len; i++) {
+        if (operand[i] < 0x20 || operand[i] > 0x7e) {
+          finish(EXIT_PROTOCOL);
+        }
+      }
+      memcpy(s->out, operand, operand_len);
+      s->out[operand_len] = '\n';
+      s->len = operand_len + 1;
+      break;
+    case 2: {
+      size_t n = 0;
+      if (operand_len != 12) {
+        finish(EXIT_PROTOCOL);
+      }
+      for (int i = 0; i < 3; i++) {
+        uint32_t part = ((uint32_t)operand[4 * i] << 24) | ((uint32_t)operand[4 * i + 1] << 16) |
+                        ((uint32_t)operand[4 * i + 2] << 8) | operand[4 * i + 3];
+        if (part > SCRIPT_MAX_PART) {
+          finish(EXIT_PROTOCOL);
+        }
+        n = append_decimal(s->out, n, part);
+        s->out[n++] = i < 2 ? '.' : '\n';
+      }
+      s->len = n;
+      break;
+    }
+    case 3: {
+      size_t count;
+      if (operand_len != 2) {
+        finish(EXIT_PROTOCOL);
+      }
+      count = ((size_t)operand[0] << 8) | operand[1];
+      if (count < SCRIPT_MIN_COUNT || count > SCRIPT_MAX_COUNT || (s->after == 0 && count > SCRIPT_MAX_EXIT)) {
+        finish(EXIT_PROTOCOL);
+      }
+      memcpy(s->out, "1.2.5+", 6);
+      memset(s->out + 6, 'a', count - 7);
+      s->out[count - 1] = '\n';
+      s->len = count;
+      break;
+    }
+    default:
+      finish(EXIT_PROTOCOL);
+  }
+}
+
+// Reports the invocation: argc, whether argv[1] is exactly "version" (never with fewer than two arguments), and for
+// each catalog key the mask selects, in bit order, 0 when it is absent, 1 when it is present exactly once with its
+// expected value and 2 otherwise, a repeated key included. No argument or value is sent.
+static void announce(const struct fixture *f, int argc, char **argv, uint8_t mask) {
+  static const char *const keys[SCRIPT_CATALOG] = {"SERVESHIM_LAUNCH_CHOICE_SUPPLIED",
+                                                   "SERVESHIM_LAUNCH_CHOICE_AMBIENT"};
+  static const char *const expected[SCRIPT_CATALOG] = {"supplied", "ambient"};
+  uint8_t payload[5 + SCRIPT_CATALOG];
+  size_t len = 5;
+  put_u32(payload, (uint32_t)argc);
+  payload[4] = (uint8_t)(argc >= 2 && strcmp(argv[1], "version") == 0);
+  for (int bit = 0; bit < SCRIPT_CATALOG; bit++) {
+    const char *value = NULL;
+    int found;
+    if ((mask & (1u << bit)) == 0) {
+      continue;
+    }
+    found = env_single(keys[bit], &value);
+    payload[len++] = (uint8_t)(found == 0 ? 0 : found == 1 && strcmp(value, expected[bit]) == 0 ? 1 : 2);
+  }
+  send_frame(f, OP_ANNOUNCE, payload, len, NO_DEADLINE);
+}
+
+// Classifies the controller once poll reported it, consuming nothing: a waiting byte is a frame that no state after
+// RELEASE accepts here, 65; an end of stream, a connection error or a hang-up with nothing to read is the
+// controller's loss, 74. Returns only when nothing is there after all.
+static void controller_event(const struct fixture *f, short revents) {
+  uint8_t byte;
+  ssize_t n;
+  do {
+    n = recv(f->sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n > 0) {
+    finish(EXIT_PROTOCOL);
+  }
+  if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+}
+
+// Polls the controller once without waiting and classifies whatever it reports.
+static void check_controller(const struct fixture *f) {
+  struct pollfd pfd;
+  int n;
+  do {
+    pfd.fd = f->sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    n = poll(&pfd, 1, 0);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  if (n > 0) {
+    controller_event(f, pfd.revents);
+  }
+}
+
+// Writes the selected bytes to stdout without blocking, so the controller is watched for the whole write: before
+// every write, and in the one poll that waits for room when the pipe is full. A short write goes on where it
+// stopped and an interrupted one is retried. Returns 1 once every byte was written. A reader that went away
+// (EPIPE, since SIGPIPE is ignored) returns 0 for a hold, which then stays held, and ends an exit script with 74, so
+// a broken pipe never becomes the exit a script selected; every other failure is 74. Nothing touches stdout when
+// there is nothing to write. The wait has no deadline of its own: the entry alarm bounds it.
+static int write_output(const struct fixture *f, const struct script *s) {
+  size_t done = 0;
+  int flags;
+  if (s->len == 0) {
+    return 1;
+  }
+  flags = fcntl(STDOUT_FILENO, F_GETFL);
+  if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  while (done < s->len) {
+    ssize_t n;
+    check_controller(f);
+    n = write(STDOUT_FILENO, s->out + done, s->len - done);
+    if (n > 0) {
+      done += (size_t)n;
+    } else if (n < 0 && errno == EPIPE) {
+      if (s->after == 1) {
+        return 0;
+      }
+      finish(EXIT_OBSERVATION);
+    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      struct pollfd fds[2];
+      int ready;
+      fds[0].fd = f->sock;
+      fds[0].events = POLLIN;
+      fds[0].revents = 0;
+      fds[1].fd = STDOUT_FILENO;
+      fds[1].events = POLLOUT;
+      fds[1].revents = 0;
+      ready = poll(fds, 2, -1);
+      if (ready < 0 && errno != EINTR) {
+        finish(EXIT_OBSERVATION);
+      }
+      if (ready > 0 && fds[0].revents != 0) {
+        controller_event(f, fds[0].revents);
+      }
+      if (ready > 0 && (fds[1].revents & POLLNVAL) != 0) {
+        finish(EXIT_OBSERVATION);
+      }
+    } else if (n == 0 || errno != EINTR) {
+      finish(EXIT_OBSERVATION);
+    }
+  }
+  return 1;
+}
+
+// A hold sends nothing more and reads nothing: it waits, with no deadline of its own, until its alarm, its owner's
+// kill or a controller event ends it. Any byte from the controller ends it with 65, the controller's loss with 74.
+static _Noreturn void hold_silently(const struct fixture *f) {
+  for (;;) {
+    struct pollfd pfd;
+    int n;
+    pfd.fd = f->sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    n = poll(&pfd, 1, -1);
+    if (n < 0 && errno != EINTR) {
+      finish(EXIT_OBSERVATION);
+    }
+    if (n > 0) {
+      controller_event(f, pfd.revents);
+    }
+  }
+}
+
+// The scripted version role. main armed the 20-second alarm at entry and nothing arms it again; the handshake through
+// ADMIT is bounded by entry + 3 s and every later wait by that alarm alone, so an expiry is its SIGALRM. The role
+// identifies its executed image and loads its one ticket before contacting the controller, reports its invocation
+// and writes stdout only after RELEASE. An exit script writes its bytes whole, then sends PRINTED, and its status is
+// committed only after a complete RECEIVED; a hold writes its bytes and then sends nothing at all. A lost controller
+// before RECEIVED is 74 in every state. It starts no process and never writes to stderr or reads stdin.
+static int run_scripted(struct fixture *f, int argc, char **argv) {
+  static struct script s;
+  uint8_t image[IMAGE_ID];
+  int64_t handshake_deadline = f->entry + HANDSHAKE_NS;
+  f->indexed = 1;
+  verify_executed_image(f, image);
+  load_tickets(f, 0);
+  // The handshake's cutoff is absolute, measured from entry: checked before authentication starts, since the checks
+  // above spent part of it, and again once ADMIT was received whole, so a script admitted past it is never
+  // announced. Past the cutoff the role ends 75.
+  if (monotonic_ns() >= handshake_deadline) {
+    finish(EXIT_DEADLINE);
+  }
+  authenticate(f, NULL, image, handshake_deadline);
+  receive_script(f, &s, handshake_deadline);
+  if (monotonic_ns() >= handshake_deadline) {
+    finish(EXIT_DEADLINE);
+  }
+  announce(f, argc, argv, s.mask);
+  expect_frame(f, OP_RELEASE, NULL, 0, 0, NO_DEADLINE);
+  if (s.after == 1) {
+    (void)write_output(f, &s);
+    hold_silently(f);
+  }
+  (void)write_output(f, &s);
+  check_controller(f);
+  send_frame(f, OP_PRINTED, NULL, 0, NO_DEADLINE);
+  expect_frame(f, OP_RECEIVED, NULL, 0, 0, NO_DEADLINE);
+  _exit(s.status);
+}
+
 int main(int argc, char **argv) {
   struct itimerval timer;
   struct fixture f;
@@ -2464,6 +2849,8 @@ int main(int argc, char **argv) {
       return run_hang(&f);
     case 'w':
       return run_worker_family(&f, argc, argv);
+    case 'a':
+      return run_scripted(&f, argc, argv);
     default:
       return EXIT_UNADMITTED;
   }

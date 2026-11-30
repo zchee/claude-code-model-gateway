@@ -144,7 +144,8 @@ func PrepareNativeWorker(env Environment, dir string, versions, workers int) (*N
 
 // AcceptLaunch authenticates and consumes one indexed ticket without admitting or owning the child.
 //
-// role is NativeVersion or NativeWorker and index is zero-based within that role's bank. A ticket authorizes one
+// role is NativeVersion or NativeWorker in a worker trial and NativeScriptedVersion in a scripted trial, and index
+// is zero-based within that role's bank; a trial holds no bank for any other role. A ticket authorizes one
 // authentication attempt: it is consumed when a connection is accepted for it, before authentication, and a failed
 // authentication never restores it; a later call for it returns ErrNativeCapabilityConsumed before any listener
 // I/O. When no connection arrives before ctx ends or the accept limit passes, the ticket is cancelled for good and a
@@ -157,7 +158,7 @@ func (t *NativeTrial) AcceptLaunch(ctx context.Context, role NativeRole, index i
 	t.mu.Lock()
 	closed := t.closed
 	bank := t.tickets[role]
-	inBudget := (role == NativeVersion || role == NativeWorker) && index >= 0 && index < len(bank)
+	inBudget := (role == NativeVersion || role == NativeWorker || role == NativeScriptedVersion) && index >= 0 && index < len(bank)
 	var ticket [nativeSecretLen]byte
 	burned := false
 	if inBudget {
