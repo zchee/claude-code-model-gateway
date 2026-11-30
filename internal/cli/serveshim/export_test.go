@@ -91,6 +91,13 @@ type Hooks struct {
 
 	// SupervisorReady exposes the initialized supervisor before serving or launching a worker.
 	SupervisorReady func(*shim)
+	// PublicationAdmission runs with the worker's pid in every publication of a worker's pid record, the provisional
+	// one and the eligible one, after its evidence was taken and before it takes publishMu and its final admission;
+	// no lock is held while it runs, and the publication goes on only once it returns.
+	PublicationAdmission func(pid int)
+	// BirthRecorded runs with the worker's pid inside publishMu once the birth store reported that it published that
+	// worker's birth record; the publication releases publishMu only once it returns.
+	BirthRecorded func(pid int)
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -109,5 +116,7 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		drainClaim: hooks.DrainClaim,
 
 		supervisorReady: hooks.SupervisorReady,
+
+		publicationAdmission: hooks.PublicationAdmission, birthRecorded: hooks.BirthRecorded,
 	})
 }
