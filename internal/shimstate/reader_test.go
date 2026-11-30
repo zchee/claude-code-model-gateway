@@ -757,6 +757,20 @@ func TestReaderRead(t *testing.T) {
 			unchanged: []string{"guardian.pid.json"},
 			samples:   []int{shimTRecordedPID},
 		},
+		// The source's "a matching start-time record identifies a command-hidden process without retiring it": the
+		// recorded lifetime alone identifies the supervisor, so a live sample whose command line is empty keeps it.
+		"success: a recorded supervisor alive in its recorded lifetime with an empty command line is starting and its record is kept": {
+			prepare: func(s *shimTReading) {
+				// shimTSample substitutes a command for an empty argv, so the sample's argv is emptied after it.
+				hidden := shimTSample(shimTRecordedPID, shimTTokenA)
+				hidden.Argv = []string{}
+				s.recorded(shimTTokenA, &shimTProcess{id: hidden})
+			},
+			want:      starting(),
+			files:     &shimTFiles{JSON: true, Mirror: true},
+			unchanged: []string{"guardian.pid.json", "guardian.pid"},
+			samples:   []int{shimTRecordedPID},
+		},
 		"success: a recorded supervisor whose live sample has no start token is kept": {
 			prepare:   func(s *shimTReading) { s.recorded(shimTTokenA, live("")) },
 			want:      starting(),
