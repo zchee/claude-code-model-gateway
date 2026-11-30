@@ -98,6 +98,8 @@ type Hooks struct {
 	// BirthRecorded runs with the worker's pid inside publishMu once the birth store reported that it published that
 	// worker's birth record; the publication releases publishMu only once it returns.
 	BirthRecorded func(pid int)
+	// ExitHandled runs with the worker's pid when the worker's exit watcher returns.
+	ExitHandled func(pid int)
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -118,5 +120,6 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 		supervisorReady: hooks.SupervisorReady,
 
 		publicationAdmission: hooks.PublicationAdmission, birthRecorded: hooks.BirthRecorded,
+		exitHandled: hooks.ExitHandled,
 	})
 }

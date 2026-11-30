@@ -1993,6 +1993,8 @@ type testHooks struct {
 	// birthRecorded runs with the worker's pid inside publishMu once the birth store reported that it published that
 	// worker's birth record; the publication releases publishMu only once it returns.
 	birthRecorded func(pid int)
+	// exitHandled runs with the worker's pid when the worker's exit watcher returns.
+	exitHandled func(pid int)
 }
 
 // hooksKey is the private context key of a testHooks value.
