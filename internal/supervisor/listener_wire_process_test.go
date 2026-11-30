@@ -286,9 +286,10 @@ func srv2TContinueOrder(events []srv2TEvent, written []byte) string {
 // request refused from its head alone gets its refusal without a 100: a foreign Host, a /drain or a /restart without
 // the control token, a parser refusal (an expectation on HTTP/1.0, malformed framing, a head over the byte budget), and
 // a control stop whose declared length exceeds its bound. A request whose head declares zero length is complete and
-// gets no 100. An admitted positive or chunked body, a chunked body with no payload, an admitted control stop, and an
-// ordinary upload whose size is found to exceed the relay's bound only while it is read, all get the 100 on the
-// handler's first read of the body, before any body byte is sent: the accepted socket shows the handler's first read
+// gets no 100. An admitted positive or chunked body, a chunked body with no payload, an admitted control stop, an
+// authenticated restart on a gateway with a Restart callback, and an ordinary upload whose size is found to exceed the
+// relay's bound only while it is read, all get the 100 on the handler's first read of the body, before any body byte
+// is sent: the accepted socket shows the handler's first read
 // before the write of the 100. The last is then refused with 413. The client reads every response head itself,
 // interim ones included, and sends the body only after it has seen the 100.
 func TestExpectContinueBeforeRefusal(t *testing.T) {
@@ -305,6 +306,10 @@ func TestExpectContinueBeforeRefusal(t *testing.T) {
 		wantStatuses []int
 		wantStops    int32
 		wantAcquires int32
+		// restart gives the gateway a Restart callback that records each entity it is handed and accepts it;
+		// wantRestarts are those entities in order.
+		restart      bool
+		wantRestarts []string
 	}{
 		"error: a foreign Host is refused without 100": {
 			head:         "POST /v1/messages HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
@@ -370,6 +375,13 @@ func TestExpectContinueBeforeRefusal(t *testing.T) {
 			wantStatuses: []int{100, 202},
 			wantStops:    1,
 		},
+		"success: an authenticated restart gets 100 on the first read of its entity and is handed it once": {
+			head:         "POST /restart HTTP/1.1\r\nHost: {own}\r\nContent-Type: application/json\r\nX-Model-Gateway-Control-Token: {token}\r\nExpect: 100-continue\r\nContent-Length: 49\r\n\r\n",
+			body:         `{"script":"/opt/model-gateway/bin/model-gateway"}`,
+			wantStatuses: []int{100, 202},
+			restart:      true,
+			wantRestarts: []string{`{"script":"/opt/model-gateway/bin/model-gateway"}`},
+		},
 		"error: an ordinary upload found oversize while it is read gets 100 and then 413": {
 			head:         "POST /v1/messages HTTP/1.1\r\nHost: {own}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
 			oversize:     true,
@@ -380,6 +392,16 @@ func TestExpectContinueBeforeRefusal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv2TRow(t, func(t *testing.T) {
 				hooks := &srv2THooks{}
+				var restartsMu sync.Mutex
+				var restarts []string
+				if tt.restart {
+					hooks.restart = func(_ context.Context, body []byte) error {
+						restartsMu.Lock()
+						defer restartsMu.Unlock()
+						restarts = append(restarts, string(body))
+						return nil
+					}
+				}
 				wire := srv2TStartWire(t, hooks, srv2TEcho)
 				client, subject := wire.dial(t)
 				head := srv2TExpand(tt.head, wire.own)
@@ -425,10 +447,13 @@ func TestExpectContinueBeforeRefusal(t *testing.T) {
 				if slices.Contains(tt.wantStatuses, http.StatusContinue) {
 					wantOrder = "100 Continue after the handler's first body read"
 				}
-				got := []any{statuses, srv2TContinueOrder(subject.record(), subject.written()), hooks.stops.Load(), wire.source.acquires.Load()}
-				want := []any{tt.wantStatuses, wantOrder, tt.wantStops, tt.wantAcquires}
+				restartsMu.Lock()
+				handed := slices.Clone(restarts)
+				restartsMu.Unlock()
+				got := []any{statuses, srv2TContinueOrder(subject.record(), subject.written()), hooks.stops.Load(), wire.source.acquires.Load(), handed}
+				want := []any{tt.wantStatuses, wantOrder, tt.wantStops, tt.wantAcquires, tt.wantRestarts}
 				if diff := gocmp.Diff(want, got); diff != "" {
-					t.Errorf("response heads in order, the 100 Continue on the accepted socket, stop calls, lease requests (-want +got):\n%s", diff)
+					t.Errorf("response heads in order, the 100 Continue on the accepted socket, stop calls, lease requests, restart entities (-want +got):\n%s", diff)
 				}
 			})
 		})

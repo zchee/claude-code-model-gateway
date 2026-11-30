@@ -669,6 +669,8 @@ func (s *srv2TSource) Acquire(ctx context.Context, _ workerlink.Generation) (wor
 type srv2THooks struct {
 	signs, stops       atomic.Int32
 	signGate, stopGate func()
+	// restart, when set, is the gateway's Restart callback; nil leaves /restart ordinary traffic for the relay.
+	restart func(context.Context, []byte) error
 }
 
 // srv2TGateway is the production composition for the bound port: NewGateway in front of NewLeaseRelay.
@@ -683,6 +685,7 @@ func srv2TGateway(t *testing.T, port int, source workerlink.Source, hooks *srv2T
 		Token:             srv2TToken,
 		Relay:             relay,
 		StartupGeneration: srv2TGeneration,
+		Restart:           hooks.restart,
 		Stop: func() {
 			hooks.stops.Add(1)
 			if hooks.stopGate != nil {
