@@ -164,7 +164,7 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 	}
 	// The control routes are answered by the supervisor itself, outermost; every other request reaches the relay.
 	gateway, err := supervisor.NewGateway(supervisor.Options{
-		PublicPort: bound, Token: token, Relay: handler, Stop: s.requestStop, StopAcknowledged: s.acknowledgeStop,
+		PublicPort: bound, Token: token, Relay: handler, Restart: s.restart, Stop: s.requestStop, StopAcknowledged: s.acknowledgeStop,
 		StartupGeneration: s.startupGeneration, SignIdentity: controlauth.SignSupervisorIdentity,
 	})
 	if err != nil {
