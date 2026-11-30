@@ -164,6 +164,10 @@ type shim struct {
 
 	// restartSlot, of capacity one, serializes the acceptance of restart requests; it is not guarded by mu.
 	restartSlot chan struct{}
+
+	// token is the control token Run loaded and validated once; a restart's drain request carries it, and the token
+	// file is never read again for it. It is empty for a supervisor built without Run and never changes.
+	token string
 }
 
 // restartAction is the one accepted drain of a worker generation; a later restart never renews or cancels it.
@@ -174,6 +178,10 @@ type restartAction struct {
 	deadline *time.Timer
 	// expired is set under the shim's mu by the one expiry that claimed it.
 	expired bool
+	// outcome is made under the shim's mu by the claim that makes this action the owner of its worker's end, and is
+	// nil until then. It is closed once that termination's outcome record was appended or attempted, or found not
+	// due; the worker's exit record waits for it.
+	outcome chan struct{}
 }
 
 type workerProc struct {
@@ -257,6 +265,11 @@ type workerProc struct {
 	// the barrier of the newest request record that concerns this worker; both are guarded by the shim's mu.
 	restart       *restartAction
 	lastRequested chan struct{}
+	// wasEligible is set once the worker's generation was published for relay, and barred once a restart that found
+	// it never published claimed its end, which refuses every later eligible publication of it; both are guarded by
+	// the shim's mu and never cleared.
+	wasEligible bool
+	barred      bool
 }
 
 // workerEvidence returns w's identity evidence, the image of the launch it runs and the kernel's birth time and start
@@ -364,15 +377,16 @@ func (s *shim) observationFailed(err error) {
 	warn()
 }
 
-// signal sends sig to the worker under sigMu unless its reap has begun. A signal that fails is not retried: the
-// bounded wait that follows it decides what comes next.
-func (w *workerProc) signal(sig os.Signal) {
+// signal sends sig to the worker under sigMu unless its reap has begun, and returns the delivery's error;
+// os.ErrProcessDone when the reap has begun, which sends nothing. A signal that fails is not retried: the bounded wait
+// that follows it decides what comes next.
+func (w *workerProc) signal(sig os.Signal) error {
 	w.sigMu.Lock()
 	defer w.sigMu.Unlock()
 	if w.reaping {
-		return
+		return os.ErrProcessDone
 	}
-	_ = w.cmd.Process.Signal(sig)
+	return w.cmd.Process.Signal(sig)
 }
 
 // exitKnown reports whether the worker's exit is known: its Wait returned, its exit watcher finished, or its reap
@@ -964,7 +978,8 @@ func (s *shim) startTicketLocked(ticket uint64, barrier <-chan struct{}) {
 //
 // A launch that an accepted restart superseded before its start was admitted started no process: nothing is reported,
 // no drain is left for it, and the newest choice is launched at once under a new ticket unless a stop won. A launch
-// that makes its worker current moves the drain action claimed for the launch to that worker. Its start record is
+// that makes its worker current moves the drain action claimed for the launch to that worker and starts that action's
+// drain transaction, which waits for the action's request record. Its start record is
 // written outside mu, after the newest request record as it was when the worker became current.
 func (s *shim) launch(ticket uint64, ticketed bool) {
 	// decided is set once the start was decided under mu; a ticketed start refused there, like one refused before,
@@ -1082,6 +1097,7 @@ func (s *shim) launch(ticket uint64, ticketed bool) {
 	s.current = w
 	if action != nil {
 		w.restart, w.lastRequested = action, requested
+		s.startRestartDrainLocked(w, action)
 	}
 	s.tasks.Go(func() { s.readReport(w) })
 	s.tasks.Go(func() { s.readDrain(w) })
@@ -1103,8 +1119,9 @@ func (s *shim) restart(ctx context.Context, body []byte) error {
 	//
 	// The commit replaces the choice, advances its epoch, makes a new request barrier the newest one, and claims by
 	// the slot it finds: an exited worker still being cleaned up gets an immediate start that its exit watcher
-	// releases; a launch under way gets a drain action unless it already has one; a current worker gets a drain action
-	// unless it already has one, and the barrier as the newest request that concerns it; otherwise a pending
+	// releases; a launch under way gets a drain action unless it already has one; a current worker gets a drain action,
+	// whose drain transaction starts and waits for this request's record, unless it already has one, and the barrier
+	// as the newest request that concerns it; otherwise a pending
 	// crash-scheduled start is superseded by an immediate one, whose task waits for the barrier. Outside mu the request
 	// record is journaled, the barrier closed and the slot released, and nil is returned: a stop after the commit does
 	// not undo it.
@@ -1162,6 +1179,7 @@ func (s *shim) restart(ctx context.Context, body []byte) error {
 		w := s.current
 		if w.restart == nil {
 			w.restart = &restartAction{requested: requested}
+			s.startRestartDrainLocked(w, w.restart)
 		}
 		w.lastRequested = requested
 		fields["child"] = map[string]any{"component": "worker", "pid": w.pid}
@@ -1542,9 +1560,9 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 // before: an expired bound without a stop is an ordinary failure, and an error of the store itself is never hidden.
 // A committed publication becomes w.record, also when an error followed the commitment; an uncommitted one leaves
 // w.record unchanged. Only an eligible publication that returned no error makes w's generation eligible, and only
-// while the supervisor is not stopping, w is still the current worker, its exit has not been seen and the report
-// deadline has not been decided. A generation that was retired by a drain before this point stays out of relay: its
-// late publication is refused and is no failure.
+// while the supervisor is not stopping, w is still the current worker, its exit has not been seen, the report
+// deadline has not been decided and no restart barred w. A generation that was retired by a drain before this point
+// stays out of relay: its late publication is refused and is no failure.
 func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publication, error) {
 	image, birth, token, evidenceErr := s.workerEvidence(w)
 	if hook := hooksOf(s.lifetime).publicationAdmission; hook != nil {
@@ -1555,7 +1573,7 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 	defer func() { s.warnLine("could not record the shim worker's birth", birthErr) }()
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	if !s.publicationAdmitted(w) {
+	if !s.publicationAdmitted(w, eligible) {
 		return publicationSkipped, nil
 	}
 	if evidenceErr != nil {
@@ -1598,7 +1616,7 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || s.current != w || w.ending.Load() || s.timedOut {
+	if s.stopped || s.current != w || w.ending.Load() || s.timedOut || w.barred {
 		return publicationCommitted, nil
 	}
 	if err := w.res.Publish(w.pid); err != nil {
@@ -1607,7 +1625,7 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 		}
 		return publicationCommitted, err
 	}
-	s.eligible = w
+	s.eligible, w.wasEligible = w, true
 	if s.reportTimer != nil {
 		s.reportTimer.Stop()
 		s.reportTimer = nil
@@ -1617,11 +1635,11 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 }
 
 // publicationAdmitted reports whether a publication of w may write: the supervisor is not stopping, w is the current
-// worker, and w's exit has not been seen.
-func (s *shim) publicationAdmitted(w *workerProc) bool {
+// worker, and w's exit has not been seen; an eligible publication is also refused once a restart barred w.
+func (s *shim) publicationAdmitted(w *workerProc, eligible bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.stopped && s.current == w && !w.ending.Load()
+	return !s.stopped && s.current == w && !w.ending.Load() && (!eligible || !w.barred)
 }
 
 // parseReport accepts exactly one newline-terminated line of at most 256 bytes naming this generation and a valid port.
@@ -1723,6 +1741,17 @@ func (s *shim) awaitExit(w *workerProc) {
 	if w.lastRequested != nil {
 		before = append(before, w.lastRequested)
 	}
+	// The exit ends a restart's drain deadline; an expiry that fires anyway finds the exit seen and does nothing. The
+	// outcome record of a restart that claimed w's end was registered with that claim, before the exit was seen, and
+	// precedes the exit record too; it is waited for after the counted barriers. A Stop that prevents the deadline's
+	// callback settles the callback's registration with Run's tasks; a callback that already runs settles it itself.
+	var outcome <-chan struct{}
+	if a := w.restart; a != nil {
+		if a.deadline != nil && a.deadline.Stop() {
+			s.tasks.Done()
+		}
+		outcome = a.outcome
+	}
 	ownsLiveness := s.claimTerminationLocked(w, terminatorExit)
 	if s.current == w {
 		s.current = nil
@@ -1744,6 +1773,9 @@ func (s *shim) awaitExit(w *workerProc) {
 	}
 	for _, barrier := range before {
 		<-barrier
+	}
+	if outcome != nil {
+		<-outcome
 	}
 	s.files.Record("worker-exit", fields)
 	// The record the worker's publications last committed is removed after its exit is journaled and before any
@@ -1806,8 +1838,10 @@ func (s *shim) readDrain(w *workerProc) {
 			// The channel ended or carried a frame that cannot be read while the generation lives: no answer can
 			// follow, so its admission is withdrawn; the worker itself is left running until it exits.
 			if !w.ending.Load() {
-				w.res.Retire()
+				// Retire takes only the registry's own lock; it is called in the same section that withdraws the
+				// supervisor's eligibility, so that a lease of this generation that returns in between finds both.
 				s.mu.Lock()
+				w.res.Retire()
 				if s.eligible == w {
 					s.eligible = nil
 				}
@@ -1818,8 +1852,10 @@ func (s *shim) readDrain(w *workerProc) {
 		if msg != (workerlink.DrainMessage{Type: workerlink.Draining, Generation: workerlink.Generation(w.generation)}) {
 			continue
 		}
-		w.res.Retire()
+		// Retire takes only the registry's own lock; it is called in the same section that withdraws the supervisor's
+		// eligibility, so that a lease of this generation that returns in between finds both.
 		s.mu.Lock()
+		w.res.Retire()
 		if s.eligible == w {
 			s.eligible = nil
 		}
@@ -1870,7 +1906,7 @@ func (s *shim) disconnect(w *workerProc) {
 			if hook := hooksOf(s.lifetime).escalating; hook != nil {
 				hook(w.pid)
 			}
-			w.signal(sig)
+			_ = w.signal(sig)
 		}
 		timer := time.NewTimer(exitWait)
 		select {
@@ -2079,6 +2115,9 @@ const (
 	terminatorExit
 	// terminatorShutdown is the supervisor's stop, for its captured worker and for a late-launched one.
 	terminatorShutdown
+	// terminatorRestart is a restart's drain action: the expiry of its deadline, or its disconnect of a worker that was
+	// never published for relay. A stop that captures a worker it owns joins that end and starts none.
+	terminatorRestart
 )
 
 // claimShutdown makes the selection the winning decision unless one exists, and returns the decision in force and whether this call made it.
@@ -2127,6 +2166,12 @@ func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
 		if w.drain.timer != nil {
 			w.drain.timer.Stop()
 			w.drain.timer = nil
+		}
+		// A restart's drain deadline that has not fired ends with the stop; an escalation the restart already claimed
+		// is not touched here, and the stop joins it. A Stop that prevents the callback settles its registration with
+		// Run's tasks; a callback that already runs settles it itself.
+		if a := w.restart; a != nil && a.deadline != nil && a.deadline.Stop() {
+			s.tasks.Done()
 		}
 	}
 	// A launch that is still preparing or waits for the start fence ends now; whoever sees the notice ended finds the

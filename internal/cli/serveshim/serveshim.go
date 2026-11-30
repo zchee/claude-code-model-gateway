@@ -117,7 +117,7 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		lifetime: context.WithoutCancel(ctx), env: env, state: state, executable: executable, version: opts.Version, stderr: stderr,
 		pid: os.Getpid(), startedAt: isoNow(), files: lifecycle.Files{StateDir: state},
 		configuredPort: workerPort, fatal: make(chan error, 1), startupGeneration: startupGeneration,
-		stopRequests: make(chan struct{}, 1),
+		stopRequests: make(chan struct{}, 1), token: token,
 	}
 	// A restart candidate is judged against the stable binary under the gateway home, wherever the state directory is;
 	// without a gateway home there is no stable binary.
