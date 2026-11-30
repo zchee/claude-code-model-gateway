@@ -325,7 +325,7 @@ func TestForegroundSupervisor(t *testing.T) {
 				t.Fatal("worker health has no separate listener port")
 			}
 			delete(health, "port")
-			if diff := gocmp.Diff(map[string]any{"supervisorPid": float64(guardian), "supervisorVersion": fixtureVersion, "proxyRecovery": true, "workerField": "preserved"}, health); diff != "" {
+			if diff := gocmp.Diff(map[string]any{"supervisorPid": float64(guardian), "supervisorVersion": fixtureVersion, "proxyRecovery": true, "supervisorGeneration": "fixture-generation", "workerField": "preserved"}, health); diff != "" {
 				t.Fatalf("health (-want +got): %s", diff)
 			}
 			// The worker's port is held by the supervisor's reservation and the worker's copy of it.
