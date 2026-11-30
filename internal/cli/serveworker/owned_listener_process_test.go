@@ -387,12 +387,13 @@ func TestWorkerModes(t *testing.T) {
 	supervisedFamily := map[string]bool{"supervised": true, "missing": true, "no-report": true, "malformed": true, "stdin-report": true, "stdin-live": true, "no-generation": true}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			// The unguarded case runs alone. A child that another case forks holds a copy of every descriptor of this
-			// binary, close-on-exec ones included, until its exec completes, so the single write that case makes could
-			// find that copy as the pipe's reader. TestWorkerModes itself is not parallel: while the unguarded case
-			// runs, the other cases wait in Parallel until TestWorkerModes returns, and no other test of the binary
-			// runs, so nothing else forks.
-			if tt.mode != "unguarded" {
+			// The unguarded and fixed-port cases run alone. A child that another case forks holds a copy of every
+			// descriptor of this binary, close-on-exec ones included, until its exec completes, so the single write the
+			// unguarded case makes could find that copy as the pipe's reader, and a copy of the fixed-port case's probe
+			// could keep its number occupied when the worker binds it. TestWorkerModes itself is not parallel: while
+			// either case runs, the other cases wait in Parallel until TestWorkerModes returns, and no other test of the
+			// binary runs, so nothing else forks.
+			if tt.mode != "unguarded" && tt.mode != "fixed-port" {
 				t.Parallel()
 			}
 			h := newHandoff(t)
@@ -443,19 +444,9 @@ func TestWorkerModes(t *testing.T) {
 					}
 				}
 				if tt.mode == "fixed-port" {
-					// A listener the test keeps until the port is handed over: the number is free only for that moment.
-					ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
-					if err != nil {
-						t.Fatal(err)
-					}
-					port := ln.Addr().(*net.TCPAddr).Port
-					if err := ln.Close(); err != nil {
-						t.Fatal(err)
-					}
-					if port == 80 || port == 18764 || port == 18765 {
-						t.Fatal("ephemeral range includes protected port")
-					}
-					h.env["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(port)
+					// A number no bind to port zero in the worker's network namespace is given, free when it was probed; the worker
+					// binds it by itself.
+					h.env["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(claimWorkerPort(t))
 				}
 				if tt.mode == "fixture" || tt.mode == "unguarded" || tt.mode == "node-fixture" {
 					if tt.mode == "node-fixture" {
@@ -668,7 +659,7 @@ func TestSupervisedWorkerRefusesBadHandoff(t *testing.T) {
 		"error: listener setting missing": {func(t *testing.T, h *handoff) {
 			delete(h.env, workerlink.ListenerFDEnv)
 			// A free port, so that a worker that fell back to binding by port could bind it and would print its line.
-			h.env["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(freeTCPPort(t))
+			h.env["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(claimWorkerPort(t))
 		}, listenerRole, missing},
 		"error: drain setting missing": {func(_ *testing.T, h *handoff) {
 			delete(h.env, workerlink.DrainFDEnv)
@@ -803,9 +794,15 @@ func TestSupervisedWorkerRefusesBadHandoff(t *testing.T) {
 			replace(h, drainSlot, dupFile(t, h.files[listenerSlot]))
 		}, drainRole, join(wrongKind, aliased)},
 	}
+	// A row that hands the worker a port number to bind by itself runs alone: a child that another row forks holds a
+	// copy of every descriptor of this binary until its exec completes, so a copy of the probe could keep the number
+	// occupied. The test itself is not parallel, so while that row runs nothing else of the binary forks.
+	portRows := map[string]bool{"error: listener setting missing": true}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			if !portRows[name] {
+				t.Parallel()
+			}
 			h := newHandoff(t)
 			tc.breakIt(t, h)
 			l := h.launch(t, ownedMode)
@@ -905,21 +902,6 @@ func TestSupervisedWorkerRefusesUnlistenedSocket(t *testing.T) {
 		t.Errorf("the worker reported %q with an unlistened listener", data)
 	}
 	checkDiagnostic(t, text, []string{"listener"}, []string{"not listening", "not a listening", "kind", "invalid", "unusable"})
-}
-
-// freeTCPPort returns a loopback port number that was free a moment ago.
-func freeTCPPort(t *testing.T) int {
-	t.Helper()
-	var cfg net.ListenConfig
-	ln, err := cfg.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
 }
 
 // TestStandaloneWorkerIgnoresHandoffSettings checks that the listener and drain settings alone do not make a worker
