@@ -41,13 +41,14 @@ import (
 
 	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 )
 
 // errLaunchRefused is what the tests' start function returns instead of starting a process.
 var errLaunchRefused = errors.New("launch refused by the test")
 
 // startPathShim returns a supervisor whose worker launches go through start, with a state directory that has its logs
-// directory and an executable path that does not exist.
+// directory and the test executable as its worker executable, prepared as useConfiguredLaunch prepares it.
 func startPathShim(t *testing.T, start func(*exec.Cmd) error, stderr io.Writer) *shim {
 	t.Helper()
 	state, err := filepath.EvalSymlinks(t.TempDir())
@@ -57,10 +58,38 @@ func startPathShim(t *testing.T, start func(*exec.Cmd) error, stderr io.Writer) 
 	if err := os.MkdirAll(filepath.Join(state, "logs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return &shim{
-		lifetime: t.Context(), state: state, executable: filepath.Join(state, "no-such-worker"), version: "1.2.3",
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &shim{
+		lifetime: t.Context(), state: state, version: "1.2.3",
 		stderr: stderr, fatal: make(chan error, 1), files: lifecycle.Files{StateDir: state}, startCmd: start,
 	}
+	useConfiguredLaunch(t, s, exe)
+	return s
+}
+
+// useConfiguredLaunch makes path the worker executable of s, which the test built by hand without Run, and gives s the
+// launch state that Run's one preparation would have left for that executable: the configured launch of the file the
+// package's own inspection finds at path, with the version s runs at, installed as the current choice of the first
+// choice epoch. No version command is run: path must name an executable that answers the version command with s's
+// version, as the test executable does through the package's TestMain under the test sandbox and as every launcher
+// script of the package does through its first statement. A launch prepared this way passes the final check of the
+// start fence as long as the file at path is not replaced.
+func useConfiguredLaunch(t *testing.T, s *shim, path string) {
+	t.Helper()
+	found, err := inspect(path)
+	if err != nil {
+		t.Fatalf("inspect the worker executable %s: %v", path, err)
+	}
+	launch, err := workerproc.NewConfiguredLaunch(found, s.version)
+	if err != nil {
+		t.Fatalf("make the configured launch of %s: %v", path, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.executable, s.configured, s.choice = path, launch, launch
 }
 
 // TestWorkerLaunchHoldsNoLock checks, in virtual time, that the start of a worker process happens outside the
@@ -403,7 +432,7 @@ func TestStopDuringLaunchDisconnectsWorker(t *testing.T) {
 		return nil
 	}, &stderr)
 	s.lifetime = context.WithoutCancel(t.Context())
-	s.executable = launcher
+	useConfiguredLaunch(t, s, launcher)
 	fixture := gatewaytest.NewEnv(home, nil, map[string]string{stopLaunchControlKey: controlPath}, map[string]string{"MODEL_GATEWAY_STATE_DIR": s.state})
 	entries := make([]string, 0, len(fixture))
 	for k, v := range fixture {

@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 )
 
 // imageOf identifies the executable file the supervisor launches or runs from, by path, device and inode.
@@ -43,6 +44,25 @@ func imageOf(path string) (procinfo.Image, error) {
 		return procinfo.Image{}, errors.New("executable has no device and inode")
 	}
 	return procinfo.Image{Path: path, Device: uint64(st.Dev), Inode: st.Ino}, nil //nolint:gosec,unconvert // Stat_t.Dev is signed on some platforms.
+}
+
+// lstatExecutable describes the file at path as os.Lstat reports it, resolving nothing: a symbolic link at path is
+// described as the link itself. It is the final check of a launch whose path is already resolved, where a link now at
+// that path must not pass for the file it names.
+func lstatExecutable(path string) (workerproc.Executable, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return workerproc.Executable{}, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return workerproc.Executable{}, errors.New("executable has no device and inode")
+	}
+	return workerproc.Executable{
+		Image: procinfo.Image{Path: path, Device: uint64(st.Dev), Inode: st.Ino}, //nolint:gosec,unconvert // Stat_t.Dev is signed on some platforms.
+		Mode:  info.Mode(),
+		UID:   int(st.Uid),
+	}, nil
 }
 
 // openFixtureChannel takes the inherited fixture channel named by NODE_CHANNEL_FD, after the same checks the worker

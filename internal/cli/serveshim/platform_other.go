@@ -23,10 +23,17 @@ import (
 	"syscall"
 
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 )
 
 func imageOf(string) (procinfo.Image, error) {
 	return procinfo.Image{}, errors.New("executable identity is not supported on this platform")
+}
+
+// lstatExecutable refuses before it looks the path up, as imageOf does: this system gives a file no device, inode and
+// owner that a launch could be matched against.
+func lstatExecutable(string) (workerproc.Executable, error) {
+	return workerproc.Executable{}, errors.New("executable identity is not supported on this platform")
 }
 
 func openFixtureChannel(environment) (*os.File, error) { return nil, nil }

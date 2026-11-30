@@ -39,6 +39,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
 
@@ -118,6 +119,11 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		configuredPort: workerPort, fatal: make(chan error, 1), startupGeneration: startupGeneration,
 		stopRequests: make(chan struct{}, 1),
 	}
+	// A restart candidate is judged against the stable binary under the gateway home, wherever the state directory is;
+	// without a gateway home there is no stable binary.
+	if home, err := resolver.GatewayHome(); err == nil {
+		s.stable = filepath.Join(home, "bin", "model-gateway")
+	}
 	// The stop notice exists before the first task, so that every launch prepares under it.
 	s.preparation()
 	s.files.Record("supervisor-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt})
@@ -188,6 +194,12 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		s.logf("model-gateway: could not remove the earlier startup-failure record: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	_, _ = fmt.Fprintf(stdout, "model-gateway shim supervisor listening on 127.0.0.1:%d\n", bound)
+	if hook := hooksOf(s.lifetime).restartChooser; hook != nil {
+		// The decision is bound to the supervisor's stop notice and never to its requester's context.
+		hook(func(_ context.Context, body []byte) (workerproc.Launch, error) {
+			return s.chooseRestart(s.preparation(), body)
+		})
+	}
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
 	s.tasks.Go(s.startWorker)
 

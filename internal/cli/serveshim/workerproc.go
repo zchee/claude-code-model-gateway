@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,13 @@ type shim struct {
 	files          lifecycle.Files
 	configuredPort int
 	fatal          chan error
+	// stable is the path of the stable binary under the gateway home, or "" when the gateway home cannot be resolved; a
+	// restart candidate is judged against the file found there for that request.
+	stable string
+	// selfIdentity is the supervisor's own process as the kernel's probe showed it once at startup. Its image
+	// establishes the supervisor's launch identity only when Image.DirectFromExecutable is set. Run writes it before the
+	// first task starts, and nothing writes it again.
+	selfIdentity procinfo.Identity
 
 	// workers holds the listener and drain channel the supervisor reserves for each worker generation, and gives the
 	// relay its leases. A generation becomes eligible only after its current worker reported the reserved port for its
@@ -99,7 +107,18 @@ type shim struct {
 	respawn *time.Timer
 	// crash counts the consecutive quick crashes of every worker this supervisor started and gives the pause before
 	// each replacement; guarded by mu.
-	crash       workerproc.CrashSchedule
+	crash workerproc.CrashSchedule
+	// configured is the launch of the worker executable the supervisor was given once its one preparation succeeded,
+	// and the zero Launch until then: a configured launch that is set means the preparation is done. configuring is
+	// closed when the preparation under way ends, and is nil while none runs; configureErr is the failure of that
+	// preparation, kept for every later need of it. All three are guarded by mu.
+	configured   workerproc.Launch
+	configuring  chan struct{}
+	configureErr error
+	// choice is the launch the next worker start runs, and choiceEpoch counts the accepted restarts that replaced it;
+	// a start that captured another epoch than the current one was superseded. Both are guarded by mu.
+	choice      workerproc.Launch
+	choiceEpoch uint64
 	reportTimer *time.Timer
 	// reportEpoch identifies the installed report timer; a callback carrying another epoch is stale and does nothing.
 	reportEpoch uint64
@@ -134,6 +153,10 @@ type workerProc struct {
 	cmd        *exec.Cmd
 	pid        int
 	generation string
+	// launch and epoch are the choice and its epoch that the spawn captured together under the shim's mu: the process
+	// runs launch, and both of the worker's pid records name its image and version. Neither changes.
+	launch workerproc.Launch
+	epoch  uint64
 	// res is the generation's reservation: its listener, which the worker accepts on, and its drain channel, whose
 	// parent end drainConn is.
 	res       *workerlink.Reservation
@@ -182,7 +205,8 @@ type workerProc struct {
 	// evidenceOnce captures the worker's identity evidence for its pid record once: the spawn captures it while the
 	// started child is still pinned, before its exit watcher exists, and every publication reads the same values.
 	evidenceOnce sync.Once
-	// image, birth, token and evidenceErr are that evidence, immutable once captured.
+	// image, birth, token and evidenceErr are that evidence, immutable once captured. image is the image of the launch
+	// the spawn captured, never a fresh lookup of its path.
 	image       procinfo.Image
 	birth       time.Time
 	token       procinfo.StartToken
@@ -191,10 +215,13 @@ type workerProc struct {
 	record *procinfo.Record
 }
 
-// workerEvidence returns w's identity evidence, the executable's image and the kernel's birth time and start token of
-// its process, capturing it on the first call only. No later call inspects the process number again.
+// workerEvidence returns w's identity evidence, the image of the launch it runs and the kernel's birth time and start
+// token of its process, capturing it on the first call only. No later call inspects the process number again.
 func (s *shim) workerEvidence(w *workerProc) (procinfo.Image, time.Time, procinfo.StartToken, error) {
-	w.evidenceOnce.Do(func() { w.image, w.birth, w.token, w.evidenceErr = s.evidence(s.lifetime, w.pid, s.executable) })
+	w.evidenceOnce.Do(func() {
+		w.image = w.launch.Image()
+		w.birth, w.token, w.evidenceErr = s.birthEvidence(s.lifetime, w.pid)
+	})
 	return w.image, w.birth, w.token, w.evidenceErr
 }
 
@@ -620,18 +647,32 @@ func causeText(err error, prefix string) string {
 // publishSelf publishes the supervisor's own pid record, with the one startup generation Run validated, before it
 // reports ready, and keeps the record in s.guardian exactly when its authoritative JSON was committed, also when an
 // error followed the commitment.
+//
+// It also takes, once, the kernel's sample of the supervisor's own process into s.selfIdentity, before any task starts.
+// Only Linux's probe reads the executable through the kernel's own reference to it; on other systems the sample could
+// never establish the launch identity, and on macOS it would run lsof, so it is not taken there. A failed sample only
+// leaves the identity unestablished.
 func (s *shim) publishSelf(ctx context.Context, publicPort int) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	image, birth, token, err := s.evidence(ctx, s.pid, exe)
+	if runtime.GOOS == "linux" {
+		if id, err := procinfo.New(s.env.lookup).Identity(ctx, s.pid); err == nil {
+			s.selfIdentity = id
+		}
+	}
+	image, err := imageOf(exe)
+	if err != nil {
+		return err
+	}
+	birth, token, err := s.birthEvidence(ctx, s.pid)
 	if err != nil {
 		return err
 	}
 	storeCtx, cancel := context.WithTimeout(s.preparation(), birthWait)
 	defer cancel()
-	rec, published, err := s.writeRecord(storeCtx, "guardian", "supervisor", s.pid, strings.Join(os.Args, " "), s.startupGeneration, publicPort, image, birth, token)
+	rec, published, err := s.writeRecord(storeCtx, "guardian", "supervisor", s.pid, strings.Join(os.Args, " "), s.startupGeneration, publicPort, image, s.version, birth, token)
 	if published {
 		s.guardian = &rec
 	}
@@ -661,25 +702,21 @@ func (s *shim) warnRemoval(name string, err error) {
 	}
 }
 
-// evidence identifies a process for its pid record: the executable's image, and the kernel's birth time of pid
-// bracketed by two equal, nonempty samples of its start token, so that the birth belongs to the process the token
-// names. A sample that fails or tokens that differ are retried within birthWait.
-func (s *shim) evidence(ctx context.Context, pid int, executable string) (procinfo.Image, time.Time, procinfo.StartToken, error) {
-	image, err := imageOf(executable)
-	if err != nil {
-		return procinfo.Image{}, time.Time{}, "", err
-	}
+// birthEvidence identifies a process for its pid record: the kernel's birth time of pid bracketed by two equal,
+// nonempty samples of its start token, so that the birth belongs to the process the token names. A sample that fails
+// or tokens that differ are retried within birthWait.
+func (s *shim) birthEvidence(ctx context.Context, pid int) (time.Time, procinfo.StartToken, error) {
 	probe := procinfo.New(s.env.lookup)
 	birthCtx, cancel := context.WithTimeout(ctx, birthWait)
 	defer cancel()
 	for {
 		birth, token, err := bracketedBirth(birthCtx, probe, pid)
 		if err == nil {
-			return image, birth, token, nil
+			return birth, token, nil
 		}
 		select {
 		case <-birthCtx.Done():
-			return procinfo.Image{}, time.Time{}, "", err
+			return time.Time{}, "", err
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -711,10 +748,10 @@ func bracketedBirth(ctx context.Context, probe procinfo.Probe, pid int) (time.Ti
 
 // writeRecord publishes the record name through the record store and returns the record, whether its authoritative
 // JSON was committed, and the error. ctx bounds the wait for the store's lock only.
-func (s *shim) writeRecord(ctx context.Context, name, role string, pid int, command, generation string, port int, image procinfo.Image, birth time.Time, token procinfo.StartToken) (procinfo.Record, bool, error) {
+func (s *shim) writeRecord(ctx context.Context, name, role string, pid int, command, generation string, port int, image procinfo.Image, version string, birth time.Time, token procinfo.StartToken) (procinfo.Record, bool, error) {
 	rec := procinfo.Record{
 		PID: pid, Command: command, StartedAt: procinfo.LegacyStart(birth), Role: role, StateRoot: s.state,
-		Generation: generation, Port: uint16(port), Version: s.version, Image: image, StartToken: token,
+		Generation: generation, Port: uint16(port), Version: version, Image: image, StartToken: token,
 	}
 	published, err := (ownership.Store{Root: s.state}).PublishContext(ctx, name, rec)
 	return rec, published, err
@@ -724,10 +761,18 @@ func (s *shim) writeRecord(ctx context.Context, name, role string, pid int, comm
 // state root carries the stop marker; it is no failure.
 var errStartInhibited = errors.New("model-gateway: worker start inhibited")
 
+// errStartSuperseded is the result of a launch that started no process because an accepted restart replaced the
+// choice it captured before its start was admitted; it is no failure and is not reported.
+var errStartSuperseded = errors.New("model-gateway: worker start superseded by a newer launch choice")
+
 // startWorker launches one worker unless the supervisor is stopping, a worker is still running or another launch is
 // under way (lib/commands.js:2593-2641). The launch runs outside mu, so that a stop, a report deadline or another
 // start request is decided while it runs; a process whose start was under way when the stop came is disconnected and
 // awaited.
+//
+// The configured launch is prepared first, and only once it is ready is the report deadline armed, so that the
+// preparation's version command, which has a bound of its own, takes nothing from that deadline. A failed preparation
+// is a start failure before anything is spawned.
 func (s *shim) startWorker() {
 	started := false
 	if hook := hooksOf(s.lifetime).launchEnded; hook != nil {
@@ -739,12 +784,6 @@ func (s *shim) startWorker() {
 		return
 	}
 	s.launching = true
-	if s.reportTimer == nil && !s.timedOut {
-		// An installed timer is kept across failed launches, so the deadline counts from the first of them.
-		s.reportEpoch++
-		epoch := s.reportEpoch
-		s.reportTimer = time.AfterFunc(reportTimeout, func() { s.reportExpired(epoch) })
-	}
 	s.mu.Unlock()
 	// A launch that panics clears its mark on the way out; the spawn has released what it held.
 	launched := false
@@ -756,13 +795,25 @@ func (s *shim) startWorker() {
 		}
 	}()
 
-	w, err := s.spawn()
+	var w *workerProc
+	err := s.prepareConfigured()
+	if err == nil {
+		s.mu.Lock()
+		if !s.stopped && s.reportTimer == nil && !s.timedOut {
+			// An installed timer is kept across failed launches, so the deadline counts from the first of them.
+			s.reportEpoch++
+			epoch := s.reportEpoch
+			s.reportTimer = time.AfterFunc(reportTimeout, func() { s.reportExpired(epoch) })
+		}
+		s.mu.Unlock()
+		w, err = s.spawn()
+	}
 
 	s.mu.Lock()
 	launched = true
 	s.launching = false
 	switch {
-	case errors.Is(err, errStartInhibited):
+	case errors.Is(err, errStartInhibited), errors.Is(err, errStartSuperseded):
 		s.mu.Unlock()
 		return
 	case err != nil && s.stopped:
@@ -808,15 +859,139 @@ func (s *shim) isStopped() bool {
 	return s.stopped
 }
 
+// prepareConfigured returns once the launch of the configured worker executable is prepared: nil when it is ready, the
+// kept failure when its preparation failed, and errStartInhibited when the stop notice ended a wait for a preparation
+// that another caller runs.
+//
+// The preparation runs at most once in the supervisor's life, and so at most once in any choice epoch: only a caller
+// that finds no configured launch, no kept failure and no preparation under way starts it, and it marks it under way in
+// the same critical section of mu. A caller that finds a preparation under way waits for its done channel or the stop
+// notice, then reads the state again under mu; done is closed only after the result was stored, so such a caller never
+// starts another probe. The preparation itself runs outside mu, under the stop notice, which ends its version command.
+// A successful preparation installs the configured launch as the current choice only while the choice epoch is zero,
+// so that it never replaces a choice an accepted restart committed.
+func (s *shim) prepareConfigured() error {
+	stop := s.preparation()
+	s.mu.Lock()
+	for {
+		switch {
+		case s.configured != (workerproc.Launch{}):
+			s.mu.Unlock()
+			return nil
+		case s.configureErr != nil:
+			err := s.configureErr
+			s.mu.Unlock()
+			return err
+		case s.configuring != nil:
+			done := s.configuring
+			s.mu.Unlock()
+			select {
+			case <-done:
+			case <-stop.Done():
+				return errStartInhibited
+			}
+			s.mu.Lock()
+		default:
+			done := make(chan struct{})
+			s.configuring = done
+			s.mu.Unlock()
+			return s.runPreparation(stop, done)
+		}
+	}
+}
+
+// runPreparation prepares the configured launch under ctx, stores the result under mu and then closes done, also when
+// the preparation panics, so that no waiter is left waiting.
+func (s *shim) runPreparation(ctx context.Context, done chan struct{}) (err error) {
+	launch := workerproc.Launch{}
+	err = errors.New("the preparation of the worker executable did not complete")
+	defer func() {
+		s.mu.Lock()
+		s.configuring = nil
+		if err != nil {
+			s.configureErr = err
+		} else {
+			s.configured = launch
+			if s.choiceEpoch == 0 {
+				s.choice = launch
+			}
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
+	launch, err = s.prepareLaunch(ctx)
+	return err
+}
+
+// prepareLaunch inspects the configured worker executable and returns its launch with the version it runs at.
+//
+// When the inspection shows the device and inode of the supervisor's own executable, as the kernel established it at
+// startup, the version is the supervisor's own. Otherwise the executable is independent: its version command runs
+// under ctx with the supervisor's given environment, the executable is inspected again, both inspections must be
+// equal, and its output must be one valid version line. Every failure names the executable and says that it did not
+// report its version.
+func (s *shim) prepareLaunch(ctx context.Context) (workerproc.Launch, error) {
+	failed := func(cause error) (workerproc.Launch, error) {
+		return workerproc.Launch{}, fmt.Errorf("the worker executable %s did not report its version: %w", s.executable, cause)
+	}
+	before, err := inspect(s.executable)
+	if err != nil {
+		return failed(err)
+	}
+	if self := s.selfIdentity.Image; self.DirectFromExecutable && self.Device == before.Image.Device && self.Inode == before.Image.Inode {
+		if s.version == "" {
+			// The same executable cannot be labelled with an empty version: no pid record would accept it.
+			return failed(errors.New("it is the supervisor's own executable, and the supervisor has no version"))
+		}
+		launch, err := workerproc.NewConfiguredLaunch(before, s.version)
+		if err != nil {
+			return failed(err)
+		}
+		return launch, nil
+	}
+	output, err := readVersion(ctx, before.Image.Path, s.env.entries)
+	if err != nil {
+		return failed(err)
+	}
+	after, err := inspect(s.executable)
+	if err != nil {
+		return failed(err)
+	}
+	if after != before {
+		return failed(fmt.Errorf("it changed while its version command ran: %s (device %d, inode %d, mode %v, owner %d) became %s (device %d, inode %d, mode %v, owner %d)",
+			before.Image.Path, before.Image.Device, before.Image.Inode, before.Mode, before.UID,
+			after.Image.Path, after.Image.Device, after.Image.Inode, after.Mode, after.UID))
+	}
+	line, ok := bytes.CutSuffix(output, []byte("\n"))
+	launch, err := workerproc.NewConfiguredLaunch(after, string(line))
+	if err != nil {
+		return failed(err)
+	}
+	// The version grammar has one reader, in workerproc, and the judgement of a candidate applies it to the current
+	// choice's version before anything else: a launch judged against its own file as the current choice is refused
+	// exactly when its version is not valid. The refusal is not wrapped, so that this start failure never reads as a
+	// refused restart candidate.
+	if _, _, judged := (workerproc.RestartRule{Configured: launch, Current: launch}).Judge(after); !ok || judged != nil {
+		return failed(fmt.Errorf("its output %q is not one valid version line", output))
+	}
+	return launch, nil
+}
+
 // spawn reserves a generation and starts its worker with the report pipe, the liveness pipe, the generation's
 // listener and the child's end of its drain channel. The process is started under the state root's start fence,
 // after a last check that the supervisor is not stopping and the stop marker is absent. Whatever the start was to
 // hand over is closed in the supervisor once the start returned; on any failure the reservation is ended.
+//
+// The launch and its epoch are captured together under mu: the process runs that launch's resolved path, and the
+// start fence checks the file at that path and the epoch before the start.
 func (s *shim) spawn() (*workerProc, error) {
 	if hook := hooksOf(s.lifetime).launching; hook != nil {
 		hook()
 	}
-	if s.isStopped() {
+	s.mu.Lock()
+	stopped, launch, epoch := s.stopped, s.choice, s.choiceEpoch
+	s.mu.Unlock()
+	if stopped {
 		return nil, errStartInhibited
 	}
 	log, err := openLog(filepath.Join(s.state, "logs", "shim.log"))
@@ -877,13 +1052,13 @@ func (s *shim) spawn() (*workerProc, error) {
 	transfer[1] = liveR
 	// The worker's lifetime is ended by the ordered stop, never by cancelling the command's context: a context that
 	// cannot be cancelled gives os/exec no watcher of its own that could signal the worker.
-	cmd := exec.CommandContext(context.WithoutCancel(s.lifetime), s.executable, "serve-worker")
+	cmd := exec.CommandContext(context.WithoutCancel(s.lifetime), launch.Image().Path, "serve-worker")
 	cmd.Env = s.env.workerEnvironment(int(res.Port()), generation)
 	cmd.Stdout, cmd.Stderr = log, log
 	// The child's ends become descriptors 3 to 6: the report writer, the liveness reader, the listener and the drain
 	// channel. The supervisor holds the only write end of the liveness pipe.
 	cmd.ExtraFiles = transfer
-	err = s.startUnderFence(cmd)
+	err = s.startUnderFence(cmd, launch, epoch)
 	// The worker's uptime, which its crash schedule reads, counts from the return of its start.
 	started := time.Now()
 	closeTransfer()
@@ -891,7 +1066,7 @@ func (s *shim) spawn() (*workerProc, error) {
 		return nil, err
 	}
 	ok = true
-	w := &workerProc{cmd: cmd, pid: cmd.Process.Pid, started: started, generation: generation, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
+	w := &workerProc{cmd: cmd, pid: cmd.Process.Pid, started: started, generation: generation, launch: launch, epoch: epoch, res: res, drainConn: parent, live: liveW, report: reportR, exited: make(chan struct{}), startRecorded: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
 	// The child's identity evidence is captured now, while its pid is still pinned: nothing has reaped it, because its
 	// only reaper, the exit watcher, starts only once the spawn returned. A failed capture is kept: the worker's
 	// publications then fail with it, so it never becomes eligible, and nothing probes the number again.
@@ -899,10 +1074,17 @@ func (s *shim) spawn() (*workerProc, error) {
 	return w, nil
 }
 
-// startUnderFence starts cmd while it holds the state root's start fence, unless the supervisor is stopping or the
-// stop marker is present by then. The stop marker is published under the same fence, so a deliberate stop is ordered
-// against every start.
-func (s *shim) startUnderFence(cmd *exec.Cmd) error {
+// startUnderFence starts cmd, which runs launch, while it holds the state root's start fence, unless the supervisor is
+// stopping or the stop marker is present by then. The stop marker is published under the same fence, so a deliberate
+// stop is ordered against every start.
+//
+// After the stop-marker check the file at launch's path is inspected without resolving any link, outside mu, and then
+// one critical section of mu decides, in this order and whatever the inspection showed: a stop that won inhibits the
+// start; a choice epoch other than epoch means an accepted restart superseded launch, and the attempt is discarded;
+// a file that no longer matches launch is a start failure naming the path; otherwise the start is admitted and runs,
+// still under the fence and outside mu. The inspection and the exec are two separate lookups of the path, so a
+// replacement between them is not detected: the check narrows that window and does not close it.
+func (s *shim) startUnderFence(cmd *exec.Cmd, launch workerproc.Launch, epoch uint64) error {
 	fence, err := lifecycle.NewStartFence(s.state)
 	if err != nil {
 		return err
@@ -920,6 +1102,23 @@ func (s *shim) startUnderFence(cmd *exec.Cmd) error {
 		return fmt.Errorf("could not check the stop marker: %w", err)
 	case marked:
 		return errStartInhibited
+	}
+	if hook := hooksOf(s.lifetime).launchCheck; hook != nil {
+		hook()
+	}
+	path := launch.Image().Path
+	found, inspectErr := lstatExecutable(path)
+	matches := inspectErr == nil && launch.Matches(found)
+	s.mu.Lock()
+	stopped, superseded := s.stopped, epoch != s.choiceEpoch
+	s.mu.Unlock()
+	switch {
+	case stopped:
+		return errStartInhibited
+	case superseded:
+		return errStartSuperseded
+	case !matches:
+		return fmt.Errorf("%s is no longer the executable this supervisor launches; restart the gateway or adopt the new file with a restart", path)
 	}
 	start := s.startCmd
 	if start == nil {
@@ -1033,7 +1232,7 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 	}
 	storeCtx, cancel := context.WithTimeout(parent, birthWait)
 	defer cancel()
-	rec, published, err := s.writeRecord(storeCtx, "shim", "worker", w.pid, s.executable+" serve-worker", w.generation, port, image, birth, token)
+	rec, published, err := s.writeRecord(storeCtx, "shim", "worker", w.pid, w.launch.Image().Path+" serve-worker", w.generation, port, image, w.launch.Version(), birth, token)
 	if published {
 		w.record = &rec
 	}

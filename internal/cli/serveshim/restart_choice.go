@@ -16,6 +16,8 @@ package serveshim
 
 import (
 	"context"
+	"fmt"
+	"os"
 
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 )
@@ -29,5 +31,47 @@ import (
 // file. ctx is derived from the stop context, never from the requester's. Every failure of an adapter is wrapped to
 // match workerproc.ErrCandidate.
 func (s *shim) chooseRestart(ctx context.Context, body []byte) (workerproc.Launch, error) {
-	panic("not implemented")
+	path, err := workerproc.ParseRestart(body)
+	if err != nil {
+		return workerproc.Launch{}, err
+	}
+	s.mu.Lock()
+	rule := workerproc.RestartRule{Configured: s.configured, Current: s.choice, UID: os.Geteuid()}
+	s.mu.Unlock()
+	if path == "" {
+		return rule.Current, nil
+	}
+	before, err := inspect(path)
+	if err != nil {
+		return workerproc.Launch{}, refuseAdapter("inspect the candidate", err)
+	}
+	if s.stable != "" {
+		// A stable binary that is missing or cannot be inspected is no stable binary for this request.
+		if stable, err := inspect(s.stable); err == nil {
+			rule.Stable = stable
+		}
+	}
+	launch, needVersion, err := rule.Judge(before)
+	if err != nil || !needVersion {
+		return launch, err
+	}
+	// A stop that came first runs no version command.
+	if err := ctx.Err(); err != nil {
+		return workerproc.Launch{}, refuseAdapter("run the stable binary's version command", err)
+	}
+	output, err := readVersion(ctx, before.Image.Path, s.env.entries)
+	if err != nil {
+		return workerproc.Launch{}, refuseAdapter("run the stable binary's version command", err)
+	}
+	after, err := inspect(path)
+	if err != nil {
+		return workerproc.Launch{}, refuseAdapter("inspect the candidate again", err)
+	}
+	return rule.AcceptVersion(before, output, after)
+}
+
+// refuseAdapter is the refusal of a restart candidate whose evidence could not be gathered: it matches
+// workerproc.ErrCandidate and wraps the adapter's failure.
+func refuseAdapter(what string, err error) error {
+	return fmt.Errorf("%w: could not %s: %w", workerproc.ErrCandidate, what, err)
 }

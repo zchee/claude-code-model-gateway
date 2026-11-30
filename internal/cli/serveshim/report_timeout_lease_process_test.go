@@ -46,10 +46,12 @@ import (
 // The worker's launch is the one step replaced: the state directory has no logs directory, so every launch fails
 // before a process starts, and the test installs the worker a successful launch would have made current, with a
 // real reservation of the supervisor's registry, whose port is the one the worker reports. Its pid is this process,
-// whose birth time and executable the pid record can carry. The test reaches the supervisor through these unexported
-// names, which a rework of the supervisor must carry along or replace: the shim fields it constructs, fatal (Run's
-// inbox), mu, current and reportTimer, the methods startWorker, publish, registry and stop, the lease source
-// relayWorkers, and the workerProc fields pid, generation, res and exited.
+// whose birth time and executable the pid record can carry; its worker executable is the test executable, prepared
+// as Run would have prepared it, and the worker runs the launch a successful spawn would have captured. The test
+// reaches the supervisor through these unexported names, which a rework of the supervisor must carry along or replace:
+// the shim fields it constructs, fatal (Run's inbox), mu, current, reportTimer, choice and choiceEpoch, the helper
+// useConfiguredLaunch, the methods startWorker, publish, registry and stop, the lease source relayWorkers, and the
+// workerProc fields pid, generation, launch, epoch, res and exited.
 func TestReportTimeoutDecisionIsFinal(t *testing.T) {
 	// reportWait restates reportTimeout, the 5000 ms the supervisor gives a worker to report its listener.
 	const reportWait = 5 * time.Second
@@ -75,7 +77,8 @@ func TestReportTimeoutDecisionIsFinal(t *testing.T) {
 					t.Fatal(err)
 				}
 				var stderr bytes.Buffer
-				s := &shim{lifetime: t.Context(), state: state, executable: exe, version: "1.2.3", stderr: &stderr, fatal: make(chan error, 1)}
+				s := &shim{lifetime: t.Context(), state: state, version: "1.2.3", stderr: &stderr, fatal: make(chan error, 1)}
+				useConfiguredLaunch(t, s, exe)
 				// takeFatal returns the failure handed to Run, or "" when none is pending.
 				takeFatal := func() string {
 					select {
@@ -130,6 +133,9 @@ func TestReportTimeoutDecisionIsFinal(t *testing.T) {
 				}
 				w := &workerProc{pid: os.Getpid(), generation: generation, res: res, exited: make(chan struct{}), waited: make(chan struct{}), terminated: make(chan struct{})}
 				s.mu.Lock()
+				// The spawn captures the current choice and its epoch together, and the worker's pid record names the
+				// image and version of that launch.
+				w.launch, w.epoch = s.choice, s.choiceEpoch
 				s.current = w
 				s.mu.Unlock()
 
