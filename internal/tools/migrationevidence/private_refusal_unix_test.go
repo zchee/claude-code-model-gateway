@@ -25,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 )
 
@@ -336,14 +335,19 @@ func rehEvPrivTChmod(t *testing.T, path string, mode os.FileMode) {
 	}
 }
 
-func TestPrivateEvidenceRefusal(t *testing.T) {
-	tests := map[string]struct {
-		// change makes the one change of the row after the admission control. A change the fixture cannot make
-		// fails the row as a fixture fault; no row is skipped or passed without its case.
-		change func(t *testing.T, s *rehEvPrivTSourced, source *observationSource)
-		// admit is set only for the row whose change must not affect admission.
-		admit bool
-	}{
+// rehEvPrivTRefusalCase is one change of a fresh private source. The loader rows and the wrapper rows apply the same
+// cases, each to its own fresh tree.
+type rehEvPrivTRefusalCase struct {
+	// change makes the one change of the row after the control. A change the fixture cannot make fails the row as a
+	// fixture fault; no row is skipped or passed without its case.
+	change func(t *testing.T, s *rehEvPrivTSourced, source *observationSource)
+	// admit is set only for the row whose change must not affect admission.
+	admit bool
+}
+
+// rehEvPrivTRefusalCases returns the one-change cases of the private source, keyed by row name.
+func rehEvPrivTRefusalCases() map[string]rehEvPrivTRefusalCase {
+	return map[string]rehEvPrivTRefusalCase{
 		// Catches a loader that reaches the observation by a path or a remembered descriptor when it was handed
 		// none; every other part of the context is unchanged.
 		"error: only the observation root absent": {
@@ -494,56 +498,41 @@ func TestPrivateEvidenceRefusal(t *testing.T) {
 			admit: true,
 		},
 	}
+}
+
+// listsOnlyOriginal requires that the held root still lists the original record by its identity, not the decoy
+// that took the root's old name.
+func (s *rehEvPrivTSourced) listsOnlyOriginal(t *testing.T) {
+	t.Helper()
+	entries := s.usable(t)
+	if len(entries) != 1 || entries[0].Name != "original.json" ||
+		(rehEvPrivTIdentity{Dev: entries[0].Dev, Ino: entries[0].Ino}) != s.recordID {
+		t.Errorf("the held root lists %+v, want only the original record %+v", entries, s.recordID)
+	}
+}
+
+// TestPrivateEvidenceRefusal requires the private wrapper's refusal for every case of the source, on every unix
+// system. The wrapper refuses an admitted bootstrap record as well, because the other observations are absent, so
+// no row here needs the loader to admit anything; the loader's own outcomes are rows of the systems that support it.
+func TestPrivateEvidenceRefusal(t *testing.T) {
+	tests := rehEvPrivTRefusalCases()
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			s := rehEvPrivTNewSourced(t)
 
-			// The admission control: the unchanged source is admitted with the exact record, and the wrapper still
-			// refuses, because only the bootstrap record is present.
-			got, ok, err := s.load(t, s.source)
-			if !ok {
-				return
-			}
-			if err != nil {
-				t.Errorf("readPrivateOriginal refused the unchanged source: %v", err)
-			}
-			if diff := gocmp.Diff(s.want, got); diff != "" {
-				t.Errorf("readPrivateOriginal on the unchanged source (-want +got):\n%s", diff)
-			}
+			// The refusal control: the unchanged source is refused, because only the bootstrap record is present.
+			s.verify(t, s.source)
 			// A failed control may have left something other than the fixture the test built (a link where the
 			// record was, a changed mode); the row stops before it calls the unit again or touches a path.
-			if t.Failed() {
-				t.FailNow()
-			}
-			s.verify(t, s.source)
 			if t.Failed() {
 				t.FailNow()
 			}
 
 			source := s.source
 			tt.change(t, s, &source)
-			got, ok, err = s.load(t, source)
-			if !ok {
-				return
-			}
-			switch {
-			case !tt.admit && err == nil:
-				t.Errorf("readPrivateOriginal admitted the changed source as %+v, want an error", got)
-			case tt.admit && err != nil:
-				t.Errorf("readPrivateOriginal refused the held root: %v", err)
-			case tt.admit:
-				if diff := gocmp.Diff(s.want, got); diff != "" {
-					t.Errorf("readPrivateOriginal through the held root (-want +got):\n%s", diff)
-				}
-			}
 			s.verify(t, source)
 			if tt.admit {
-				// The held root still lists the original record by its identity, not the decoy.
-				entries := s.usable(t)
-				if len(entries) != 1 || entries[0].Name != "original.json" ||
-					(rehEvPrivTIdentity{Dev: entries[0].Dev, Ino: entries[0].Ino}) != s.recordID {
-					t.Errorf("the held root lists %+v, want only the original record %+v", entries, s.recordID)
-				}
+				s.listsOnlyOriginal(t)
 			}
 		})
 	}
