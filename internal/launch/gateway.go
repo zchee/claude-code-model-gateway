@@ -1,0 +1,74 @@
+// Copyright 2026 The claude-code-model-gateway Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package launch
+
+import (
+	"context"
+	"io"
+
+	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
+	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
+)
+
+// Gateway drives one state root's lifecycle for the commands start, stop and recover.
+type Gateway struct {
+	// StateDir is the clean absolute state root.
+	StateDir string
+	// PublicPort is the supervisor's public port; the reading, the readiness probe and the status line all use it.
+	PublicPort uint16
+	// ProxyBinary is the proxy executable whose presence a start requires.
+	ProxyBinary string
+	// Executable is the absolute path a launch starts with the single argument serve-shim.
+	Executable string
+	// StableCommand is the executable path a remedy names.
+	StableCommand string
+	// Version is this CLI's version.
+	Version string
+	// Environ is the environment the launched supervisor inherits, as NAME=value entries.
+	Environ []string
+	// DrainTimeoutMS is CODEX_GATEWAY_DRAIN_TIMEOUT_MS as config reads it.
+	DrainTimeoutMS float64
+	// Authority classifies holders and stops recorded processes of StateDir.
+	Authority ownership.Authority
+	// Lock is StateDir's lifecycle lock.
+	Lock lifecycle.Lock
+	// Readiness waits for a supervisor; its Files names StateDir and all four of its functions are set.
+	Readiness Readiness
+	// Shim takes readings of StateDir; its HealthPort is PublicPort.
+	Shim shimstate.Reader
+	// Spawn starts the detached supervisor and returns its process number; nil means SpawnDetached.
+	Spawn func(exe string, env []string, logPath string) (int, error)
+	// StopSelf asks a supervisor that has no usable record to stop itself; nil means ownership.StopSelf.
+	StopSelf func(ctx context.Context, port uint16, token string) (int, error)
+	// Sweep reaps orphaned workers beside a kept supervisor; nil reaps nothing.
+	Sweep func(ctx context.Context, supervisor ownership.Owner)
+	// NewGeneration returns a fresh startup generation; nil means a random version 4 UUID.
+	NewGeneration func() string
+	// Log, Output and Error are the command's streams, as argscan routes them.
+	Log, Output, Error io.Writer
+}
+
+// Start runs one start under the lifecycle lock, which it takes, or joins when ctx already holds it.
+func (g Gateway) Start(ctx context.Context, req StartRequest) (Outcome, error) {
+	panic("not implemented")
+}
+
+// Stop records the intentional stop and then stops the supervisor, any remaining recorded worker and the proxy, in
+// that order, under the lifecycle lock. It returns the refusal or failure text without its prefix and final period,
+// or the empty string after a complete stop.
+func (g Gateway) Stop(ctx context.Context) (string, error) {
+	panic("not implemented")
+}
