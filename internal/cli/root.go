@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,7 +36,12 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/install"
+	"github.com/zchee/claude-code-model-gateway/internal/launch"
+	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
 
 // Process holds the facts about the running process that the commands may need. A nil function stands for a fact
@@ -197,7 +204,7 @@ func sourceCommands() []sourceCommand {
 		// lib/commands.js:2944-2948.
 		{name: "start", short: "Start the proxy and shim", mode: scanNone, handle: stubRun},
 		// lib/commands.js:2951-2960.
-		{name: "stop", short: "Stop the proxy and shim", mode: scanNone, handle: stubRun},
+		{name: "stop", short: "Stop the proxy and shim", mode: scanNone, handle: stopCommand},
 		// lib/commands.js:2961-2964.
 		{name: "ensure", short: "Maintain installed wiring and start unless intentionally stopped", mode: scanPresence, flags: []string{"--quiet"}, handle: stubRun},
 		// lib/commands.js:633-638,2949.
@@ -322,6 +329,110 @@ func serveWorker(call invocation) error {
 	}))
 }
 
+// stopCommand records the intentional stop and stops this state root's supervisor, its remaining worker and its
+// proxy (lib/commands.js:2951-2960). A refusal or a stop that did not complete is printed on stderr with one prefix
+// and a final period; a refusal of a holder that may not be stopped has also been printed on stdout. After a proven
+// self-stop only the fixed unconfirmed line is printed, also when the command's context ended beside it. `stopped`
+// goes to the Log stream only after a complete stop. Any other error is printed as a serve command's error.
+func stopCommand(call invocation) error {
+	gateway, err := stopGateway(call)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	text, err := gateway.Stop(context.Background())
+	switch {
+	case text != "":
+		_, _ = fmt.Fprintf(call.streams.Error, "%s: %s.\n", installedName, strings.ReplaceAll(text, "\n", "; "))
+		return errReported
+	case err != nil:
+		return reportFatal(call.streams.Error, err)
+	}
+	_, _ = fmt.Fprintln(call.streams.Log, "stopped")
+	return nil
+}
+
+// stopGateway returns the Gateway a stop runs with: the state root and the public port resolved as serve-shim
+// resolves them, the root's record store and the native probe, the lifecycle lock owned by this process on this host,
+// and the invocation's streams. The Node-gateway predicate is always set, so that a Node gateway on the public port is
+// refused and never asked to stop itself. It is given this installation's root and the directories of the plugin
+// registries, which tell this installation's Node gateway from another one's. The root is CLAUDE_PLUGIN_ROOT when the
+// environment names one, and the gateway home otherwise; it is never derived from the executable, the state directory
+// or the working directory, and no registry entry is selected for it. A root that cannot be resolved or is not
+// absolute, a registry list or a host name that cannot be resolved fails the stop before the lock is taken or anything
+// is published: the lock's owner record must name this host, since a lock whose host is empty would match another
+// owner's empty host.
+func stopGateway(call invocation) (launch.Gateway, error) {
+	resolver := paths.New(call.lookup, call.home, call.cwd)
+	state, err := resolver.StateDir()
+	if err != nil {
+		return launch.Gateway{}, fmt.Errorf("could not resolve the gateway state directory: %w", err)
+	}
+	if !filepath.IsAbs(state) || filepath.Clean(state) != state {
+		return launch.Gateway{}, fmt.Errorf("the gateway state directory %q must be a clean absolute path", state)
+	}
+	port := config.PublicPort.Get(call.lookup)
+	if math.IsNaN(port) || port < 0 || port > math.MaxUint16 || port != math.Trunc(port) {
+		return launch.Gateway{}, errors.New("CODEX_GATEWAY_PORT is not a valid port")
+	}
+	current, err := installationRoot(call.lookup, resolver)
+	if err != nil {
+		return launch.Gateway{}, err
+	}
+	// A relative home gives a relative gateway home, which can name no installation.
+	if !filepath.IsAbs(current) {
+		return launch.Gateway{}, fmt.Errorf("this installation's root %q must be an absolute path", current)
+	}
+	files, err := resolver.PluginRegistryPaths()
+	if err != nil {
+		return launch.Gateway{}, fmt.Errorf("could not resolve the plugin registries: %w", err)
+	}
+	host, err := lockHost(os.Hostname)
+	if err != nil {
+		return launch.Gateway{}, err
+	}
+	return launch.Gateway{
+		StateDir:   state,
+		PublicPort: uint16(port),
+		Authority: ownership.Authority{
+			Records:   ownership.Store{Root: state},
+			Processes: procinfo.New(call.lookup),
+			Legacy:    ownership.NodeGateway(current, install.RegistryDirectories(files)),
+		},
+		Lock: lifecycle.Lock{StateDir: state, PID: os.Getpid(), Host: host},
+		Log:  call.streams.Log, Output: call.streams.Output, Error: call.streams.Error,
+	}, nil
+}
+
+// lockHost returns the host name that the lifecycle lock's owner record carries. A lookup that fails, or that
+// returns an empty name, is an error: a lock whose host is empty would match another owner's empty host.
+func lockHost(hostname func() (string, error)) (string, error) {
+	host, err := hostname()
+	if err != nil {
+		return "", fmt.Errorf("could not determine this host's name for the lifecycle lock: %w", err)
+	}
+	if host == "" {
+		return "", errors.New("could not determine this host's name for the lifecycle lock: the name is empty")
+	}
+	return host, nil
+}
+
+// installationRoot returns the root that tells this installation's Node gateway from another installation's: the
+// plugin root when the environment names one, and the gateway home otherwise. The executable, the state directory and
+// the working directory never decide it.
+func installationRoot(lookup func(string) (string, bool), resolver paths.Resolver) (string, error) {
+	var root string
+	var err error
+	if config.PluginRoot.Get(lookup) != "" {
+		root, err = resolver.PluginRoot("")
+	} else {
+		root, err = resolver.GatewayHome()
+	}
+	if err != nil {
+		return "", fmt.Errorf("could not resolve this installation's root: %w", err)
+	}
+	return root, nil
+}
+
 // reportFatal writes the error a serve command returned as one line with one "model-gateway: " prefix, and returns
 // errReported so that the exit status is set without a second copy. The serve commands print only non-fatal
 // diagnostics themselves. A nil err stays nil.
@@ -375,17 +486,4 @@ func causeText(err error, prefix string) string {
 		}
 	}
 	return msg
-}
-
-// lockHost returns the host name that the lifecycle lock's owner record carries. A lookup that fails, or that
-// returns an empty name, is an error: a lock whose host is empty would match another owner's empty host.
-func lockHost(hostname func() (string, error)) (string, error) {
-	panic("not implemented")
-}
-
-// installationRoot returns the root that tells this installation's Node gateway from another installation's: the
-// plugin root when the environment names one, and the gateway home otherwise. The executable, the state directory and
-// the working directory never decide it.
-func installationRoot(lookup func(string) (string, bool), resolver paths.Resolver) (string, error) {
-	panic("not implemented")
 }

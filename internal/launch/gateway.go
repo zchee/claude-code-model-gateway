@@ -70,5 +70,13 @@ func (g Gateway) Start(ctx context.Context, req StartRequest) (Outcome, error) {
 // that order, under the lifecycle lock. It returns the refusal or failure text without its prefix and final period,
 // or the empty string after a complete stop.
 func (g Gateway) Stop(ctx context.Context) (string, error) {
-	panic("not implemented")
+	// The lock is held from before the marker's publication until the result is known, and With releases it on every
+	// return, a panic included, before the caller sees the result.
+	var result string
+	err := g.Lock.With(ctx, func(ctx context.Context) error {
+		var err error
+		result, err = g.stop(ctx)
+		return err
+	})
+	return result, err
 }
