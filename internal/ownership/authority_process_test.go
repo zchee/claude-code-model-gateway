@@ -944,7 +944,7 @@ func startProxyCopyChild(t *testing.T, home string, env gatewaytest.Environment,
 
 	c := &child{
 		output:  new(lockedBuffer),
-		argv:    []string{launchPath, "-test.run=^TestGatewayFixtureHelper$", "--", "gatewaytest-helper-hold"},
+		argv:    []string{launchPath, "-test.run=^TestGatewayFixtureHelper$", "--", "--gatewaytest-helper=hold"},
 		stdin:   stdinW,
 		report:  reportR,
 		reports: bufio.NewReader(reportR),

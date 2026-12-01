@@ -217,9 +217,6 @@ func lwtTLaneChild(ctx context.Context, control string) error {
 			}
 		case "requests":
 			send("requests %s", c.counts())
-		case "stop-listening":
-			_ = ln.Close()
-			send("stopped-listening")
 		case "crash":
 			// No answer and no orderly close of anything else: the process ends as a crash does.
 			os.Exit(3)

@@ -199,7 +199,9 @@ func TestRestartRejectsOlderAndForeignInstallWithoutRestarting(t *testing.T) {
 
 			// Upgrade to the newer stable binary first so the configured launcher becomes strictly older.
 			xrsTRestart(t, s, `{"script":`+xrsTString(t, stablePath)+`}`)
-			_ = first.farewell(t)
+			xroTAwaitDrained(t, first)
+			first.command(t, "exit", "closed")
+			first.exited(t)
 			upgraded := stopTNextChild(t, s)
 			if upgraded == nil {
 				t.FailNow()
@@ -291,9 +293,9 @@ func TestRestartRejectsOlderAndForeignInstallWithoutRestarting(t *testing.T) {
 
 // TestLostRequestRetryRefusalAndUndeliveredRecovery checks that a worker that takes a request body and drops the
 // connection yields 503 with X-Should-Retry: false, the "after this request reached the model" message, and a
-// worker-request-lost journal event naming that worker, whereas after the same worker stops listening while staying
-// alive, a new request yields retryable 503 without X-Should-Retry and the "could not deliver this request to the shim
-// worker" message.
+// worker-request-lost journal event naming that worker, whereas after an authenticated public drain retires that
+// worker's admission before any replacement is ready, a new request yields retryable 503 without X-Should-Retry and
+// the "could not deliver this request to the shim worker" message.
 func TestLostRequestRetryRefusalAndUndeliveredRecovery(t *testing.T) {
 	if control := os.Getenv(lwtTControlKey); control != "" {
 		time.AfterFunc(lwtTChildBound, func() { os.Exit(2) })
@@ -327,9 +329,15 @@ func TestLostRequestRetryRefusalAndUndeliveredRecovery(t *testing.T) {
 		t.Errorf("worker request counts after taken loss (-want +got):\n%s", diff)
 	}
 
-	// Worker closes its TCP listener while staying alive so the supervisor cannot respawn, leaving a new request
-	// undeliverable and retryable.
-	child.command(t, "stop-listening", "stopped-listening")
+	// An authenticated public drain retires the active worker's reservation while its drain recovery bound keeps any
+	// replacement unspawned across the attempt window, leaving a new request undeliverable and retryable.
+	drainStatus, _, drainBody, drainErr := drgTPostFull(t.Context(), s.public, s.token, "/drain", `{"timeout":30000}`)
+	if drainErr != nil {
+		t.Fatalf("POST /drain retire worker: %v; stderr: %s", drainErr, s.stderr)
+	}
+	if drainStatus != http.StatusAccepted {
+		t.Fatalf("POST /drain status = %d; want 202 (body=%q)", drainStatus, drainBody)
+	}
 
 	status2, hdr2, body2, err2 := drgTPostFull(t.Context(), s.public, s.token, "/v1/messages", `{"probe":"undelivered-body"}`)
 	if err2 != nil {
@@ -344,8 +352,8 @@ func TestLostRequestRetryRefusalAndUndeliveredRecovery(t *testing.T) {
 	if !strings.Contains(body2, "could not deliver this request to the shim worker") {
 		t.Errorf("undelivered request body = %q; want substring %q", body2, "could not deliver this request to the shim worker")
 	}
-	if diff := gocmp.Diff("requests 1 1 0", child.command(t, "requests", "requests ")); diff != "" {
-		t.Errorf("worker counts changed after unlistening (-want +got):\n%s", diff)
+	if diff := gocmp.Diff("requests 1 1 1", child.command(t, "requests", "requests ")); diff != "" {
+		t.Errorf("worker counts changed after public drain retirement (-want +got):\n%s", diff)
 	}
 
 	s.cancel()

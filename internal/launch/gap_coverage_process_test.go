@@ -26,12 +26,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
+	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
@@ -271,6 +273,7 @@ func TestShimLifecycleGaps(t *testing.T) {
 				g := w.gateway()
 				fh := gapTFailListenerHost{cmdStopTHost: w.host, err: errors.New("probe unavailable")}
 				g.Authority.Processes = fh
+				g.Shim.Authority.Processes = fh
 				g.Shim.Processes = fh
 
 				out, err := g.Start(t.Context(), launch.StartRequest{Operation: "ensure", Quiet: true})
@@ -374,6 +377,11 @@ func TestShimLifecycleGaps(t *testing.T) {
 				w.publish("guardian", rec)
 				w.liveProc(rec, true)
 				w.setUnhealthy()
+				w.host.onSignal = func(pid int, sig os.Signal) {
+					if pid == rec.PID && sig == syscall.SIGTERM {
+						w.closeListener()
+					}
+				}
 				var waitCalls int
 				w.onWait = func(context.Context, time.Duration) error {
 					waitCalls++
@@ -421,8 +429,7 @@ func TestShimLifecycleGaps(t *testing.T) {
 				const failMsg = "cannot bind"
 				w.newGenFunc = func() string { return "quiet-fail-gen" }
 				w.spawnFunc = func(string, []string, string) (int, error) {
-					if err := os.WriteFile(filepath.Join(w.state, "startup-failure.json"),
-						fmt.Appendf(nil, `{"pid":%d,"generation":"quiet-fail-gen","message":%q}`+"\n", startRecTSpawnedPID, failMsg), 0o600); err != nil {
+					if err := (lifecycle.Files{StateDir: w.state}).WriteStartupFailure(startRecTSpawnedPID, new("quiet-fail-gen"), failMsg); err != nil {
 						return 0, err
 					}
 					return startRecTSpawnedPID, nil
