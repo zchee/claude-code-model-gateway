@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package migrate
+package migrate_test
 
-import "errors"
+import (
+	"os"
+	"testing"
 
-// ErrLegacy indicates that ordinary publication must wait for an offline migration.
-var ErrLegacy = errors.New("legacy installation; run migrate")
+	"github.com/zchee/claude-code-model-gateway/internal/venue"
+)
+
+func TestMain(m *testing.M) {
+	venue.Require()
+	os.Exit(m.Run())
+}
