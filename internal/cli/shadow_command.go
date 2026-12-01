@@ -15,22 +15,224 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
+	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
 
+	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
+	clishadow "github.com/zchee/claude-code-model-gateway/internal/cli/shadow"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/shadow"
 )
 
+const (
+	shadowUsageLine        = "usage: model-gateway shadow (preflight | report)\n"
+	maxShadowHealthzBytes  = 1 << 20
+	shadowUnavailableError = "model-gateway: command unavailable in shadow mode.\n"
+	shadowDisabledError    = "model-gateway: shadow mode is not enabled.\n"
+	shadowWindowsError     = "model-gateway: shadow mode is not supported on Windows.\n"
+)
+
 // runShadowGate enforces shadow-mode command eligibility and dispatches shadow subcommands before ordinary root setup.
-func runShadowGate(args []string, _ io.Reader, _, _ io.Writer, p Process) (handled bool, status int) {
-	if !shadow.Enabled(p.Lookup) && (len(args) == 0 || args[0] != "shadow") {
-		return false, 0
+func runShadowGate(args []string, _ io.Reader, stdout, stderr io.Writer, p Process) (handled bool, status int) {
+	if stdout == nil {
+		stdout = io.Discard
 	}
-	panic("not implemented")
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	if !shadow.Enabled(p.Lookup) {
+		if len(args) == 0 || args[0] != "shadow" {
+			return false, 0
+		}
+		if len(args) == 2 && (args[1] == "preflight" || args[1] == "report") {
+			_, _ = io.WriteString(stderr, shadowDisabledError)
+			return true, 1
+		}
+		_, _ = io.WriteString(stderr, shadowUsageLine)
+		return true, 2
+	}
+	if !shadow.Allowed(args) {
+		_, _ = io.WriteString(stderr, shadowUnavailableError)
+		return true, 1
+	}
+	if runtime.GOOS == "windows" {
+		_, _ = io.WriteString(stderr, shadowWindowsError)
+		return true, 1
+	}
+	if len(args) == 2 && args[0] == "shadow" {
+		return true, runShadowSubcommand(args[1], stdout, stderr, p)
+	}
+	return false, 0
+}
+
+func runShadowSubcommand(sub string, stdout, stderr io.Writer, p Process) int {
+	resolver := paths.New(p.Lookup, p.Home, p.Cwd)
+	stateRoot, stateErr := resolver.StateDir()
+	if sub == "report" {
+		if stateErr != nil {
+			_, _ = fmt.Fprintf(stderr, "model-gateway: could not resolve the gateway state directory: %v\n", stateErr)
+			return 1
+		}
+		return clishadow.Run([]string{"report"}, shadow.Resources{StateRoot: stateRoot}, stdout, stderr)
+	}
+
+	var defaultRoot string
+	if root, err := resolver.GatewayHome(); err == nil {
+		defaultRoot = root
+	}
+	if stateErr != nil {
+		stateRoot = ""
+	}
+	base := shadow.Resources{
+		StateRoot:   stateRoot,
+		DefaultRoot: defaultRoot,
+		ProxyDial:   shadowProxyDial(p.Lookup),
+	}
+	var environ []string
+	if p.Environ != nil {
+		environ = p.Environ()
+	}
+	shimOpts := serveshim.Options{
+		Environment: environ,
+		Home:        p.Home,
+		Version:     version.String(),
+	}
+	workerOpts := serveworker.Options{
+		Lookup:  p.Lookup,
+		Home:    p.Home,
+		Cwd:     p.Cwd,
+		Version: version.String(),
+	}
+	assembled, err := shadow.Assemble(
+		base,
+		func(r *shadow.Resources) error { return serveshim.ShadowResources(shimOpts, r) },
+		func(r *shadow.Resources) error { return serveworker.ShadowResources(workerOpts, r) },
+	)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return clishadow.Run([]string{sub}, assembled, stdout, stderr)
+}
+
+func shadowProxyDial(lookup config.LookupEnv) string {
+	raw := config.ProxyPort.Get(lookup)
+	if math.IsNaN(raw) || raw <= 0 || raw > 65535 || raw != math.Trunc(raw) {
+		return ""
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(int(raw)))
 }
 
 // ShadowHealth queries /healthz once for a shadow status or doctor invocation and writes the formatted status line.
 func ShadowHealth(ctx context.Context, verb string, jsonOutput bool, baseURL string, client *http.Client, stdout, stderr io.Writer) int {
-	panic("not implemented")
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	state := fetchShadowHealthState(ctx, baseURL, client)
+	line := fmt.Sprintf("shadow %s: %s; auth=unknown; proxyRecovery=false\n", verb, state)
+	target := stdout
+	if jsonOutput {
+		target = stderr
+	}
+	_, _ = io.WriteString(target, line)
+	if state == "ready" {
+		return 0
+	}
+	return 1
+}
+
+func fetchShadowHealthState(ctx context.Context, baseURL string, client *http.Client) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var c http.Client
+	if client != nil {
+		c = *client
+	}
+	// Never follow redirects from /healthz; a 3xx response must fail closed on this single request.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/healthz", nil)
+	if err != nil {
+		return "proxy-down"
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return "proxy-down"
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "proxy-down"
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxShadowHealthzBytes+1))
+	if err != nil || len(body) > maxShadowHealthzBytes {
+		return "proxy-down"
+	}
+	return classifyShadowHealth(body)
+}
+
+type shadowHealthPayload struct {
+	ProxyRecovery  *bool                `json:"proxyRecovery"`
+	CodexReadiness *shadowHealthSection `json:"codexReadiness"`
+}
+
+type shadowHealthSection struct {
+	Ready  *bool              `json:"ready"`
+	State  string             `json:"state"`
+	Checks *shadowHealthCheck `json:"checks"`
+}
+
+type shadowHealthCheck struct {
+	ProxyModels jsontext.Value `json:"proxyModels"`
+	CodexAuth   *string        `json:"codexAuth"`
+}
+
+func classifyShadowHealth(body []byte) string {
+	var payload shadowHealthPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "proxy-down"
+	}
+	if payload.ProxyRecovery != nil && *payload.ProxyRecovery {
+		return "proxy-down"
+	}
+	cr := payload.CodexReadiness
+	if cr == nil || cr.Ready == nil || cr.Checks == nil {
+		return "proxy-down"
+	}
+	if cr.Checks.CodexAuth == nil || *cr.Checks.CodexAuth != "unknown" {
+		return "proxy-down"
+	}
+	proxyModels := string(bytes.TrimSpace(cr.Checks.ProxyModels))
+	switch cr.State {
+	case "ready":
+		if *cr.Ready && proxyModels == "true" {
+			return "ready"
+		}
+	case "checking":
+		if !*cr.Ready && proxyModels == "null" {
+			return "checking"
+		}
+	case "proxy-down":
+		if !*cr.Ready && proxyModels == "false" {
+			return "proxy-down"
+		}
+	}
+	return "proxy-down"
 }

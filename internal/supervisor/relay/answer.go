@@ -166,7 +166,11 @@ func (h *handler) augmentHealth(data []byte) ([]byte, bool) {
 	health.Members = slices.DeleteFunc(health.Members, func(m jsonx.Member) bool { return slices.Equal(m.Name, reserved) })
 	setMember(&health, "supervisorVersion", wireString(h.version))
 	setMember(&health, "supervisorPid", jsonx.WireValue{Kind: '0', Number: float64(h.pid)})
-	setMember(&health, "proxyRecovery", jsonx.WireValue{Kind: 't'})
+	proxyRecovery := jsonx.WireValue{Kind: 't'}
+	if h.shadow {
+		proxyRecovery = jsonx.WireValue{Kind: 'f'}
+	}
+	setMember(&health, "proxyRecovery", proxyRecovery)
 	if h.startupGeneration != "" {
 		health.Members = append(health.Members, jsonx.Member{Name: reserved, Value: wireString(h.startupGeneration)})
 	}

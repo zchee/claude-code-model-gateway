@@ -70,9 +70,6 @@ type Options struct {
 // New returns the handler that relays requests to the worker generations of o.Workers. It refuses options without a
 // worker source or without Wait, since neither has a default; a nil Lost drops the reports.
 func New(o Options) (http.Handler, error) {
-	if o.Shadow {
-		panic("not implemented")
-	}
 	if o.Workers == nil {
 		return nil, errors.New("relay: the options name no worker source")
 	}
@@ -86,7 +83,7 @@ func New(o Options) (http.Handler, error) {
 	// The startup ID is copied here once; the handler only reads it afterwards, for every request alike.
 	return &handler{
 		workers: o.Workers, lost: lost, wait: o.Wait, version: o.Version, pid: o.SupervisorPID,
-		startupGeneration: o.StartupGeneration,
+		startupGeneration: o.StartupGeneration, shadow: o.Shadow,
 	}, nil
 }
 
@@ -122,6 +119,7 @@ type handler struct {
 	wait    func(context.Context, time.Duration) error
 	version string
 	pid     int
+	shadow  bool
 	// startupGeneration is the supervisor's startup ID, independent of the worker lease.
 	startupGeneration string
 }
