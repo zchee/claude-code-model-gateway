@@ -375,17 +375,7 @@ func TestRunnerMetadata(t *testing.T) {
 			if stderr != "" {
 				t.Errorf("stderr = %q, want a silent success", stderr)
 			}
-			var written *rehEvTEntry
-			rest := after[fx.evidence][:0:0]
-			for _, e := range after[fx.evidence] {
-				if e.Name == "runner.json" {
-					written = &e
-					continue
-				}
-				rest = append(rest, e)
-			}
-			after[fx.evidence] = rest
-			rehEvTUnchanged(t, before, after)
+			written := rehEvTConsumeCreated(t, before, after, fx.evidence, "runner.json")
 			if written == nil {
 				t.Fatal("runner.json was not created")
 			}

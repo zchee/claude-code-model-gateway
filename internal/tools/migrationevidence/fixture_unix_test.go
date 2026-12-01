@@ -295,6 +295,45 @@ func rehEvTUnchanged(t *testing.T, before, after map[string][]rehEvTEntry) {
 	}
 }
 
+// rehEvTConsumeCreated removes createdName from after[dir] and returns it, then verifies that every remaining entry
+// across all observed directories is unchanged except for the link count of dir in its parent (on file systems whose
+// directory link count tracks its entries).
+func rehEvTConsumeCreated(t *testing.T, before, after map[string][]rehEvTEntry, dir, createdName string) *rehEvTEntry {
+	t.Helper()
+	var created *rehEvTEntry
+	rest := make([]rehEvTEntry, 0, len(after[dir]))
+	for _, e := range after[dir] {
+		if e.Name == createdName && created == nil {
+			entry := e
+			created = &entry
+			continue
+		}
+		rest = append(rest, e)
+	}
+	parent, base := filepath.Dir(dir), filepath.Base(dir)
+	normalize := func(obs map[string][]rehEvTEntry, stripped bool) map[string][]rehEvTEntry {
+		out := make(map[string][]rehEvTEntry, len(obs))
+		for path, entries := range obs {
+			if stripped && path == dir {
+				out[path] = rest
+				continue
+			}
+			copied := slices.Clone(entries)
+			if path == parent {
+				for i := range copied {
+					if copied[i].Name == base && copied[i].Type == "directory" {
+						copied[i].Nlink = 0
+					}
+				}
+			}
+			out[path] = copied
+		}
+		return out
+	}
+	rehEvTUnchanged(t, normalize(before, false), normalize(after, true))
+	return created
+}
+
 // rehEvTFIFORelease returns a function that offers one writer to the FIFO name in dir: it opens the FIFO for writing
 // without blocking (which completes a reader's open that is waiting at that moment) and closes it at once, so the
 // reader sees end of file. With no reader waiting the open fails with ENXIO, which is not an error: the offer is
