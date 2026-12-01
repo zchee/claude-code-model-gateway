@@ -58,7 +58,10 @@ const (
 )
 
 func TestGatewayFixtureHelper(t *testing.T) {
-	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{markTAdmissionHelper: markTAdmit})
+	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
+		markTAdmissionHelper: markTAdmit,
+		stopRespawnTHelper:   stopRespawnTRunHelper,
+	})
 }
 
 // markTWatchedContext is a caller's context whose Done channel reports its first use. The landed fence consults Done
