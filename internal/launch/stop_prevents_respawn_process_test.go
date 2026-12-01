@@ -556,26 +556,28 @@ func (c *stopRespawnTChild) nextEvent(phase string) stopRespawnTHelperEvent {
 }
 
 type stopRespawnTRig struct {
-	t         *testing.T
-	home      string
-	state     string
-	root      *os.Root
-	token     string
-	probe     procinfo.Probe
-	trial     *gatewaytest.NativeTrial
-	proxy     *stopRespawnTChild
-	proxyPort uint16
-	proxyCmd  string
-	shim      *stopRespawnTChild
-	shimPort  uint16
-	guardian  procinfo.Record
-	obs       *stopRespawnTObserver
-	gw        launch.Gateway
-	logBuf    bytes.Buffer
-	outBuf    bytes.Buffer
-	errBuf    bytes.Buffer
-	spareDone chan error
-	spareStop context.CancelFunc
+	t            *testing.T
+	home         string
+	state        string
+	root         *os.Root
+	token        string
+	probe        procinfo.Probe
+	trial        *gatewaytest.NativeTrial
+	proxy        *stopRespawnTChild
+	proxyPort    uint16
+	proxyCmd     string
+	shim         *stopRespawnTChild
+	shimPort     uint16
+	guardian     procinfo.Record
+	obs          *stopRespawnTObserver
+	gw           launch.Gateway
+	logBuf       bytes.Buffer
+	outBuf       bytes.Buffer
+	errBuf       bytes.Buffer
+	spareDone    chan struct{}
+	spareStop    context.CancelFunc
+	sparePeerPID int
+	spareErr     error
 }
 
 func stopRespawnTSetup(t *testing.T, mode string) *stopRespawnTRig {
@@ -1010,18 +1012,20 @@ func (r *stopRespawnTRig) waitWorkerRecordsAndBirth(workerPID int) procinfo.Iden
 
 func (r *stopRespawnTRig) armSpareWorkerTicket() {
 	ctx, cancel := context.WithCancel(r.t.Context())
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		peer, err := r.trial.AcceptLaunch(ctx, gatewaytest.NativeWorker, 1)
 		if peer != nil {
+			r.sparePeerPID = peer.PID()
 			_ = peer.Close()
 		}
-		done <- err
+		r.spareErr = err
 	}()
 	r.spareCtxCancel(cancel, done)
 }
 
-func (r *stopRespawnTRig) spareCtxCancel(cancel context.CancelFunc, done chan error) {
+func (r *stopRespawnTRig) spareCtxCancel(cancel context.CancelFunc, done chan struct{}) {
 	r.spareStop = cancel
 	r.spareDone = done
 	r.t.Cleanup(func() {
@@ -1038,13 +1042,18 @@ func (r *stopRespawnTRig) spareCtxCancel(cancel context.CancelFunc, done chan er
 
 func (r *stopRespawnTRig) verifySpareUnusedAfterShimExit() {
 	r.t.Helper()
+	select {
+	case <-r.spareDone:
+		r.t.Fatalf("spare worker launch returned before cancellation (peerPID=%d, err=%v)", r.sparePeerPID, r.spareErr)
+	default:
+	}
 	r.spareStop()
 	timer := time.NewTimer(stopRespawnTWait)
 	defer timer.Stop()
 	select {
-	case err := <-r.spareDone:
-		if !errors.Is(err, context.Canceled) {
-			r.t.Fatalf("spare worker launch ticket failed with %v instead of clean cancellation (possible rogue start)", err)
+	case <-r.spareDone:
+		if r.sparePeerPID != 0 || r.spareErr == nil || (!errors.Is(r.spareErr, context.Canceled) && !errors.Is(r.spareErr, os.ErrDeadlineExceeded)) {
+			r.t.Fatalf("spare worker launch ticket failed with peerPID=%d, err=%v instead of clean cancellation (possible rogue start)", r.sparePeerPID, r.spareErr)
 		}
 	case <-timer.C:
 		r.t.Fatal("timed out waiting for spare AcceptLaunch cancellation")
