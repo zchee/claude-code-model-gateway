@@ -175,3 +175,8 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Record) error {
 	return a.stop(ctx, name, expected)
 }
+
+// StopExact requires the whole expected record at load, signal revalidation and conditional retirement.
+func (a Authority) StopExact(ctx context.Context, name string, expected procinfo.Record) error {
+	panic("not implemented")
+}

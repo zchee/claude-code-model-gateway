@@ -38,6 +38,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/proxyrecovery"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/relay"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
@@ -181,6 +182,17 @@ type shim struct {
 	// token is the control token Run loaded and validated once; a restart's drain request carries it, and the token
 	// file is never read again for it. It is empty for a supervisor built without Run and never changes.
 	token string
+
+	// proxy owns the proxy processes this supervisor starts and the authority to write proxy state, or is nil.
+	proxy *proxyOwner
+	// proxyMonitor is the proxy recovery monitor of a nonzero proxy port, or nil.
+	proxyMonitor *proxyrecovery.Monitor
+	// proxyTickCtx, proxyTickCancel and proxyTickDone are the tick caller's context, its cancellation and its
+	// completion; proxyTickClaimed reports that the closer of proxyTickDone was elected; guarded by mu.
+	proxyTickCtx     context.Context
+	proxyTickCancel  context.CancelFunc
+	proxyTickDone    chan struct{}
+	proxyTickClaimed bool
 }
 
 // restartAction is the one accepted drain of a worker generation; a later restart never renews or cancels it.
@@ -2235,6 +2247,15 @@ type testHooks struct {
 	birthRecorded func(pid int)
 	// exitHandled runs with the worker's pid when the worker's exit watcher returns.
 	exitHandled func(pid int)
+
+	// proxyExitDelivered runs after a successful reap of a proxy child and before its Done closes.
+	proxyExitDelivered func(pid int)
+	// proxyStarting runs after a proxy Start was counted and before it opens a log or spawns its child.
+	proxyStarting func()
+	// proxyPublication observes the store result before fixation or the fixed result before the serving-version write.
+	proxyPublication func(phase proxyPublicationPhase, pid int, committed bool, err error)
+	// proxyStopWindow exposes the actual prerequisite entry, deadline, worker release and late-effect completion.
+	proxyStopWindow func(entry, deadline time.Time, released, late <-chan struct{})
 }
 
 // hooksKey is the private context key of a testHooks value.
@@ -2352,6 +2373,8 @@ type shutdownDecision struct {
 	finishing bool
 	// completed is closed once the completion has returned.
 	completed chan struct{}
+	// proxyFailure is the immutable incomplete proxy stop, set before released is closed, or nil.
+	proxyFailure *proxyStopFailure
 }
 
 // controlStopCause is the journalled cause of a stop requested on the control route.
@@ -2689,3 +2712,17 @@ func (s *shim) watchFixtureChannel() (fixtureWatch, error) {
 	}()
 	return watch, nil
 }
+
+// stopProxy completes the proxy prerequisite or returns the immutable incomplete-stop decision.
+//
+// It is to coordinate the proxy's part of a stop before the stop releases its worker: a confirmed normal stop of the
+// monitor and of every proxy child this supervisor started, or, when that stop cannot be completed, the start of the
+// outstanding cleanup and the return of the immutable failure. Nothing calls it yet; until then it does nothing and
+// returns nil, as it will for a supervisor without a proxy monitor.
+func (s *shim) stopProxy(d *shutdownDecision) *proxyStopFailure { return nil }
+
+// incompleteProxyStop seals new effects and initiates all required cleanup before releasing the stop's work reference.
+//
+// It is to revoke the proxy's write authority and start every remaining cleanup when a proxy stop cannot complete.
+// Nothing calls it yet; until then it does nothing and returns nil.
+func (s *shim) incompleteProxyStop(stopWork *proxyWork) *proxyStopFailure { return nil }

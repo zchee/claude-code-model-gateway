@@ -58,6 +58,9 @@ func lockWaitEnded(ctx context.Context) error { return fmt.Errorf("%w: %w", errL
 type Store struct {
 	// Root is the clean absolute state root.
 	Root string
+	// AdmitMutation, when set, authorizes each imminent filesystem mutation of an operation on that operation's context;
+	// nil preserves the ordinary behaviour.
+	AdmitMutation MutationAdmission
 	// beforeRemove, when the package's own tests set it on their store, runs inside RemoveIf after the stored record
 	// has matched the expected one and before anything is unlinked, while the store's exclusion is held.
 	beforeRemove func()
@@ -69,6 +72,9 @@ type Store struct {
 	// error it returns is joined to the operation's error as an error of that release.
 	fault func(step storeStep, name string) error
 }
+
+// MutationAdmission authorizes one imminent filesystem mutation on its action context and returns its release.
+type MutationAdmission func(ctx context.Context) (release func(), err error)
 
 // storeStep is a step of a Store operation that the package's own tests observe or fail through Store.fault.
 type storeStep int

@@ -51,6 +51,12 @@ type Options struct {
 	Version     string
 	Stdout      io.Writer
 	Stderr      io.Writer
+
+	// PluginRoot, RegistryDirs and ProxyPathsErr are the plugin root and the plugin registry directories that grant
+	// a managed proxy its legacy authority, and the failure to resolve them. Nothing reads them yet.
+	PluginRoot    string
+	RegistryDirs  []string
+	ProxyPathsErr error
 }
 
 // Run serves until cancellation, an orderly stop, or a startup failure.
@@ -464,3 +470,20 @@ func newGeneration() string {
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
+
+// configureProxy validates configuration and registers an idle nonzero-port monitor before exposure.
+//
+// It is to validate the proxy port, refuse an unsupported managed configuration before any spawn and register the
+// monitor of a nonzero port. Nothing calls it yet; until then it registers nothing and returns nil.
+func (s *shim) configureProxy(opts Options) error { return nil }
+
+// startProxyTicks elects the tick barrier's closer and launches the caller only if startup still owns it.
+//
+// It is to start the recovery ticks of a registered monitor once the supervisor is ready. Nothing calls it yet;
+// until then it does nothing.
+func (s *shim) startProxyTicks(interval time.Duration) {}
+
+// runProxyTicks recovers immediately and on interval ticks until the registered caller context ends.
+//
+// It is to run the monitor's recovery at once and then at interval. Nothing calls it yet; until then it does nothing.
+func (s *shim) runProxyTicks(ctx context.Context, interval time.Duration) {}

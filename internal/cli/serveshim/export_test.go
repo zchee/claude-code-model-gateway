@@ -18,8 +18,17 @@ package serveshim
 
 import (
 	"context"
+	"time"
 
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+)
+
+// ProxyPublicationPhase names the side of a proxy publication result that the ProxyPublication hook observes.
+type ProxyPublicationPhase = proxyPublicationPhase
+
+const (
+	ProxyPublicationReturning = proxyPublicationReturning
+	ProxyPublicationFixed     = proxyPublicationFixed
 )
 
 // Hooks are the points at which a test holds or observes a supervisor that Run starts with the context WithHooks
@@ -100,6 +109,15 @@ type Hooks struct {
 	BirthRecorded func(pid int)
 	// ExitHandled runs with the worker's pid when the worker's exit watcher returns.
 	ExitHandled func(pid int)
+
+	// ProxyExitDelivered runs after a successful reap and before the corresponding Done closes.
+	ProxyExitDelivered func(pid int)
+	// ProxyStarting runs after counting a Start and before opening a log or spawning its child.
+	ProxyStarting func()
+	// ProxyPublication observes the store result before fixation or the fixed result before the serving-version write.
+	ProxyPublication func(phase ProxyPublicationPhase, pid int, committed bool, err error)
+	// ProxyStopWindow exposes the actual prerequisite entry, deadline, worker release and late-effect completion.
+	ProxyStopWindow func(entry, deadline time.Time, released, late <-chan struct{})
 }
 
 // WithHooks returns a context for Run under which the supervisor calls hooks.
@@ -121,5 +139,8 @@ func WithHooks(ctx context.Context, hooks Hooks) context.Context {
 
 		publicationAdmission: hooks.PublicationAdmission, birthRecorded: hooks.BirthRecorded,
 		exitHandled: hooks.ExitHandled,
+
+		proxyExitDelivered: hooks.ProxyExitDelivered, proxyStarting: hooks.ProxyStarting,
+		proxyPublication: hooks.ProxyPublication, proxyStopWindow: hooks.ProxyStopWindow,
 	})
 }
