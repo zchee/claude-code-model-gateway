@@ -211,6 +211,9 @@ func TestRestartRejectsOlderAndForeignInstallWithoutRestarting(t *testing.T) {
 			if !j.awaitStarted(t, upgraded.pid, s.done) {
 				t.FailNow()
 			}
+			if diff := gocmp.Diff(ownedProbeResult{Status: http.StatusOK, ChildPID: upgraded.pid}, s.probe(t, rand.Text())); diff != "" {
+				t.Fatalf("upgraded worker not serving before downgrade (-want +got):\n%s", diff)
+			}
 			before := drgTReadShimState(t, s.state)
 			if before.PID != upgraded.pid || before.Version != xrsTNewer {
 				t.Fatalf("upgraded shim record = %+v; want pid=%d version=%q", before, upgraded.pid, xrsTNewer)
