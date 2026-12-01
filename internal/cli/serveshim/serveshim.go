@@ -18,24 +18,31 @@ package serveshim
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"math"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
@@ -81,6 +88,15 @@ type Options struct {
 // supervisor's pid and that generation: the text of the error Run returns, a bind failure's with its remedy, or, after
 // an orderly stop, the text of a listener failure that lost to it. An orderly stop without one writes nothing. Neither
 // a failed removal nor a failed write stops the supervisor or changes what Run returns; each is one warning line.
+//
+// From readiness until the stop, on the proxy recovery interval and whether or not proxy management is enabled, it
+// restores its own pid record when that record is missing, differs, or is a readable regular file whose bytes are not
+// a valid record; a record it cannot read and an entry that is not a regular file are left in place. A restoration
+// that cannot be written stops the supervisor with exit status 1, unless a decision to stop was already made, which
+// prevails. Any other failure to reconcile the record is one warning line per distinct condition, for at most 64
+// conditions, and one summary line when a further one occurs. The stop prevents new restorations; one already under
+// way finishes, and the reconciliation ends before the record is retired. An interval too large for a timer gives the
+// 5000 ms cadence and one warning line.
 func Run(ctx context.Context, opts Options) (runErr error) {
 	env := newEnvironment(opts.Environment)
 	stdout, stderr := writerOr(opts.Stdout), writerOr(opts.Stderr)
@@ -218,6 +234,17 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		s.runLogf("model-gateway: could not remove the earlier startup-failure record: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	_, _ = fmt.Fprintf(stdout, "model-gateway shim supervisor listening on 127.0.0.1:%d\n", bound)
+	// The recovery cadence is calculated once per run, and every recovery task of the run uses this one value.
+	recovery, replaced := recoveryInterval(config.ProxyRecovery.Get(env.lookup))
+	if replaced {
+		s.runLogf("model-gateway: CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS is too large; using %d ms\n", recovery.Milliseconds())
+	}
+	if s.guardian != nil {
+		// The reconciliation runs on the stop notice, whether or not proxy management is enabled; the stop ends it and
+		// conclude joins it with every other task, before the deferred retirement removes the record.
+		expected, stopping := *s.guardian, s.preparation()
+		s.tasks.Go(func() { s.reconcileGuardian(stopping, expected, recovery) })
+	}
 	if hook := hooksOf(s.lifetime).restartChooser; hook != nil {
 		// The decision is bound to the supervisor's stop notice and never to its requester's context.
 		hook(func(_ context.Context, body []byte) (workerproc.Launch, error) {
@@ -370,6 +397,302 @@ func (s *shim) recordFailure(err error) {
 	if werr := s.files.WriteStartupFailure(s.pid, &s.startupGeneration, err.Error()); werr != nil {
 		s.runLogf("model-gateway: could not write the startup-failure record: %s\n", strings.ReplaceAll(werr.Error(), "\n", "; "))
 	}
+}
+
+// guardianRestoreFailed formats the error Run returns when a required repair of its own pid record could not be
+// written, around the store's error.
+const guardianRestoreFailed = "model-gateway: the supervisor could not restore its pid record: %w"
+
+// errStoreWritesRefused is the refusal of one record-store mutation of a task, made at its admission once the stop has
+// begun or the write gate refuses: that mutation does not happen. It says nothing about mutations of the same store
+// operation that were admitted and committed before it.
+var errStoreWritesRefused = errors.New("model-gateway: the supervisor is stopping and refused a process record change")
+
+// guardianConditionLimit is how many distinct failure conditions of the reconciliation are reported in one run.
+const guardianConditionLimit = 64
+
+// reconcileGuardian keeps the supervisor's own pid record equal to expected, the record publishSelf committed, until
+// ctx, the stop notice, ends; every is the recovery cadence.
+//
+// On each tick it reconciles the record through the record store, which reads it once under its lock and replaces it
+// only when it is missing, differs from expected in any field, or is a readable regular file whose bytes do not decode
+// to a valid record; a failed read and an entry that is not a regular file are left as they are. An equal or a replaced
+// record prints nothing, also when the store repaired only the decimal mirror. A replacement that could not be written
+// is fatal: it is handed to Run's shutdown decision and the task ends; a decision that was already made prevails, and
+// the failure is then kept as a loss. Every other failure, a mirror that could not be written after the record was
+// replaced included, is reported once per distinct condition (see guardianConditions), at most for
+// guardianConditionLimit conditions in a run. An outcome the stop caused, the end of the lock wait or a mutation
+// refused at its admission, is silent and ends the task. The stop prevents new mutations; a file operation admitted
+// before it finishes. Each mutation of the store, the creation of a missing lock file and each replacement of the
+// record or of its mirror, is admitted on its own; the store's lookups and its lock wait run outside any admission,
+// and an admitted replacement covers the whole atomic replacement, from its staged file to its rename and the cleanup
+// of stale staged files of the same destination.
+func (s *shim) reconcileGuardian(ctx context.Context, expected procinfo.Record, every time.Duration) {
+	store := ownership.Store{Root: s.state, AdmitMutation: s.admitStoreMutation}
+	conditions := guardianConditions{seen: map[[sha256.Size]byte]struct{}{}}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		_, err := store.Reconcile(ctx, "guardian", expected)
+		switch {
+		case err == nil:
+		case errors.Is(err, errStoreWritesRefused) || ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			// Checked before the repair error: the store reports a refused replacement as a repair it could not write.
+			return
+		case errors.Is(err, ownership.ErrRepair):
+			s.failGuardian(fmt.Errorf(guardianRestoreFailed, err))
+			return
+		default:
+			conditions.report(s, err)
+		}
+	}
+}
+
+// admitStoreMutation admits one imminent mutation of the record store for a task whose action context is ctx, and
+// returns its release, which the store calls once the mutation returned. It refuses once the write gate refuses or ctx
+// has ended: the store's file operations under its lock do not watch ctx, so the stop prevents new mutations here. It
+// takes only the write gate's mutex.
+func (s *shim) admitStoreMutation(ctx context.Context) (release func(), err error) {
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return nil, errStoreWritesRefused
+	}
+	if err := ctx.Err(); err != nil {
+		leave()
+		return nil, fmt.Errorf("%w: %w", errStoreWritesRefused, err)
+	}
+	return leave, nil
+}
+
+// failGuardian hands the reconciliation's fatal error to Run as fail does, and prints it with guardianLine when
+// another failure is already pending, so that the line is admitted only once it can be written.
+func (s *shim) failGuardian(err error) {
+	select {
+	case s.fatal <- err:
+	default:
+		s.mu.Lock()
+		s.keepLossLocked(err)
+		s.mu.Unlock()
+		s.guardianLine(fatalLine(err))
+	}
+}
+
+// guardianLine writes one line of the reconciliation on stderr with one Write call. The line's bytes are prepared
+// first; then it waits for the serialization of stderr and takes the write gate's admission only then, directly before
+// the write: a line that waited while the gate stopped admitting is not written. A write that was admitted finishes;
+// its result is not examined.
+func (s *shim) guardianLine(line string) {
+	b := []byte(line)
+	s.stderrWrites.Lock()
+	defer s.stderrWrites.Unlock()
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return
+	}
+	defer leave()
+	_, _ = s.stderr.Write(b)
+}
+
+// guardianConditions reports each distinct failure condition of the reconciliation once. A condition is identified by
+// conditionKey, not by the error's text, so that a failure whose text names a randomly named staged file is one
+// condition however often it recurs. The first guardianConditionLimit conditions are kept for the whole run and none
+// is evicted; the first condition beyond them prints one summary line, and nothing is reported after it. Only the
+// reconciliation task's goroutine uses it.
+type guardianConditions struct {
+	seen       map[[sha256.Size]byte]struct{}
+	suppressed bool
+}
+
+// report prints err once for its condition, as the error's own text on one line.
+func (c *guardianConditions) report(s *shim, err error) {
+	if c.suppressed {
+		return
+	}
+	key := conditionKey(err)
+	if _, ok := c.seen[key]; ok {
+		return
+	}
+	if len(c.seen) >= guardianConditionLimit {
+		c.suppressed = true
+		s.guardianLine(fmt.Sprintf("model-gateway: the supervisor reported %d distinct failures to reconcile its pid record; further ones are not reported\n", guardianConditionLimit))
+		return
+	}
+	c.seen[key] = struct{}{}
+	s.guardianLine("model-gateway: could not reconcile the supervisor's pid record: " + strings.ReplaceAll(err.Error(), "\n", "; ") + "\n")
+}
+
+var (
+	// joinType is the concrete type of a nonempty errors.Join result.
+	joinType = reflect.TypeOf(errors.Join(errors.New("cause")))
+	// envelopeType is the concrete type of a fmt.Errorf result with two %w verbs, the record store's envelope.
+	envelopeType = reflect.TypeOf(fmt.Errorf("%w: %w", errors.New("sentinel"), errors.New("cause")))
+	// storeSentinels are the sentinels the record store puts first in its envelope, each with its tag.
+	storeSentinels = []struct {
+		err error
+		tag string
+	}{
+		{procinfo.ErrMirrorRepair, "mirror repair"},
+		{procinfo.ErrMirrorPublish, "mirror publication"},
+		{procinfo.ErrRecordEntry, "record entry"},
+		{ownership.ErrRepair, "repair"},
+	}
+)
+
+// stagedOperand is the role and the destination of a staged file that an enclosing replacement reported.
+type stagedOperand struct {
+	role        atomicfile.StageRole
+	destination string
+}
+
+// conditionKey is the fixed-size identity of the condition err describes: the SHA-256 of a length-prefixed encoding of
+// err's tree, node by node in child order. No text of any error is edited.
+//
+// Each kind of node has its own tag and a fixed or encoded number of children. A path error encodes its operation and
+// its path operand, then its cause; a link error its operation and both operands, then its cause; a syscall error its
+// call, then its cause; an errno its number; the atomic file errors their type tag and typed fields, then their cause.
+// A path operand is encoded as the role and destination of a staged file only when the whole path equals a staged
+// path that an enclosing replacement recorded, and as the exact path otherwise, so a stable path, an operation and an
+// errno always distinguish conditions while the random part of a staged file's name does not. The replacement's own
+// node adds nothing; it only scopes its staged paths to its cause. A standard errors.Join node encodes its number of
+// children and each child. The record store's envelope, a two-cause wrapper whose first cause is one of the store's
+// sentinels and whose text is exactly the two causes joined by ": ", encodes that sentinel and both causes. Any other
+// error encodes its concrete type and a digest of its complete text, then its causes.
+//
+// Two consequences follow. An unrecognized wrapper whose own text names a randomly named staged file gives a new key
+// on every attempt; guardianConditionLimit and the one summary line bound how much that prints. And the mirror repair
+// error around the same failed lstat of the mirror is one condition whether the store's own lookup or the replacement's
+// lookup before it stages anything failed, because no metadata the errors carry tells the two apart.
+func conditionKey(err error) [sha256.Size]byte {
+	h := sha256.New()
+	put := func(parts ...string) {
+		var n [8]byte
+		for _, p := range parts {
+			binary.BigEndian.PutUint64(n[:], uint64(len(p)))
+			_, _ = h.Write(n[:])
+			_, _ = h.Write([]byte(p))
+		}
+	}
+	var walk func(err error, scope map[string]stagedOperand)
+	walk = func(err error, scope map[string]stagedOperand) {
+		operand := func(path string) {
+			if st, ok := scope[path]; ok {
+				put("staged operand", strconv.Itoa(int(st.role)), st.destination)
+				return
+			}
+			put("literal path", path)
+		}
+		switch e := err.(type) { //nolint:errorlint // Each node of the tree is visited in turn; only that node itself is matched here.
+		case nil:
+			put("nil")
+		case *atomicfile.StagedOperandError:
+			inner := make(map[string]stagedOperand, len(scope)+len(e.Staged))
+			maps.Copy(inner, scope)
+			for _, st := range e.Staged {
+				inner[st.Path] = stagedOperand{role: st.Role, destination: e.Destination}
+			}
+			walk(e.Err, inner)
+		case *fs.PathError:
+			put("path error", e.Op)
+			operand(e.Path)
+			walk(e.Err, scope)
+		case *os.LinkError:
+			put("link error", e.Op)
+			operand(e.Old)
+			operand(e.New)
+			walk(e.Err, scope)
+		case *os.SyscallError:
+			put("syscall error", e.Syscall)
+			walk(e.Err, scope)
+		case syscall.Errno:
+			put("errno", strconv.FormatUint(uint64(e), 10))
+		case *atomicfile.StageCleanupError:
+			put("staged cleanup error", strconv.FormatBool(e.Published))
+			operand(e.Staged)
+			walk(e.Err, scope)
+		case *atomicfile.NonRegularError:
+			put("not regular error")
+			operand(e.Path)
+		case *atomicfile.DestinationError:
+			put("destination error")
+			operand(e.Path)
+		case *atomicfile.OwnershipError:
+			put("ownership error")
+			operand(e.Path)
+			walk(e.Err, scope)
+		default:
+			if reflect.TypeOf(err) == joinType {
+				children := e.(interface{ Unwrap() []error }).Unwrap()
+				put("join", strconv.Itoa(len(children)))
+				for _, child := range children {
+					walk(child, scope)
+				}
+				return
+			}
+			if tag, children, ok := storeEnvelope(err); ok {
+				put("store envelope", tag)
+				walk(children[0], scope)
+				walk(children[1], scope)
+				return
+			}
+			var children []error
+			switch u := e.(type) { //nolint:errorlint // Only this node's own causes are read here.
+			case interface{ Unwrap() []error }:
+				children = u.Unwrap()
+			case interface{ Unwrap() error }:
+				children = []error{u.Unwrap()}
+			}
+			text := sha256.Sum256([]byte(err.Error()))
+			put("other", typeIdentity(reflect.TypeOf(err)), string(text[:]), strconv.Itoa(len(children)))
+			for _, child := range children {
+				walk(child, scope)
+			}
+		}
+	}
+	walk(err, nil)
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key
+}
+
+// storeEnvelope reports whether err is the record store's envelope: a fmt.Errorf result with two %w verbs, exactly two
+// non-nil causes, the first of them one of the store's sentinels, and a text that is exactly the two causes' texts
+// joined by ": ". It returns the sentinel's tag and the two causes. The text is only compared, never used in a key.
+func storeEnvelope(err error) (string, []error, bool) {
+	if reflect.TypeOf(err) != envelopeType {
+		return "", nil, false
+	}
+	u, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return "", nil, false
+	}
+	children := u.Unwrap()
+	if len(children) != 2 || children[0] == nil || children[1] == nil {
+		return "", nil, false
+	}
+	for _, sentinel := range storeSentinels {
+		if children[0] == sentinel.err && err.Error() == fmt.Sprintf("%v: %v", children[0], children[1]) { //nolint:errorlint // The first cause must be the sentinel itself, not a wrapper of it.
+			return sentinel.tag, children, true
+		}
+	}
+	return "", nil, false
+}
+
+// typeIdentity names a concrete type by its package path and name, with one "*" per pointer level.
+func typeIdentity(t reflect.Type) string {
+	var prefix strings.Builder
+	for t.Kind() == reflect.Pointer {
+		prefix.WriteString("*")
+		t = t.Elem()
+	}
+	if t.Name() == "" {
+		return prefix.String() + t.String()
+	}
+	return prefix.String() + t.PkgPath() + "." + t.Name()
 }
 
 // startupGenerationOf returns the startup generation the environment supplies, or a fresh one, and refuses a supplied value that is not valid UTF-8.

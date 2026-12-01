@@ -69,6 +69,37 @@ func (e *OwnershipError) Error() string {
 
 func (e *OwnershipError) Unwrap() error { return e.Err }
 
+// StagedOperandError carries the failure of a [Dir.WriteFile] replacement that had named at least
+// one staged sibling, so that a caller can tell those generated names from stable paths in Err.
+// Its text and the errors it wraps are Err's own; it adds only Destination, the path of the
+// destination, and Staged, every staged sibling the replacement named with its role, spelled as
+// the paths in Err spell them. A sibling can be in Staged although no operation of Err concerns it.
+type StagedOperandError struct {
+	Destination string
+	Staged      []StagedPath
+	Err         error
+}
+
+// StagedPath is the path of one staged sibling of a replacement and the role it had.
+type StagedPath struct {
+	Path string
+	Role StageRole
+}
+
+// StageRole is what a staged sibling of a replacement was for.
+type StageRole int
+
+const (
+	// StageContent is the staged file that holds the new content and is renamed onto the destination.
+	StageContent StageRole = iota + 1
+	// StageModeProbe is the short-lived file created to observe the directory's creation mode policy.
+	StageModeProbe
+)
+
+func (e *StagedOperandError) Error() string { return e.Err.Error() }
+
+func (e *StagedOperandError) Unwrap() error { return e.Err }
+
 // preparedFile names a closed sibling ready for publication, synced unless the write passed [SkipSync].
 type preparedFile interface {
 	Name() string
@@ -86,6 +117,17 @@ type writer struct {
 	// stage is the opened staging subdirectory of a [PrivateStaging] write; nil stages beside
 	// the destination.
 	stage *directory
+	// staged, when set, collects every staged sibling a replacement names with its role, also one
+	// whose creation failed.
+	staged *[]StagedPath
+}
+
+// noteStaged records path as a staged sibling of role that the replacement named, when the writer
+// collects them.
+func (w writer) noteStaged(path string, role StageRole) {
+	if w.staged != nil {
+		*w.staged = append(*w.staged, StagedPath{Path: path, Role: role})
+	}
 }
 
 // StagingDirName names the private subdirectory, inside a destination's directory, in which a

@@ -211,7 +211,9 @@ func (d *Dir) openRegular(name string, beforeOpen func()) (*os.File, error) {
 	return f, nil
 }
 
-// WriteFile replaces a single named entry using the same semantics as WriteFile.
+// WriteFile replaces a single named entry using the same semantics as WriteFile. A failure after
+// the replacement named a staged sibling is returned as a [*StagedOperandError] around it, with
+// the same text and the same wrapped errors.
 func (d *Dir) WriteFile(name string, data []byte, mode fs.FileMode, opts ...WriteOption) error {
 	if d.root.handle == nil {
 		return fs.ErrClosed
@@ -219,7 +221,16 @@ func (d *Dir) WriteFile(name string, data []byte, mode fs.FileMode, opts ...Writ
 	if !validWriteBase(name) {
 		return &DestinationError{name}
 	}
-	return newWriter(opts...).writeFileAt(&d.root, name, data, mode)
+	var staged []StagedPath
+	w := newWriter(opts...)
+	w.staged = &staged
+	if err := w.writeFileAt(&d.root, name, data, mode); err != nil {
+		if len(staged) == 0 {
+			return err
+		}
+		return &StagedOperandError{Destination: d.root.path(name), Staged: staged, Err: err}
+	}
+	return nil
 }
 
 // CreateExclusive publishes a single named entry with the creation and cleanup

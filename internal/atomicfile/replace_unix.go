@@ -103,11 +103,12 @@ func sweep(root *directory, base, staged string, now time.Time) {
 
 // creationMode observes the directory's actual creation policy without changing
 // the process-wide umask or exposing data in an initially permissive file.
-func creationMode(root *directory, base string, mode fs.FileMode, stage fs.FileInfo) (fs.FileMode, error) {
+func (w writer) creationMode(root *directory, base string, mode fs.FileMode, stage fs.FileInfo) (fs.FileMode, error) {
 	if mode.Perm()&^0o600 == 0 {
 		return stage.Mode().Perm() & mode.Perm(), nil
 	}
 	probe, name, err := createSibling(root, base, mode.Perm())
+	w.noteStaged(root.path(name), StageModeProbe)
 	if err != nil {
 		return 0, err
 	}
@@ -160,6 +161,7 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 		staging, dest = w.stage, root
 	}
 	file, name, err := createSibling(staging, base, 0o600)
+	w.noteStaged(staging.path(name), StageContent)
 	if err != nil {
 		return err
 	}
@@ -177,7 +179,7 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 		err = preserveOwner(file, root.path(base), ownerOf(info), *oldOwner)
 	}
 	if err == nil && !retainMode {
-		mode, err = creationMode(staging, base, mode, info)
+		mode, err = w.creationMode(staging, base, mode, info)
 	}
 	if err == nil {
 		_, err = file.Write(data)
