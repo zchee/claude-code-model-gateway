@@ -22,7 +22,52 @@ import (
 	engine "github.com/zchee/claude-code-model-gateway/internal/migrate"
 )
 
+const usageLine = "usage: model-gateway migrate (--start | --keep-stopped | --rollback) [--sessions-closed]\n"
+
 // Run parses one offline migration request and dispatches it to the selected engine operation.
 func Run(ctx context.Context, args []string, opts engine.Options, fx engine.Effects, stdout, stderr io.Writer) int {
-	panic("not implemented")
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	var mode string
+	sessionsClosed := false
+	for _, arg := range args {
+		switch arg {
+		case "--start", "--keep-stopped", "--rollback":
+			if mode != "" {
+				_, _ = io.WriteString(stderr, usageLine)
+				return 2
+			}
+			mode = arg
+		case "--sessions-closed":
+			if sessionsClosed {
+				_, _ = io.WriteString(stderr, usageLine)
+				return 2
+			}
+			sessionsClosed = true
+		default:
+			_, _ = io.WriteString(stderr, usageLine)
+			return 2
+		}
+	}
+	if mode == "" {
+		_, _ = io.WriteString(stderr, usageLine)
+		return 2
+	}
+
+	callOpts := opts
+	callOpts.SessionsClosed = sessionsClosed
+	if mode == "--rollback" {
+		return engine.Rollback(ctx, callOpts, fx, stdout, stderr)
+	}
+	if mode == "--start" {
+		callOpts.EndState = "start"
+	} else {
+		callOpts.EndState = "keep-stopped"
+	}
+	return engine.Forward(ctx, callOpts, fx, stdout, stderr)
 }
