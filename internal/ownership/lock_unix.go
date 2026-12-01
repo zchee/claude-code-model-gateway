@@ -47,12 +47,16 @@ const recordLockRetry = 5 * time.Millisecond
 // every attempt and again once the lock is held, so an ended context never gets a lock. A wait that ctx ends is an
 // error matching errLockWait and ctx's error. Neither errRecordsBusy nor errLockWait comes after anything was read or
 // changed under the lock.
-func lockRecords(ctx context.Context, dir *atomicfile.Dir, root string, wait bool) (release func() error, err error) {
+//
+// With admit set, the creation of a missing lock file is a mutation of its own: the existing file is opened without
+// creating it, and only when it is missing is the creating open admitted on ctx, immediately around that open; the
+// admission is released before any wait for the lock. A refused admission is the call's error.
+func lockRecords(ctx context.Context, dir *atomicfile.Dir, root string, wait bool, admit MutationAdmission) (release func() error, err error) {
 	if ctx.Err() != nil {
 		return nil, lockWaitEnded(ctx)
 	}
 	path := filepath.Join(root, recordLockName)
-	file, err := openLockFile(dir, path)
+	file, err := openLockFile(ctx, dir, path, admit)
 	if err != nil {
 		return nil, err
 	}
@@ -113,15 +117,33 @@ func lockRecords(ctx context.Context, dir *atomicfile.Dir, root string, wait boo
 	return release, nil
 }
 
-func openLockFile(dir *atomicfile.Dir, path string) (*os.File, error) {
+// openLockFile opens the record lock file in dir, creating it when it is missing; see lockRecords for admit.
+func openLockFile(ctx context.Context, dir *atomicfile.Dir, path string, admit MutationAdmission) (*os.File, error) {
 	// O_NONBLOCK keeps the open from waiting on a named pipe at the leaf; the fstat below refuses it. The directory adds
 	// O_NOFOLLOW and O_CLOEXEC.
+	const flags = os.O_RDWR | unix.O_NONBLOCK | unix.O_NOCTTY
+	open := func(flag int) (file *os.File, err error) {
+		for {
+			file, err = dir.OpenFile(recordLockName, flag, 0o600)
+			if !errors.Is(err, unix.EINTR) {
+				return file, err
+			}
+		}
+	}
 	var file *os.File
 	var err error
-	for {
-		file, err = dir.OpenFile(recordLockName, os.O_RDWR|os.O_CREATE|unix.O_NONBLOCK|unix.O_NOCTTY, 0o600)
-		if !errors.Is(err, unix.EINTR) {
-			break
+	if admit == nil {
+		file, err = open(flags | os.O_CREATE)
+	} else {
+		file, err = open(flags)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Only the creating open is admitted. Without O_EXCL it opens a lock file another operation created
+			// meanwhile instead of replacing it, so an existence race needs no retry.
+			var leave func()
+			if leave, err = admit(ctx); err == nil {
+				file, err = open(flags | os.O_CREATE)
+				leave()
+			}
 		}
 	}
 	if err != nil {

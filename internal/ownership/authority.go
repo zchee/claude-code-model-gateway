@@ -173,10 +173,17 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 //     attempted. An error of the removal itself, a partial one that removed the record but not its mirror included,
 //     is reported as that failure and never as a record left intact.
 func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Record) error {
-	return a.stop(ctx, name, expected)
+	return a.stop(ctx, name, expected, false)
 }
 
 // StopExact requires the whole expected record at load, signal revalidation and conditional retirement.
+//
+// It is Stop with one difference: wherever Stop compares the stored record with expected on process number,
+// generation and start token, StopExact requires the two to be equal in every field. The stored record read at the
+// start must be expected itself, the check under the store's exclusion before each signal requires it unchanged, and
+// the retirement removes the record only while, under the exclusion taken for the removal, it still equals expected.
+// A replacement that keeps the process number, generation and start token but differs in another field is therefore
+// neither signalled as the expected record nor removed by its retirement.
 func (a Authority) StopExact(ctx context.Context, name string, expected procinfo.Record) error {
-	panic("not implemented")
+	return a.stop(ctx, name, expected, true)
 }

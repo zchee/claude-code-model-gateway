@@ -21,8 +21,10 @@ import (
 	"errors"
 )
 
-// runVersion starts nothing: the supervisor is supported on Linux and macOS only, where a child's exit can be observed
+// runVersion queries one version argument and returns only after disposing of any child it started.
+//
+// It starts nothing here: the supervisor is supported on Linux and macOS only, where a child's exit can be observed
 // without reaping it.
-func runVersion(context.Context, string, []string) ([]byte, error) {
+func runVersion(context.Context, string, string, []string) ([]byte, error) {
 	return nil, errors.New("reading an executable's version is supported on Linux and macOS only")
 }

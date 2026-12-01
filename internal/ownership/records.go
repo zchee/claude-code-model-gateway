@@ -104,13 +104,13 @@ func (s Store) PublishContext(ctx context.Context, name string, r procinfo.Recor
 	}
 	err = s.locked(ctx, true, func(dir *atomicfile.Dir) error {
 		// The authoritative record first, then its mirror, each refusing to replace anything but a regular file.
-		if err := s.replaceEntry(dir, name+".pid.json", data); err != nil {
+		if err := s.replaceEntry(ctx, dir, name+".pid.json", data); err != nil {
 			return err
 		}
 		// The record is committed: published stays true whatever fails after this point, the mirror, the release of
 		// the lock or the close of the directory, and that failure is returned beside it.
 		published = true
-		if err := s.replaceEntry(dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
+		if err := s.replaceEntry(ctx, dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
 			return fmt.Errorf("%w: %w", procinfo.ErrMirrorPublish, err)
 		}
 		return nil
@@ -160,22 +160,22 @@ func (s Store) read(ctx context.Context, name string) (procinfo.Record, error) {
 			r = procinfo.Record{}
 			return err
 		}
-		return s.repairMirror(dir, name, r.PID)
+		return s.repairMirror(ctx, dir, name, r.PID)
 	})
 	return r, err
 }
 
 // repairMirror makes the decimal mirror of the record name in dir hold pid, writing it only when it holds anything
 // else or is missing. A failure is an error matching procinfo.ErrMirrorRepair. The caller holds the exclusion
-// through dir.
-func (s Store) repairMirror(dir *atomicfile.Dir, name string, pid int) error {
+// through dir; a write is admitted on ctx, the operation's context.
+func (s Store) repairMirror(ctx context.Context, dir *atomicfile.Dir, name string, pid int) error {
 	want := []byte(strconv.Itoa(pid))
 	old, err := s.lookup(dir, name+".pid")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
 	}
 	if string(old) != string(want) {
-		if err := s.write(dir, name+".pid", want); err != nil {
+		if err := s.write(ctx, dir, name+".pid", want); err != nil {
 			return fmt.Errorf("%w: %w", procinfo.ErrMirrorRepair, err)
 		}
 	}
@@ -186,12 +186,18 @@ func (s Store) repairMirror(dir *atomicfile.Dir, name string, pid int) error {
 // and reports whether it removed it. The comparison and the unlink are one operation under the store's exclusion and
 // in the same directory, so a record published after the comparison is never the one removed.
 func (s Store) RemoveIf(name string, expected procinfo.Record) (bool, error) {
-	return s.removeIf(context.Background(), name, expected)
+	return s.removeIf(context.Background(), name, expected, sameRecord)
 }
 
 // RemoveIfContext is RemoveIf with a lock wait that ends with ctx.
 func (s Store) RemoveIfContext(ctx context.Context, name string, expected procinfo.Record) (removed bool, err error) {
-	return s.removeIf(ctx, name, expected)
+	return s.removeIf(ctx, name, expected, sameRecord)
+}
+
+// RemoveExactContext is RemoveIfContext that removes the record only while, under the exclusion taken for the
+// removal, the stored record equals expected in every field, not only in process number, generation and start token.
+func (s Store) RemoveExactContext(ctx context.Context, name string, expected procinfo.Record) (removed bool, err error) {
+	return s.removeIf(ctx, name, expected, func(stored, expected procinfo.Record) bool { return stored == expected })
 }
 
 // ErrRepair reports that a missing, differing, or readable but invalid record was established and its replacement could not be written.
@@ -215,19 +221,19 @@ func (s Store) Reconcile(ctx context.Context, name string, r procinfo.Record) (w
 		default:
 			var current procinfo.Record
 			if json.Unmarshal(stored, &current) == nil && current.Validate(s.Root) == nil && current == r {
-				return s.repairMirror(dir, name, r.PID)
+				return s.repairMirror(ctx, dir, name, r.PID)
 			}
 		}
 		// A missing record, a valid one that differs from r, or bytes that do not make a valid record must be replaced
 		// with r. The lookup above already refused anything but a regular file under this exclusion, so the write
 		// follows it directly; its failure is the one failure that leaves a required repair undone.
-		if err := s.write(dir, file, data); err != nil {
+		if err := s.write(ctx, dir, file, data); err != nil {
 			return fmt.Errorf("%w: %w", ErrRepair, err)
 		}
 		// The record is committed: wrote stays true whatever fails after this point, and that failure is returned
 		// beside it, never as ErrRepair.
 		wrote = true
-		if err := s.replaceEntry(dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
+		if err := s.replaceEntry(ctx, dir, name+".pid", []byte(strconv.Itoa(r.PID))); err != nil {
 			return fmt.Errorf("%w: %w", procinfo.ErrMirrorPublish, err)
 		}
 		return nil
@@ -235,8 +241,11 @@ func (s Store) Reconcile(ctx context.Context, name string, r procinfo.Record) (w
 	return wrote, err
 }
 
-// removeIf is RemoveIf with a lock wait that ends with ctx.
-func (s Store) removeIf(ctx context.Context, name string, expected procinfo.Record) (bool, error) {
+// removeIf is RemoveIf with a lock wait that ends with ctx, removing the record only while same reports the stored
+// record to be the expected one; the comparison is made under the store's exclusion, after the lock was taken. Each
+// unlink, the authoritative record's and then its mirror's, is admitted on its own: a refused unlink of the mirror
+// after the authoritative record was removed still reports the record removed.
+func (s Store) removeIf(ctx context.Context, name string, expected procinfo.Record, same func(stored, expected procinfo.Record) bool) (bool, error) {
 	if err := s.validate(name); err != nil {
 		return false, err
 	}
@@ -248,18 +257,18 @@ func (s Store) removeIf(ctx context.Context, name string, expected procinfo.Reco
 			return nil
 		case err != nil:
 			return err
-		case !sameRecord(current, expected):
+		case !same(current, expected):
 			return nil
 		}
 		if s.beforeRemove != nil {
 			s.beforeRemove()
 		}
 		// The authoritative record goes first: a mirror left behind by a failure below names nothing on its own.
-		if err := dir.Remove(name + ".pid.json"); err != nil {
+		if err := s.remove(ctx, dir, name+".pid.json"); err != nil {
 			return err
 		}
 		removed = true
-		if err := dir.Remove(name + ".pid"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := s.remove(ctx, dir, name+".pid"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("record %s removed but its process ID mirror was not: %w", name, err)
 		}
 		return nil
@@ -315,12 +324,12 @@ func readEntry(dir *atomicfile.Dir, name string) ([]byte, error) {
 }
 
 // replaceEntry replaces one record file atomically. A symbolic link or special file in its place is refused rather
-// than replaced, as procinfo's record writer refuses it.
-func (s Store) replaceEntry(dir *atomicfile.Dir, name string, data []byte) error {
+// than replaced, as procinfo's record writer refuses it. Only the write is admitted on ctx, not the lookup before it.
+func (s Store) replaceEntry(ctx context.Context, dir *atomicfile.Dir, name string, data []byte) error {
 	if _, err := s.lookup(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return s.write(dir, name, data)
+	return s.write(ctx, dir, name, data)
 }
 
 // lookup is readEntry of the entry name in dir, reported to the fault hook first.
@@ -331,12 +340,38 @@ func (s Store) lookup(dir *atomicfile.Dir, name string) ([]byte, error) {
 	return readEntry(dir, name)
 }
 
-// write replaces the entry name in dir with data atomically, reported to the fault hook first.
-func (s Store) write(dir *atomicfile.Dir, name string, data []byte) error {
+// write replaces the entry name in dir with data atomically, reported to the fault hook first and then admitted on
+// ctx immediately around the replacement; a refused admission is the write's error and nothing is replaced.
+func (s Store) write(ctx context.Context, dir *atomicfile.Dir, name string, data []byte) error {
 	if err := s.step(storeWrite, name); err != nil {
 		return err
 	}
+	release, err := s.admit(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return dir.WriteFile(name, data, 0o600)
+}
+
+// remove unlinks the entry name in dir, admitted on ctx immediately around the unlink; a refused admission is the
+// unlink's error and nothing is removed.
+func (s Store) remove(ctx context.Context, dir *atomicfile.Dir, name string) error {
+	release, err := s.admit(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return dir.Remove(name)
+}
+
+// admit authorizes one imminent mutation on ctx through AdmitMutation and returns its release; without AdmitMutation
+// every mutation is authorized and the release does nothing.
+func (s Store) admit(ctx context.Context) (func(), error) {
+	if s.AdmitMutation == nil {
+		return func() {}, nil
+	}
+	return s.AdmitMutation(ctx)
 }
 
 // step reports the step at the entry name to the fault hook of the package's tests and returns its error; without a
@@ -381,7 +416,7 @@ func (s Store) locked(ctx context.Context, wait bool, op func(dir *atomicfile.Di
 		return err
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
-	release, err := lockRecords(ctx, dir, s.Root, wait)
+	release, err := lockRecords(ctx, dir, s.Root, wait, s.AdmitMutation)
 	if err != nil {
 		return err
 	}

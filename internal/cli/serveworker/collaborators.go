@@ -25,7 +25,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -572,7 +571,7 @@ func buildWorker(s workerSetup) (worker.Options, *lifetime, error) {
 	// The shared proxy and Codex auth check behind /healthz runs under the service context
 	// (lib/request-worker.js:47-61,102-114,1229).
 	probe := readiness.ProxyAuthProbe{
-		ProxyBinary:    proxyBinary(s.state),
+		ProxyBinary:    paths.ProxyBinary(s.state),
 		ProxyModelsURL: proxyBase + "/v1/models",
 		Client:         &http.Client{Transport: owned.transport()},
 		RunAuthStatus:  runStatus,
@@ -633,15 +632,6 @@ func startupWiring(settings wiring.Store, lookup config.LookupEnv, defaultBase s
 		_, _ = io.WriteString(stderr, shellOnlyMessage)
 	}
 	return wired != nil
-}
-
-// proxyBinary is the installed claude-code-proxy binary (lib/runtime.js:18,23).
-func proxyBinary(state string) string {
-	name := "claude-code-proxy"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(state, "bin", name)
 }
 
 // errStatusOutput reports an auth status command that printed more than maxStatusOutput bytes on

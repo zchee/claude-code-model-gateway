@@ -68,5 +68,5 @@ func inspect(path string) (workerproc.Executable, error) {
 // The start itself is not interrupted by ctx. The supervisor is supported on Linux and macOS only, where a child's exit
 // can be observed without reaping it; on other systems readVersion starts nothing and returns one fixed error.
 func readVersion(ctx context.Context, path string, env []string) ([]byte, error) {
-	return runVersion(ctx, path, env)
+	return runVersion(ctx, path, "version", env)
 }

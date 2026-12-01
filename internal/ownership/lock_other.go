@@ -25,6 +25,6 @@ import (
 )
 
 // lockRecords refuses on a platform without advisory file locks rather than claim an exclusion it cannot give.
-func lockRecords(_ context.Context, _ *atomicfile.Dir, root string, _ bool) (release func() error, err error) {
+func lockRecords(_ context.Context, _ *atomicfile.Dir, root string, _ bool, _ MutationAdmission) (release func() error, err error) {
 	return nil, fmt.Errorf("%s in %s: %w", recordLockName, root, errors.ErrUnsupported)
 }

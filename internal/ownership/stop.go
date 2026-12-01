@@ -89,6 +89,19 @@ type stopper struct {
 	// attempted lists the signals whose delivery was attempted, in order. Delivery itself is never established: only
 	// the exit is.
 	attempted []syscall.Signal
+	// exact makes every comparison with the expected record a comparison of the whole record: the stored record read at
+	// the start and the one removed at the retirement must equal it in every field, not only in process number,
+	// generation and start token. The check before each signal compares the whole stored record either way.
+	exact bool
+}
+
+// matches reports whether stored is the record the stop expects: the whole record in exact mode, its process number,
+// generation and start token otherwise.
+func (s *stopper) matches(stored, expected procinfo.Record) bool {
+	if s.exact {
+		return stored == expected
+	}
+	return sameRecord(stored, expected)
 }
 
 // attemptedText says which signals the stop attempted, for an error that reports what it had done.
@@ -192,7 +205,7 @@ func (s *stopper) unavailable(err error, what string) error {
 	return fmt.Errorf("record %s: %s, but %w, so the record was not touched and is kept as it was", s.name, what, errRecordsBusy)
 }
 
-func (a Authority) stop(ctx context.Context, name string, expected procinfo.Record) error {
+func (a Authority) stop(ctx context.Context, name string, expected procinfo.Record, exact bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -205,7 +218,7 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 	if expected.StartToken == "" {
 		return fmt.Errorf("%w: the expected record %s has no start token", ErrNotOwned, name)
 	}
-	s := &stopper{a: a, ctx: ctx, name: name, budget: a.NativeProbe().Timeout()}
+	s := &stopper{a: a, ctx: ctx, name: name, budget: a.NativeProbe().Timeout(), exact: exact}
 	stored, err := s.load()
 	if failed := s.unavailable(err, "its record was to be read and nothing was signalled"); failed != nil {
 		return failed
@@ -216,7 +229,10 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 	if err != nil {
 		return fmt.Errorf("%w: record %s: %w", ErrNotOwned, name, err)
 	}
-	if !sameRecord(stored, expected) {
+	if !s.matches(stored, expected) {
+		if exact {
+			return fmt.Errorf("%w: record %s differs from the expected record", ErrNotOwned, name)
+		}
 		return fmt.Errorf("%w: record %s names another process, generation or start token than expected", ErrNotOwned, name)
 	}
 	s.stored = stored
@@ -430,7 +446,7 @@ func (s *stopper) awaitExit(deadline time.Time) (bool, error) {
 func (s *stopper) retire() error {
 	acquisition, cancel, limit := s.acquisition()
 	defer cancel()
-	_, err := s.a.Records.removeIf(acquisition, s.name, s.stored)
+	_, err := s.a.Records.removeIf(acquisition, s.name, s.stored, s.matches)
 	if err == nil {
 		return nil
 	}

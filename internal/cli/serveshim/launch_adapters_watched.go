@@ -45,8 +45,11 @@ type versionRead struct {
 	err error
 }
 
-// runVersion is readVersion on Linux and macOS; readVersion documents it.
-func runVersion(ctx context.Context, path string, env []string) ([]byte, error) {
+// runVersion queries one version argument and returns only after disposing of any child it started.
+//
+// It is readVersion on Linux and macOS with arg as the child's single argument in place of version; readVersion
+// documents everything else.
+func runVersion(ctx context.Context, path, arg string, env []string) ([]byte, error) {
 	childEnv := slices.Clone(env)
 	if childEnv == nil {
 		// os.StartProcess gives a child with a nil environment the caller's own.
@@ -108,7 +111,7 @@ func runVersion(ctx context.Context, path string, env []string) ([]byte, error) 
 		return nil, versionEndError(path, err)
 	}
 	// os.StartProcess starts the child with no watcher of its own: nothing but this goroutine signals or reaps it.
-	proc, err := os.StartProcess(path, []string{path, "version"}, &os.ProcAttr{Env: childEnv, Files: []*os.File{stdin, writer, stderr}})
+	proc, err := os.StartProcess(path, []string{path, arg}, &os.ProcAttr{Env: childEnv, Files: []*os.File{stdin, writer, stderr}})
 	// The parent's write end is closed whether or not the child started, so that only the child holds it.
 	closeErr := writer.Close()
 	if err != nil {
