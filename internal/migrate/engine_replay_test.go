@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -720,8 +721,8 @@ func TestRestoreIntentReplay(t *testing.T) {
 		}
 		engTWriteFile(t, f.projLocal, regBytes, regInfo.Mode().Perm())
 
-		interrupted := strings.Join(lines[:cutIdx+1], "\n") + "\n"
-		engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), []byte(interrupted), 0o600)
+		interrupted := engTTruncateRestoreAtIntent(t, jDir, lines, cutIdx)
+		_ = interrupted
 
 		out.Reset()
 		errOut.Reset()
@@ -762,16 +763,16 @@ func TestRestoreIntentReplay(t *testing.T) {
 		if cutIdx == 0 {
 			t.Fatalf("missing item 2 restore intent in:\n%s", fullEvents)
 		}
-		if _, err := migrate.InspectJournal(manifest, []byte(strings.Join(lines[:cutIdx+1], "\n")+"\n")); err != nil {
-			t.Fatalf("InspectJournal(truncated): %v", err)
-		}
 		if err := os.Remove(f.launcherPath); err != nil {
 			t.Fatalf("Remove(launcher): %v", err)
 		}
 		if err := os.Symlink("../outside-target", f.launcherPath); err != nil {
 			t.Fatalf("Symlink(launcher): %v", err)
 		}
-		engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), []byte(strings.Join(lines[:cutIdx+1], "\n")+"\n"), 0o600)
+		interrupted := engTTruncateRestoreAtIntent(t, jDir, lines, cutIdx)
+		if _, err := migrate.InspectJournal(manifest, interrupted); err != nil {
+			t.Fatalf("InspectJournal(truncated): %v", err)
+		}
 
 		out.Reset()
 		errOut.Reset()
@@ -787,4 +788,30 @@ func TestRestoreIntentReplay(t *testing.T) {
 			t.Errorf("launcher entry mode = %#o, want symlink preserved untouched", st.Mode)
 		}
 	})
+}
+
+func engTTruncateRestoreAtIntent(t *testing.T, jDir string, lines []string, cutIdx int) []byte {
+	t.Helper()
+	var ev struct {
+		Seq uint64 `json:"seq"`
+	}
+	if err := json.Unmarshal([]byte(lines[cutIdx]), &ev); err != nil {
+		t.Fatalf("Unmarshal(cut line %q): %v", lines[cutIdx], err)
+	}
+	restoreDir := filepath.Join(jDir, "restore")
+	entries, err := os.ReadDir(restoreDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", restoreDir, err)
+	}
+	for _, entry := range entries {
+		base, _, _ := strings.Cut(entry.Name(), ".")
+		if seq, err := strconv.ParseUint(base, 10, 64); err == nil && seq > ev.Seq {
+			if err := os.Remove(filepath.Join(restoreDir, entry.Name())); err != nil {
+				t.Fatalf("Remove(%s): %v", entry.Name(), err)
+			}
+		}
+	}
+	interrupted := []byte(strings.Join(lines[:cutIdx+1], "\n") + "\n")
+	engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), interrupted, 0o600)
+	return interrupted
 }

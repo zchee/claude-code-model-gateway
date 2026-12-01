@@ -124,6 +124,9 @@ func (c *Cache) awaitFirstListing(ctx context.Context) error {
 
 // TriggerAnthropicRefresh initiates a non-blocking Anthropic catalog refresh under the worker context from Start when stale and credentials are present.
 func (c *Cache) TriggerAnthropicRefresh(incoming http.Header) {
+	if c == nil {
+		return
+	}
 	_, _, _ = c.anthropicRows(incoming)
 }
 
@@ -132,12 +135,15 @@ func (c *Cache) TriggerAnthropicRefresh(incoming http.Header) {
 // operation: a refresh clears its flight only after its write, so a caller that finds no flight reads
 // what the last refresh wrote and never starts a redundant one from an older snapshot.
 func (c *Cache) anthropicRows(incoming http.Header) (jsontext.Value, int, *catalogFlight) {
+	if c == nil {
+		return nil, 0, nil
+	}
 	headers := catalogHeaders(incoming)
 	c.catalogMu.Lock()
 	defer c.catalogMu.Unlock()
 	cached := anthropiccatalog.Read(c.catalogPath())
 	rows, count := catalogData(cached)
-	if cached.Fresh(c.clock()) || c.anthropicBase == nil {
+	if c.anthropicBase == nil || cached.Fresh(c.now()) {
 		return rows, count, nil
 	}
 	if headers.Get("Authorization") == "" && headers.Get("X-Api-Key") == "" {
@@ -176,8 +182,15 @@ func (c *Cache) register() bool {
 	return true
 }
 
+func (c *Cache) now() time.Time {
+	if c != nil && c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
+}
+
 func (c *Cache) catalogPath() string {
-	if c.stateDir == "" {
+	if c == nil || c.stateDir == "" {
 		return ""
 	}
 	return filepath.Join(c.stateDir, "anthropic-models.json")
@@ -215,7 +228,7 @@ func (c *Cache) refreshCatalog(headers http.Header, cached anthropiccatalog.Snap
 	if !c.admitted() {
 		return cachedRows
 	}
-	now := c.clock()
+	now := c.now()
 	if failure == "" {
 		if err := anthropiccatalog.WriteSuccess(path, rows, now); err == nil {
 			if c.admitted() {

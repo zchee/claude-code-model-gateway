@@ -190,10 +190,10 @@ func shadowTAwaitSample(t *testing.T, sampler *readiness.ShadowSampler, want str
 }
 
 type shadowCmdTEntry struct {
-	mode   fs.FileMode
-	size   int64
-	data   string
-	target string
+	Mode   fs.FileMode
+	Size   int64
+	Data   string
+	Target string
 }
 
 func shadowCmdTSnapshot(t *testing.T, root string) map[string]shadowCmdTEntry {
@@ -207,16 +207,16 @@ func shadowCmdTSnapshot(t *testing.T, root string) map[string]shadowCmdTEntry {
 		if err != nil {
 			return err
 		}
-		e := shadowCmdTEntry{mode: info.Mode()}
+		e := shadowCmdTEntry{Mode: info.Mode()}
 		switch {
 		case info.Mode().IsRegular():
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
-			e.size, e.data = info.Size(), string(data)
+			e.Size, e.Data = info.Size(), string(data)
 		case info.Mode()&fs.ModeSymlink != 0:
-			if e.target, err = os.Readlink(path); err != nil {
+			if e.Target, err = os.Readlink(path); err != nil {
 				return err
 			}
 		}
