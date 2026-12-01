@@ -366,6 +366,12 @@ func recTNotify(ch chan<- int) func(pid int) {
 // once the stop has begun, the expired deadline is let go and decides nothing.
 func recTStart(t *testing.T, hooks serveshim.Hooks, holds []*recTHold, prepare ...func(state string)) *ownedShim {
 	t.Helper()
+	return recTStartWithEnv(t, nil, hooks, holds, prepare...)
+}
+
+// recTStartWithEnv is recTStart with env added to the supervisor's environment, over the fixture's own settings.
+func recTStartWithEnv(t *testing.T, env map[string]string, hooks serveshim.Hooks, holds []*recTHold, prepare ...func(state string)) *ownedShim {
+	t.Helper()
 	stopping := make(chan struct{})
 	var once sync.Once
 	stopBegun := func() { once.Do(func() { close(stopping) }) }
@@ -377,7 +383,7 @@ func recTStart(t *testing.T, hooks serveshim.Hooks, holds []*recTHold, prepare .
 		}
 	}
 	hooks.ReportExpiring = func() { <-stopping }
-	s := startOwnedShim(t, nil, withHooks(hooks), prepare...)
+	s := startOwnedShim(t, env, withHooks(hooks), prepare...)
 	t.Cleanup(stopBegun)
 	for _, h := range holds {
 		t.Cleanup(h.free)

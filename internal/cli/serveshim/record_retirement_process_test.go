@@ -138,7 +138,7 @@ func TestGuardianRecordRetiredAtExit(t *testing.T) {
 	standInKept := func(t *testing.T, change func(own procinfo.Record, worker *ownedChild) procinfo.Record) {
 		t.Helper()
 		st, prepare := recTStateRoot(t)
-		s := recTStart(t, serveshim.Hooks{}, nil, prepare, recTLock(t, st))
+		s := recTStartWithEnv(t, map[string]string{"CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS": "2147483647"}, serveshim.Hooks{}, nil, prepare, recTLock(t, st))
 		s.awaitReady(t)
 		own := recTCheckPublished(t, st, "guardian", os.Getpid(), recTPublicPort(t, s))
 		child := s.nextChild(t)
