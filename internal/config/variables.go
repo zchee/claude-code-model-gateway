@@ -106,6 +106,7 @@ var (
 	RequestLog          = toggle("CODEX_GATEWAY_REQUEST_LOG", "Write request route logs.", "lib/runtime.js:35; lib/commands.js:126", true)
 	RequestLogPath      = candidate("CODEX_GATEWAY_REQUEST_LOG_PATH", "state/logs/request-routes.jsonl", "Request route log file.", "Use any nonempty string without trimming.", "lib/runtime.js:36; lib/commands.js:127")
 	Sentry              = toggle("CODEX_GATEWAY_SENTRY", "Enable the synthetic compaction sentry.", "lib/request-worker.js:255", true)
+	ShadowMode          = toggle("MODEL_GATEWAY_SHADOW", "Run an isolated gateway without managing the proxy.", "Go port only: internal/shadow", false)
 	SocketPath          = candidate("CODEX_GATEWAY_SOCKET_PATH", `state/gateway.sock; Windows: \\.\pipe\model-gateway`, "Local gateway socket or Windows named pipe.", "Use any nonempty string without trimming.", "lib/runtime.js:47–49")
 	SSEHeartbeatSeconds = numberKey("CODEX_GATEWAY_SSE_HEARTBEAT_S", "Stream heartbeat interval in seconds; zero disables heartbeats.", "accept a finite nonnegative value and convert seconds to milliseconds at the worker.", "lib/request-worker.js:268–271", 20, finiteNonnegative)
 	StartupGeneration   = rawKey("MODEL_GATEWAY_STARTUP_GENERATION", "Generation recorded in the supervisor failure diagnostic.", "Preserve an explicitly empty string; omit the field if unset.", "lib/commands.js:624")
@@ -186,7 +187,7 @@ var variables = []Variable{
 	OpenCodeProxyKey.variable, OpenCodeKey.variable, PinCacheTTL.variable, PinProbeTimeout.variable,
 	PluginCache.variable, PluginRoot.variable, ProbeTimeoutValue.variable, ProxyCompression.variable,
 	GatewayCompression.variable, ProxyConfig.variable, ProxyPort.variable, ProxyRecovery.variable, PublicPort.variable,
-	RegistryClaudeHome.variable, RequestBodyDir.variable, RequestLog.variable, RequestLogPath.variable, Sentry.variable,
+	RegistryClaudeHome.variable, RequestBodyDir.variable, RequestLog.variable, RequestLogPath.variable, Sentry.variable, ShadowMode.variable,
 	SocketPath.variable, SSEHeartbeatSeconds.variable, StartupGeneration.variable, StateDirectory.variable, SystemRoot.variable,
 	Temp.variable, Tmp.variable, TmpDir.variable, WinDir.variable,
 	Traceparent.variable, Upstream.variable, UsageMaxResponse.variable, UserProfile.variable, VertexProject.variable,

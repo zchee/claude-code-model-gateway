@@ -164,7 +164,7 @@ func TestEveryVariable(t *testing.T) {
 		}},
 		"success: switches": {[]envCheck{
 			toggledCheck(CompactGuard, true), toggledCheck(KeepPlanTools, false), toggledCheck(ListDispatchModel, false),
-			toggledCheck(RequestLog, true), toggledCheck(Sentry, true), toggledCheck(Traceparent, false),
+			toggledCheck(RequestLog, true), toggledCheck(Sentry, true), toggledCheck(ShadowMode, false), toggledCheck(Traceparent, false),
 			checkKey(NodeTest, "0", "not rejected", [4]bool{false, false, true, true}),
 			checkKey(LMStudioEnabled, " yES ", "sometimes", [4]*bool{nil, nil, new(true), nil}),
 		}},
