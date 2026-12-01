@@ -43,6 +43,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
 	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 )
 
 const cliFenceBound = 15 * time.Second
@@ -274,36 +275,26 @@ func awaitCLIFenceSignal(t *testing.T, ch <-chan struct{}, run *cliFenceRun, wha
 }
 
 func sendCLIStopRequest(ctx context.Context, state string, port int) error {
-	headers, err := controlauth.RequestHeaders(filepath.Join(state, "control-token"))
+	if port <= 0 || port > 65535 {
+		return errors.New("invalid supervisor port " + strconv.Itoa(port))
+	}
+	token, err := controlauth.ReadToken(filepath.Join(state, "control-token"))
 	if err != nil {
 		return err
+	}
+	if token == "" {
+		return errors.New("missing supervisor control token")
 	}
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cliFenceBound)
 	defer cancel()
-	req, err := http.NewRequestWithContext(stopCtx, http.MethodPost, "http://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(port))+"/stop", strings.NewReader("{}"))
-	if err != nil {
-		return err
-	}
-	req.Header = headers
-	req.Header.Set("Content-Type", "application/json")
-	transport := &http.Transport{DisableKeepAlives: true}
-	defer transport.CloseIdleConnections()
-	resp, err := transport.RoundTrip(req)
-	if err != nil {
-		return err
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		return errors.New("unexpected stop response status " + strconv.Itoa(resp.StatusCode))
-	}
-	return nil
+	_, err = ownership.StopSelf(stopCtx, uint16(port), token)
+	return err
 }
 
 func awaitCLIFenceStop(t *testing.T, run *cliFenceRun, port int) int {
 	t.Helper()
 	if err := sendCLIStopRequest(t.Context(), run.state, port); err != nil {
-		t.Fatalf("POST /stop: %v", err)
+		t.Fatalf("StopSelf: %v", err)
 	}
 	timer := time.NewTimer(cliFenceBound)
 	defer timer.Stop()
@@ -311,7 +302,7 @@ func awaitCLIFenceStop(t *testing.T, run *cliFenceRun, port int) int {
 	case <-run.done:
 		return run.status
 	case <-timer.C:
-		t.Fatalf("serve-shim did not exit within %v of POST /stop; stderr: %s", cliFenceBound, run.stderr.String())
+		t.Fatalf("serve-shim did not exit within %v of StopSelf; stderr: %s", cliFenceBound, run.stderr.String())
 		return 1
 	}
 }
@@ -397,10 +388,8 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 				startedEntered := make(chan struct{})
 				startedRelease := make(chan struct{})
 				var beforeOnce, startedOnce sync.Once
-				releaseGates := sync.OnceFunc(func() {
-					close(beforeRelease)
-					close(startedRelease)
-				})
+				releaseBefore := sync.OnceFunc(func() { close(beforeRelease) })
+				releaseStarted := sync.OnceFunc(func() { close(startedRelease) })
 
 				var mu sync.Mutex
 				var observed []cliFenceEvent
@@ -429,7 +418,10 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 						}
 					}
 				})
-				t.Cleanup(releaseGates)
+				t.Cleanup(func() {
+					releaseBefore()
+					releaseStarted()
+				})
 
 				port := awaitCLIFenceReady(t, run)
 				if !awaitCLIFenceSignal(t, beforeEntered, run, "WorkerStartFenceBeforeExec") {
@@ -442,7 +434,7 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 				if !heldBefore {
 					t.Error("start fence was not held during WorkerStartFenceBeforeExec")
 				}
-				close(beforeRelease)
+				releaseBefore()
 
 				if !awaitCLIFenceSignal(t, startedEntered, run, "WorkerStartFenceStarted") {
 					return
@@ -454,7 +446,7 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 				if !heldStarted {
 					t.Error("start fence was not held during WorkerStartFenceStarted")
 				}
-				close(startedRelease)
+				releaseStarted()
 				assertCLIFenceReleased(t, state)
 
 				awaitCLIWorkerHealthy(t, run, port)
@@ -491,7 +483,7 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 				refusedEntered := make(chan struct{})
 				refusedRelease := make(chan struct{})
 				var refusedOnce sync.Once
-				releaseGate := sync.OnceFunc(func() { close(refusedRelease) })
+				releaseRefused := sync.OnceFunc(func() { close(refusedRelease) })
 
 				var mu sync.Mutex
 				var observed []cliFenceEvent
@@ -513,7 +505,7 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 						}
 					}
 				})
-				t.Cleanup(releaseGate)
+				t.Cleanup(releaseRefused)
 
 				port := awaitCLIFenceReady(t, run)
 				if !awaitCLIFenceSignal(t, refusedEntered, run, "WorkerStartFenceMarkerRefused") {
@@ -526,7 +518,7 @@ func TestServeShimProcessObserveWorkerStartFence(t *testing.T) {
 				if !heldRefused {
 					t.Error("start fence was not held during WorkerStartFenceMarkerRefused")
 				}
-				close(refusedRelease)
+				releaseRefused()
 				assertCLIFenceReleased(t, state)
 
 				if status := awaitCLIFenceStop(t, run, port); status != 0 {

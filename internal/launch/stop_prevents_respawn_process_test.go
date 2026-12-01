@@ -640,7 +640,6 @@ func stopRespawnTSetup(t *testing.T, mode string) *stopRespawnTRig {
 		"MODEL_GATEWAY_STATE_DIR":                  state,
 		"CODEX_GATEWAY_PORT":                       "0",
 		"CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS": "250",
-		gatewaytest.NativeImageKey:                 image,
 	})
 	rig.shim = stopRespawnTStartChild(t, shimEnv, true, "serve-shim", workerPath, mode)
 	shimReadyEv := rig.shim.nextEvent("shim-ready")

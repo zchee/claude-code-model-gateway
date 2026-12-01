@@ -374,10 +374,8 @@ func TestStartFenceObserverLiveStart(t *testing.T) {
 	startedEntered := make(chan struct{})
 	startedRelease := make(chan struct{})
 	var beforeOnce, startedOnce sync.Once
-	releaseGates := sync.OnceFunc(func() {
-		close(beforeRelease)
-		close(startedRelease)
-	})
+	releaseBefore := sync.OnceFunc(func() { close(beforeRelease) })
+	releaseStarted := sync.OnceFunc(func() { close(startedRelease) })
 
 	var mu sync.Mutex
 	var observed []fenceObsEvent
@@ -406,7 +404,10 @@ func TestStartFenceObserverLiveStart(t *testing.T) {
 			}
 		}
 	})
-	t.Cleanup(releaseGates)
+	t.Cleanup(func() {
+		releaseBefore()
+		releaseStarted()
+	})
 
 	if !awaitFenceObsSignal(t, beforeEntered, run.done, "WorkerStartFenceBeforeExec") {
 		return
@@ -421,7 +422,7 @@ func TestStartFenceObserverLiveStart(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(state, "shim.pid.json")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("shim.pid.json stat during BeforeExec = %v; want not-exist", err)
 	}
-	close(beforeRelease)
+	releaseBefore()
 
 	if !awaitFenceObsSignal(t, startedEntered, run.done, "WorkerStartFenceStarted") {
 		return
@@ -433,7 +434,7 @@ func TestStartFenceObserverLiveStart(t *testing.T) {
 	if !heldDuringStarted {
 		t.Error("start fence was not held (expected EWOULDBLOCK) during WorkerStartFenceStarted")
 	}
-	close(startedRelease)
+	releaseStarted()
 
 	assertStartFenceReleased(t, state)
 	port := awaitFenceObsReady(t, run)
@@ -487,7 +488,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 				refusedEntered := make(chan struct{})
 				refusedRelease := make(chan struct{})
 				var refusedOnce sync.Once
-				releaseGate := sync.OnceFunc(func() { close(refusedRelease) })
+				releaseRefused := sync.OnceFunc(func() { close(refusedRelease) })
 
 				decisions := make(chan bool, 4)
 				var starts atomic.Int32
@@ -521,7 +522,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 						}
 					}
 				})
-				t.Cleanup(releaseGate)
+				t.Cleanup(releaseRefused)
 
 				if !awaitFenceObsSignal(t, refusedEntered, run.done, "WorkerStartFenceMarkerRefused") {
 					return
@@ -533,7 +534,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 				if !heldDuringRefusal {
 					t.Error("start fence was not held (expected EWOULDBLOCK) during WorkerStartFenceMarkerRefused")
 				}
-				close(refusedRelease)
+				releaseRefused()
 				assertStartFenceReleased(t, state)
 
 				timer := time.NewTimer(fenceObsBound)
@@ -590,7 +591,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 				inhibited := make(chan struct{})
 				decisions := make(chan bool, 4)
 				var checkOnce, inhibitOnce sync.Once
-				releaseGate := sync.OnceFunc(func() { close(checkRelease) })
+				releaseCheck := sync.OnceFunc(func() { close(checkRelease) })
 
 				var mu sync.Mutex
 				var observed []fenceObsEvent
@@ -620,7 +621,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 					observed = append(observed, fenceObsEvent{Phase: phase, PID: pid, FenceHeld: held})
 					mu.Unlock()
 				})
-				t.Cleanup(releaseGate)
+				t.Cleanup(releaseCheck)
 
 				if !awaitFenceObsSignal(t, checkEntered, run.done, "LaunchCheck under start fence") {
 					return
@@ -629,7 +630,7 @@ func TestStartFenceObserverMarkerAndNegativePaths(t *testing.T) {
 				if !awaitFenceObsSignal(t, inhibited, run.done, "StopInhibited") {
 					return
 				}
-				close(checkRelease)
+				releaseCheck()
 
 				timer := time.NewTimer(fenceObsBound)
 				defer timer.Stop()
