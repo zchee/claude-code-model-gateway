@@ -282,6 +282,8 @@ Ordering race: killing `shim` first makes the still-running supervisor respawn a
 
 Supervisor shutdown (`stopSupervisor`, commands.js:2560-2598), once-only: `stopped=true`; lifecycle `supervisor-stop-requested` and `worker-stop-requested` when signalled; clear port-report timer and proxy interval; abort compat probe; `await proxyRecovery.stop()` (halt, kill probe children, await running recovery, stop the proxy *only if this supervisor spawned it*: trusted kill + `waitForPortRelease` 20×100 ms); await pending pid-record writes and compat actions; `worker.disconnect()`; wait 3000 ms for exit, else trusted `killPidAsync` + wait 3000 ms; `server.close()` compat and main; `process.exit(code)`.
 
+Go port divergence: the Go supervisor does not ignore a failed `waitForPortRelease` during shutdown. Instead, before releasing worker disconnects, it runs an 18 s ordered proxy-stop prerequisite requiring confirmed proxy exit, cleanup, and quiescence; on an incomplete stop it revokes proxy write authority, writes `proxy-stop-incomplete`, keeps or omits the proxy pid record accurately, and fails an orderly shutdown with exit status 1 (see `docs/port/model-gateway-go-port.md`, `supervisor-health-proxy-recovery-field`).
+
 ### 4.6 Proxy health and recovery (`createProxyRecovery`, process-supervision.js:1027-1209)
 
 | Parameter | Value | Cite |
