@@ -51,6 +51,10 @@ const verFirstTScriptGuard = `[ "$1" = version ] && { echo ` + fixtureVersion + 
 
 func TestMain(m *testing.M) {
 	venue.Require()
+	// A copy of this binary installed as the proxy executable is the proxy stand-in; it never runs the tests.
+	if hprTStandInInvoked() {
+		hprTStandInMain()
+	}
 	// A supervisor whose worker executable is this test binary may ask it for its version, by running it with the
 	// single argument version, before it launches it as a worker. That invocation never runs the package's tests:
 	// without the sandbox guard it is refused with a nonzero status and runs nothing; under the guard it prints
