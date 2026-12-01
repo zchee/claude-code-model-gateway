@@ -61,7 +61,21 @@ func realAdTWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) 
 	if err := os.WriteFile(path, data, mode); err != nil {
 		t.Fatal(err)
 	}
+	// Enforce exact mode bits regardless of process umask so pinned file modes match on strict runners.
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
 	return sha256.Sum256(data)
+}
+
+func realAdTManifestEnv(s *realAdTSandbox, pluginRoot string) gatewaytest.Environment {
+	return gatewaytest.NewEnv(s.root, nil, map[string]string{
+		"HOME":                     s.home,
+		"USERPROFILE":              s.home,
+		"PATH":                     s.binDir,
+		"CODEX_GATEWAY_HOSTS_FILE": s.hosts,
+		"CLAUDE_PLUGIN_ROOT":       pluginRoot,
+	}, nil)
 }
 
 func realAdTNewSandbox(t *testing.T) *realAdTSandbox {
@@ -337,7 +351,7 @@ func TestRealAdapterValidationAndRefusals(t *testing.T) {
 					Cmd:     realAdTCmd(s.cwd, s.adapter.Pin.Roles[gatewaytest.RealRoleShell].Path, "-xc", s.newHookCmdStr),
 					Timeout: gatewaytest.ManifestHookTimeout,
 				}
-				return t.Context(), nil, s.env, s.adapter, req
+				return t.Context(), nil, realAdTManifestEnv(s, s.cacheNewDir), s.adapter, req
 			},
 			wantErr: gatewaytest.ErrRealAdapterVector,
 		},
@@ -433,12 +447,7 @@ func TestRealAdapterValidationAndRefusals(t *testing.T) {
 		},
 		"error: 11s timeout rejected on 10s manifest hook boundary": {
 			build: func(t *testing.T, s *realAdTSandbox) (context.Context, context.CancelFunc, gatewaytest.Environment, gatewaytest.RealAdapter, gatewaytest.RealRequest) {
-				hookEnv := gatewaytest.NewEnv(s.root, nil, map[string]string{
-					"HOME":                     s.home,
-					"PATH":                     s.binDir,
-					"CODEX_GATEWAY_HOSTS_FILE": s.hosts,
-					"CLAUDE_PLUGIN_ROOT":       s.cacheNewDir,
-				}, nil)
+				hookEnv := realAdTManifestEnv(s, s.cacheNewDir)
 				req := gatewaytest.RealRequest{
 					Kind:    gatewaytest.RealInvokeManifestNew,
 					Cmd:     realAdTCmd(s.cwd, s.adapter.Pin.Roles[gatewaytest.RealRoleShell].Path, "-c", s.newHookCmdStr),
@@ -491,12 +500,7 @@ func TestRealAdapterValidationAndRefusals(t *testing.T) {
 				disabled := false
 				ad := s.adapter
 				ad.Pin.OldPluginEnabled = &disabled
-				hookEnv := gatewaytest.NewEnv(s.root, nil, map[string]string{
-					"HOME":                     s.home,
-					"PATH":                     s.binDir,
-					"CODEX_GATEWAY_HOSTS_FILE": s.hosts,
-					"CLAUDE_PLUGIN_ROOT":       s.cacheOldDir,
-				}, nil)
+				hookEnv := realAdTManifestEnv(s, s.cacheOldDir)
 				req := gatewaytest.RealRequest{
 					Kind:        gatewaytest.RealInvokeManifestOld,
 					Cmd:         realAdTCmd(s.cwd, s.adapter.Pin.Roles[gatewaytest.RealRoleShell].Path, "-c", s.oldHookCmdStr),

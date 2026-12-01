@@ -57,14 +57,7 @@ func realAdTStageShellFixture(t *testing.T, scriptBody string) (*realAdTSandbox,
 	hookRole.SHA256 = hookSHA
 	s.adapter.Pin.Roles[gatewaytest.RealRoleNewHookScript] = hookRole
 
-	hookEnv := gatewaytest.NewEnv(s.root, nil, map[string]string{
-		"HOME":                     s.home,
-		"USERPROFILE":              s.home,
-		"PATH":                     s.binDir,
-		"CODEX_GATEWAY_HOSTS_FILE": s.hosts,
-		"CLAUDE_PLUGIN_ROOT":       s.cacheNewDir,
-	}, nil)
-	return s, hookEnv
+	return s, realAdTManifestEnv(s, s.cacheNewDir)
 }
 
 func realAdTStatDevIno(t *testing.T, path string) (uint64, uint64) {
@@ -87,7 +80,7 @@ func TestRealAdapterLinuxObservation(t *testing.T) {
 		"success: positive real execution captures PID start token exe cwd separate streams stdin EOF and reap": {
 			run: func(t *testing.T) {
 				script := "#!/bin/sh\n" +
-					"in_val=$(cat)\n" +
+					"IFS= read -r in_val || :\n" +
 					"printf 'out:%s' \"$in_val\"\n" +
 					"printf 'err:line\\n' >&2\n" +
 					"exit 7\n"
