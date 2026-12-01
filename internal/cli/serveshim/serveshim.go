@@ -51,6 +51,21 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
 
+// WorkerStartFencePhase identifies the phase of a worker start-fence attempt reported to ObserveWorkerStartFence.
+type WorkerStartFencePhase uint8
+
+const (
+	// WorkerStartFenceBeforeExec is reported synchronously under the start fence immediately before invoking the
+	// child start function, with PID zero.
+	WorkerStartFenceBeforeExec WorkerStartFencePhase = iota + 1
+	// WorkerStartFenceStarted is reported synchronously under the start fence only when the child start succeeded,
+	// with the child process ID.
+	WorkerStartFenceStarted
+	// WorkerStartFenceMarkerRefused is reported synchronously under the start fence immediately before returning
+	// the stop-marker refusal, with PID zero.
+	WorkerStartFenceMarkerRefused
+)
+
 // Options supplies the command's environment, home lookup, child executable, version and output streams.
 type Options struct {
 	Environment []string
@@ -67,6 +82,10 @@ type Options struct {
 	PluginRoot    string
 	RegistryDirs  []string
 	ProxyPathsErr error
+
+	// ObserveWorkerStartFence, when non-nil, is called synchronously under the worker start fence without the
+	// supervisor mutex held.
+	ObserveWorkerStartFence func(WorkerStartFencePhase, int)
 }
 
 // Run serves until cancellation, an orderly stop, or a startup failure.

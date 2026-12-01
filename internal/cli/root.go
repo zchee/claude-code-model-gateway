@@ -55,6 +55,8 @@ type Process struct {
 	// Exit ends the process at once with a status; nil means a command never ends the process itself. Only the
 	// request worker uses it, when its supervisor goes away before it serves.
 	Exit func(int)
+	// ObserveWorkerStartFence, when non-nil, observes worker start-fence phases for serve-shim.
+	ObserveWorkerStartFence func(serveshim.WorkerStartFencePhase, int)
 }
 
 // Run dispatches argv, including the executable name, and returns an exit status.
