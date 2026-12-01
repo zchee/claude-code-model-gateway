@@ -269,6 +269,8 @@ func TestShadowCommandGate(t *testing.T) {
 			}
 			for _, wantLine := range []string{
 				"state " + shadowRoot + "\n",
+				"write " + filepath.Join(shadowRoot, "soak.key") + "\n",
+				"write " + filepath.Join(shadowRoot, "soak.order") + "\n",
 				"bind 127.0.0.1:21001\n",
 				"bind 127.0.0.1:21002\n",
 				"dial 127.0.0.1:18765\n",
@@ -387,6 +389,30 @@ func TestShadowHealthConsumer(t *testing.T) {
 			wantCode:   1,
 			wantStdout: "shadow status: proxy-down; auth=unknown; proxyRecovery=false\n",
 			wantHits:   0,
+		},
+		"error: omitted proxyRecovery maps to proxy-down on single request": {
+			verb:       "status",
+			status:     http.StatusOK,
+			body:       `{"ok":true,"codexReadiness":{"ready":true,"state":"ready","message":"Proxy /v1/models is answering; authentication was not checked.","checks":{"proxyModels":true,"codexAuth":"unknown"}}}`,
+			wantCode:   1,
+			wantStdout: "shadow status: proxy-down; auth=unknown; proxyRecovery=false\n",
+			wantHits:   1,
+		},
+		"error: null proxyRecovery maps to proxy-down on single request": {
+			verb:       "status",
+			status:     http.StatusOK,
+			body:       `{"ok":true,"proxyRecovery":null,"codexReadiness":{"ready":true,"state":"ready","message":"Proxy /v1/models is answering; authentication was not checked.","checks":{"proxyModels":true,"codexAuth":"unknown"}}}`,
+			wantCode:   1,
+			wantStdout: "shadow status: proxy-down; auth=unknown; proxyRecovery=false\n",
+			wantHits:   1,
+		},
+		"error: ok false maps to proxy-down on single request": {
+			verb:       "status",
+			status:     http.StatusOK,
+			body:       `{"ok":false,"proxyRecovery":false,"codexReadiness":{"ready":true,"state":"ready","message":"Proxy /v1/models is answering; authentication was not checked.","checks":{"proxyModels":true,"codexAuth":"unknown"}}}`,
+			wantCode:   1,
+			wantStdout: "shadow status: proxy-down; auth=unknown; proxyRecovery=false\n",
+			wantHits:   1,
 		},
 	}
 

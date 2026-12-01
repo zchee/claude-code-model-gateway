@@ -107,6 +107,12 @@ func TestShadowResources(t *testing.T) {
 		if !slices.Contains(res.Writes, soakPath) {
 			t.Errorf("Writes %q does not include %q", res.Writes, soakPath)
 		}
+		for _, wantName := range []string{"soak.key", "soak.order"} {
+			wantPath := filepath.Join(shadowRoot, wantName)
+			if !slices.Contains(res.Writes, wantPath) {
+				t.Errorf("Writes %q does not include %q", res.Writes, wantPath)
+			}
+		}
 		if diff := gocmp.Diff(before, shimTTree(t, baseDir)); diff != "" {
 			t.Errorf("filesystem changed (-before +after):\n%s", diff)
 		}

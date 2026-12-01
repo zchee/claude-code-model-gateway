@@ -47,6 +47,8 @@ func ShadowResources(opts Options, into *shadow.Resources) error {
 	birthsDir := filepath.Join(state, "worker-births")
 	into.Writes = append(into.Writes,
 		filepath.Join(state, "control-token"),
+		filepath.Join(state, "soak.key"),
+		filepath.Join(state, "soak.order"),
 		logsDir,
 		filepath.Join(logsDir, "shim.log"),
 		filepath.Join(logsDir, "lifecycle.jsonl"),

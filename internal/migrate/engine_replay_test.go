@@ -658,4 +658,133 @@ func TestRestoreIntentReplay(t *testing.T) {
 			t.Errorf("Install called despite journal name collision: %v", f.installCalls)
 		}
 	})
+
+	t.Run("success: interrupted restore intent on linkGroup member preserves hard-link inode", func(t *testing.T) {
+		f := engTNewFixture(t, "keep-stopped")
+		if err := os.MkdirAll(filepath.Dir(f.regShared), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Link(f.projLocal, f.regShared); err != nil {
+			t.Fatalf("Link(%s, %s): %v", f.projLocal, f.regShared, err)
+		}
+		f.snapshotSettings = []string{f.userSettings, f.projLocal, f.regShared}
+
+		var out, errOut bytes.Buffer
+		if code := migrate.Forward(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+			t.Fatalf("Forward failed: code=%d stderr=%q", code, errOut.String())
+		}
+		jDir, rawManifest, _, _ := engTLatestJournal(t, f.opts.StateDir)
+		var manifestDoc struct {
+			Items []struct {
+				ID     uint64 `json:"id"`
+				Target string `json:"target"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(rawManifest, &manifestDoc); err != nil {
+			t.Fatalf("Unmarshal(manifest): %v", err)
+		}
+		// Run complete rollback once to obtain valid restore plans and events, then truncate right after the second group member's restore intent.
+		if code := migrate.Rollback(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+			t.Fatalf("Rollback failed: code=%d stderr=%q", code, errOut.String())
+		}
+		_, _, fullEvents, _ := engTLatestJournal(t, f.opts.StateDir)
+		lines := strings.Split(strings.TrimSuffix(string(fullEvents), "\n"), "\n")
+		var cutIdx int
+		var projID uint64
+		for _, it := range manifestDoc.Items {
+			if it.Target == f.projLocal {
+				projID = it.ID
+			}
+		}
+		wantNeedle := fmt.Sprintf(`"action":"intent","op":"restore","item":%d,`, projID)
+		for i, line := range lines {
+			if strings.Contains(line, wantNeedle) {
+				cutIdx = i
+				break
+			}
+		}
+		if cutIdx == 0 {
+			t.Fatalf("missing restore intent %s in:\n%s", wantNeedle, fullEvents)
+		}
+		// Break the link on projLocal back to an independent inode with the same bytes/mode before resuming.
+		regInfo, err := os.Lstat(f.regShared)
+		if err != nil {
+			t.Fatalf("Lstat(regShared): %v", err)
+		}
+		regBytes, err := os.ReadFile(f.regShared)
+		if err != nil {
+			t.Fatalf("ReadFile(regShared): %v", err)
+		}
+		if err := os.Remove(f.projLocal); err != nil {
+			t.Fatalf("Remove(projLocal): %v", err)
+		}
+		engTWriteFile(t, f.projLocal, regBytes, regInfo.Mode().Perm())
+
+		interrupted := strings.Join(lines[:cutIdx+1], "\n") + "\n"
+		engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), []byte(interrupted), 0o600)
+
+		out.Reset()
+		errOut.Reset()
+		if code := migrate.Rollback(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+			t.Fatalf("resumed Rollback failed: code=%d stderr=%q", code, errOut.String())
+		}
+		var st1, st2 unix.Stat_t
+		if err := unix.Lstat(f.projLocal, &st1); err != nil {
+			t.Fatalf("Lstat(projLocal): %v", err)
+		}
+		if err := unix.Lstat(f.regShared, &st2); err != nil {
+			t.Fatalf("Lstat(regShared): %v", err)
+		}
+		if st1.Ino != st2.Ino || st1.Dev != st2.Dev {
+			t.Errorf("resumed open restore broke hard-link group: (%d,%d) vs (%d,%d)", st1.Dev, st1.Ino, st2.Dev, st2.Ino)
+		}
+	})
+
+	t.Run("error: interrupted restore intent supersedes to conflict when entry becomes unexpected symlink", func(t *testing.T) {
+		f := engTNewFixture(t, "keep-stopped")
+		var out, errOut bytes.Buffer
+		if code := migrate.Forward(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+			t.Fatalf("Forward failed: code=%d stderr=%q", code, errOut.String())
+		}
+		jDir, manifest, _, _ := engTLatestJournal(t, f.opts.StateDir)
+		if code := migrate.Rollback(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+			t.Fatalf("Rollback failed: code=%d stderr=%q", code, errOut.String())
+		}
+		_, _, fullEvents, _ := engTLatestJournal(t, f.opts.StateDir)
+		lines := strings.Split(strings.TrimSuffix(string(fullEvents), "\n"), "\n")
+		var cutIdx int
+		for i, line := range lines {
+			if strings.Contains(line, `"action":"intent","op":"restore","item":2,`) {
+				cutIdx = i
+				break
+			}
+		}
+		if cutIdx == 0 {
+			t.Fatalf("missing item 2 restore intent in:\n%s", fullEvents)
+		}
+		if _, err := migrate.InspectJournal(manifest, []byte(strings.Join(lines[:cutIdx+1], "\n")+"\n")); err != nil {
+			t.Fatalf("InspectJournal(truncated): %v", err)
+		}
+		if err := os.Remove(f.launcherPath); err != nil {
+			t.Fatalf("Remove(launcher): %v", err)
+		}
+		if err := os.Symlink("../outside-target", f.launcherPath); err != nil {
+			t.Fatalf("Symlink(launcher): %v", err)
+		}
+		engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), []byte(strings.Join(lines[:cutIdx+1], "\n")+"\n"), 0o600)
+
+		out.Reset()
+		errOut.Reset()
+		code := migrate.Rollback(t.Context(), f.opts, f.effects(), &out, &errOut)
+		if code != 1 || !strings.Contains(errOut.String(), "migration conflict: "+f.launcherPath) {
+			t.Errorf("resumed Rollback = (%d, %q), want conflict for %s", code, errOut.String(), f.launcherPath)
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(f.launcherPath, &st); err != nil {
+			t.Fatalf("Lstat(launcher): %v", err)
+		}
+		if uint32(st.Mode)&unix.S_IFMT != unix.S_IFLNK {
+			t.Errorf("launcher entry mode = %#o, want symlink preserved untouched", st.Mode)
+		}
+	})
 }

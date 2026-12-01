@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -96,10 +97,15 @@ func runShadowSubcommand(sub string, stdout, stderr io.Writer, p Process) int {
 	if stateErr != nil {
 		stateRoot = ""
 	}
+	var defaultBinds []string
+	if defaultRoot != "" && filepath.IsAbs(defaultRoot) {
+		defaultBinds = []string{"unix:" + filepath.Join(defaultRoot, "gateway.sock")}
+	}
 	base := shadow.Resources{
-		StateRoot:   stateRoot,
-		DefaultRoot: defaultRoot,
-		ProxyDial:   shadowProxyDial(p.Lookup),
+		StateRoot:    stateRoot,
+		DefaultRoot:  defaultRoot,
+		ProxyDial:    shadowProxyDial(p.Lookup),
+		DefaultBinds: defaultBinds,
 	}
 	var environ []string
 	if p.Environ != nil {
@@ -189,6 +195,7 @@ func fetchShadowHealthState(ctx context.Context, baseURL string, client *http.Cl
 }
 
 type shadowHealthPayload struct {
+	OK             *bool                `json:"ok"`
 	ProxyRecovery  *bool                `json:"proxyRecovery"`
 	CodexReadiness *shadowHealthSection `json:"codexReadiness"`
 }
@@ -209,7 +216,7 @@ func classifyShadowHealth(body []byte) string {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return "proxy-down"
 	}
-	if payload.ProxyRecovery != nil && *payload.ProxyRecovery {
+	if payload.OK == nil || !*payload.OK || payload.ProxyRecovery == nil || *payload.ProxyRecovery {
 		return "proxy-down"
 	}
 	cr := payload.CodexReadiness

@@ -1288,7 +1288,8 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 			events = append(events, ev...)
 		case opRestore:
 			it := r.restoreItem()
-			ev, err := completeOpenRestoreIntent(jDir, in, it)
+			restoredTargets, _ := restoreGroupState(m, parsed)
+			ev, err := completeOpenRestoreIntent(jDir, in, it, restoredTargets[it.LinkGroup])
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1355,27 +1356,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 	}
 
 	// 3. Restore effected items in reverse order.
-	restoredGroupTarget := make(map[uint64]string)
-	brokenGroups := make(map[uint64]bool)
-	for _, e := range parsed {
-		if e.Action != actionDone {
-			continue
-		}
-		switch e.Op {
-		case opRestore, opPreserved:
-			for i := range m.Items {
-				if m.Items[i].ID == e.Item && m.Items[i].LinkGroup > 0 && restoredGroupTarget[m.Items[i].LinkGroup] == "" {
-					restoredGroupTarget[m.Items[i].LinkGroup] = m.Items[i].Target
-				}
-			}
-		case opConflict:
-			for i := range m.Items {
-				if m.Items[i].ID == e.Item && m.Items[i].LinkGroup > 0 {
-					brokenGroups[m.Items[i].LinkGroup] = true
-				}
-			}
-		}
-	}
+	restoredGroupTarget, brokenGroups := restoreGroupState(m, parsed)
 	for r.restored < len(r.effected) {
 		it := r.restoreItem()
 		if it.LinkGroup > 0 && !brokenGroups[it.LinkGroup] && restoredGroupTarget[it.LinkGroup] == "" {
@@ -1675,12 +1656,37 @@ func recordExactOrSkipRestore(jDir, restoreDir, planPath string, seq, itemID uin
 	return append(ev1, ev2...), nil
 }
 
-func completeOpenRestoreIntent(jDir string, in journalEvent, it *journalItem) ([]byte, error) {
+func restoreGroupState(m *journalManifest, parsed []journalEvent) (restoredGroupTarget map[uint64]string, brokenGroups map[uint64]bool) {
+	restoredGroupTarget = make(map[uint64]string)
+	brokenGroups = make(map[uint64]bool)
+	for _, e := range parsed {
+		if e.Action != actionDone {
+			continue
+		}
+		switch e.Op {
+		case opRestore, opPreserved:
+			for i := range m.Items {
+				if m.Items[i].ID == e.Item && m.Items[i].LinkGroup > 0 && restoredGroupTarget[m.Items[i].LinkGroup] == "" {
+					restoredGroupTarget[m.Items[i].LinkGroup] = m.Items[i].Target
+				}
+			}
+		case opConflict:
+			for i := range m.Items {
+				if m.Items[i].ID == e.Item && m.Items[i].LinkGroup > 0 {
+					brokenGroups[m.Items[i].LinkGroup] = true
+				}
+			}
+		}
+	}
+	return restoredGroupTarget, brokenGroups
+}
+
+func completeOpenRestoreIntent(jDir string, in journalEvent, it *journalItem, groupTarget string) ([]byte, error) {
 	restoreDir := filepath.Join(jDir, "restore")
 	planPath := filepath.Join(restoreDir, strconv.FormatUint(in.Seq, 10)+".json")
 	binPath := filepath.Join(restoreDir, strconv.FormatUint(in.Seq, 10)+".bin")
 
-	raw, err := os.ReadFile(planPath)
+	raw, _, _, _, err := readBoundedRegularPath(planPath, maxJournalFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1701,9 +1707,34 @@ func completeOpenRestoreIntent(jDir string, in journalEvent, it *journalItem) ([
 	if head.Result == "preserved" {
 		doneOp = opPreserved
 	}
-	curImg, _, _, _, err := inspectRegularOrAbsent(it.Target, maxBinaryFile)
+
+	_, _, isNonRegularOrBadLink, err := inspectEntryForRestore(it)
 	if err != nil {
 		return nil, err
+	}
+	if isNonRegularOrBadLink {
+		return appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
+	}
+
+	curImg, _, curDev, curIno, err := inspectRegularOrAbsent(it.Target, maxBinaryFile)
+	if err != nil {
+		return nil, err
+	}
+	if groupTarget != "" && plan.Output.Kind != kindAbsent {
+		grpImg, _, grpDev, grpIno, err := inspectRegularOrAbsent(groupTarget, maxBinaryFile)
+		if err != nil {
+			return nil, err
+		}
+		if !sameImage(grpImg, *plan.Output) || (plan.Input != nil && !sameImage(curImg, *plan.Input) && !sameImage(curImg, *plan.Output)) {
+			return appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
+		}
+		if curImg.Kind == kindRegular && sameImage(curImg, *plan.Output) && curDev == grpDev && curIno == grpIno {
+			return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+		}
+		if err := atomicReplaceHardLink(groupTarget, it.Target); err != nil {
+			return nil, err
+		}
+		return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 	}
 	if sameImage(curImg, *plan.Output) {
 		return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
