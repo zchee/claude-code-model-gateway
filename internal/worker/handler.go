@@ -271,21 +271,26 @@ func checkingReadiness() readiness.CodexReadiness {
 func (h *handler) health(w http.ResponseWriter) {
 	source, models := h.catalogHealth()
 	draining, active := h.drainState()
-	codex := checkingReadiness()
-	if h.options.CodexReadiness != nil {
+	var codex any
+	switch {
+	case h.options.shadowReadiness != nil:
+		codex = shadowReadinessOf(h.options.shadowReadiness())
+	case h.options.CodexReadiness != nil:
 		codex = h.options.CodexReadiness()
+	default:
+		codex = checkingReadiness()
 	}
 	body, err := json.Marshal(struct {
-		OK             bool                     `json:"ok"`
-		Version        string                   `json:"version"`
-		Models         int                      `json:"models"`
-		Catalog        string                   `json:"catalog"`
-		Served         jsontext.Value           `json:"served"`
-		Draining       bool                     `json:"draining"`
-		ActiveRequests int64                    `json:"activeRequests"`
-		Compaction     compactionHealth         `json:"compaction"`
-		Usage          usageHealth              `json:"usage"`
-		CodexReadiness readiness.CodexReadiness `json:"codexReadiness"`
+		OK             bool             `json:"ok"`
+		Version        string           `json:"version"`
+		Models         int              `json:"models"`
+		Catalog        string           `json:"catalog"`
+		Served         jsontext.Value   `json:"served"`
+		Draining       bool             `json:"draining"`
+		ActiveRequests int64            `json:"activeRequests"`
+		Compaction     compactionHealth `json:"compaction"`
+		Usage          usageHealth      `json:"usage"`
+		CodexReadiness any              `json:"codexReadiness"`
 	}{true, h.options.Version, models, source, h.servedJSON(), draining, active, h.compaction, h.usage, codex})
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -474,6 +479,26 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, snap route.Snaps
 			t.deliver(outcome.Result{Status: http.StatusBadRequest})
 		}
 		return
+	}
+	if d.Branch == "proxy" && h.options.shadowReadiness != nil {
+		if status := shadowReadinessOf(h.options.shadowReadiness()); !status.Ready {
+			if gone() {
+				panic(http.ErrAbortHandler)
+			}
+			body, err := json.Marshal(shadowErrorResponse{Error: shadowErrorBody{Type: "api_error", Message: status.Message}})
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				if !settle() {
+					t.deliver(outcome.Result{Status: http.StatusInternalServerError})
+				}
+				return
+			}
+			writeJSON(w, http.StatusServiceUnavailable, body)
+			if !settle() {
+				t.deliver(outcome.Result{Status: http.StatusServiceUnavailable})
+			}
+			return
+		}
 	}
 	forward := h.branch(d.Branch)
 	if forward == nil {

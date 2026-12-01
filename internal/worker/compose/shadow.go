@@ -14,9 +14,22 @@
 
 package compose
 
-import "github.com/zchee/claude-code-model-gateway/internal/worker"
+import (
+	"errors"
+
+	"github.com/zchee/claude-code-model-gateway/internal/worker"
+)
 
 // NewShadow builds the validated passive graph without the ordinary readiness collaborators.
 func NewShadow(opts Options, latest func() string) (worker.Options, error) {
-	panic("not implemented")
+	if latest == nil {
+		return worker.Options{}, errors.New("compose: shadow mode requires a non-nil latest state reader")
+	}
+	if opts.ReadinessCheck != nil {
+		return worker.Options{}, errors.New("compose: shadow mode does not accept ReadinessCheck")
+	}
+	if err := validate(opts); err != nil {
+		return worker.Options{}, err
+	}
+	return worker.WithShadowReadiness(baseOptions(opts, newComposer(opts)), latest), nil
 }

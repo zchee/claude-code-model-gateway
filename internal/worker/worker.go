@@ -62,6 +62,8 @@ type Options struct {
 	// CodexReadiness computes the /healthz codexReadiness summary when non-nil.
 	// When nil, /healthz reports the default checking summary.
 	CodexReadiness func() readiness.CodexReadiness
+	// shadowReadiness supplies the passive /healthz summary and proxy admission gate in shadow mode.
+	shadowReadiness func() string
 	// SettingsLevelBaseURL is reported by /healthz as usage.settingsLevelBaseUrl: whether the gateway's
 	// base URL was wired, through a settings file or the environment, when the worker started.
 	SettingsLevelBaseURL bool

@@ -16,12 +16,33 @@
 package shadow
 
 import (
+	"fmt"
 	"io"
 
 	policy "github.com/zchee/claude-code-model-gateway/internal/shadow"
 )
 
+const usageLine = "usage: model-gateway shadow (preflight | report)\n"
+
 // Run handles exactly one shadow subcommand after the root has enforced shadow mode.
 func Run(args []string, resources policy.Resources, stdout, stderr io.Writer) int {
-	panic("not implemented")
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	if len(args) != 1 {
+		_, _ = fmt.Fprint(stderr, usageLine)
+		return 2
+	}
+	switch args[0] {
+	case "preflight":
+		return policy.Preflight(resources, stdout, stderr)
+	case "report":
+		return policy.ReportFile(resources.StateRoot, stdout, stderr)
+	default:
+		_, _ = fmt.Fprint(stderr, usageLine)
+		return 2
+	}
 }

@@ -155,8 +155,25 @@ func New(opts Options) (worker.Options, error) {
 		return worker.Options{}, err
 	}
 	c := newComposer(opts)
+	out := baseOptions(opts, c)
+	if check := opts.ReadinessCheck; check != nil {
+		store := *opts.UpstreamState
+		health := readiness.HealthInfo{OK: true, Version: opts.Version}
+		readinessOpts := readiness.CodexReadinessOptions{
+			InstalledVersion: opts.InstalledVersion,
+			CommandPath:      opts.CommandPath,
+			LogsDir:          opts.LogsDir,
+			UpstreamStore:    store,
+		}
+		out.CodexReadiness = func() readiness.CodexReadiness {
+			return readiness.HealthzCodexReadiness(check.Latest(), health, c.now(), readinessOpts)
+		}
+	}
+	return out, nil
+}
 
-	out := worker.Options{
+func baseOptions(opts Options, c *composer) worker.Options {
+	return worker.Options{
 		Version:      opts.Version,
 		ControlToken: opts.ControlToken,
 		Lookup:       opts.Lookup,
@@ -178,20 +195,6 @@ func New(opts Options) (worker.Options, error) {
 		LogRoute:             opts.Telemetry.LogRoute,
 		SettingsLevelBaseURL: opts.SettingsLevelBaseURL,
 	}
-	if check := opts.ReadinessCheck; check != nil {
-		store := *opts.UpstreamState
-		health := readiness.HealthInfo{OK: true, Version: opts.Version}
-		readinessOpts := readiness.CodexReadinessOptions{
-			InstalledVersion: opts.InstalledVersion,
-			CommandPath:      opts.CommandPath,
-			LogsDir:          opts.LogsDir,
-			UpstreamStore:    store,
-		}
-		out.CodexReadiness = func() readiness.CodexReadiness {
-			return readiness.HealthzCodexReadiness(check.Latest(), health, c.now(), readinessOpts)
-		}
-	}
-	return out, nil
 }
 
 // validate names the first missing collaborator or unusable base URL.
