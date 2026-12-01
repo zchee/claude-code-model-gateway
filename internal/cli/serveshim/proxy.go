@@ -191,11 +191,19 @@ var errProxyAdoptionBusy = errors.New("an adopted proxy stop is already in progr
 
 // Error describes only what was established at revocation.
 //
-// It is to give one of two forms. For a child whose exit could not be confirmed it names the child's process number
-// and says whether its pid record is kept or it has none. For a join that failed or a state that is unresolved it is
-// generic, names no process number and says that whether a proxy is still running is unknown. No failure value is
-// created yet and nothing calls it; until then it returns the empty string.
-func (f *proxyStopFailure) Error() string { return "" }
+// For a child whose exit could not be confirmed and whose record was known at revocation it names the child's process
+// number and says whether its pid record is kept or it has none. For a join that failed, without an identified child,
+// and for a child whose publication or removal was still unresolved, it is generic, names no process number and says
+// that whether a proxy is still running is unknown.
+func (f *proxyStopFailure) Error() string {
+	switch {
+	case f.serial != 0 && f.record == proxyRecordKept:
+		return fmt.Sprintf("model-gateway: could not confirm that the proxy (PID %d) exited; its pid record is kept", f.pid)
+	case f.serial != 0 && f.record == proxyRecordAbsent:
+		return fmt.Sprintf("model-gateway: could not confirm that the proxy (PID %d) exited; it has no pid record", f.pid)
+	}
+	return "model-gateway: proxy recovery did not finish stopping; whether a proxy is still running is unknown"
+}
 
 // ProxyPort validates the configured port before converting it to the wire type.
 func ProxyPort(lookup config.LookupEnv) (uint16, error) {
@@ -798,7 +806,8 @@ func releaseProcess(cmd *exec.Cmd) error {
 }
 
 // warn writes err as one warning line from a goroutine of its own, counted under parent, so that a stderr that blocks
-// delays no release, no signal and no terminal notification. A parent that was finished starts no diagnostic.
+// delays no release, no signal and no terminal notification. A parent that was finished starts no diagnostic. The line
+// is admitted by warnLine.
 func (p *proxyOwner) warn(parent *proxyWork, err error) {
 	diagnostic := parent.childWork()
 	if !diagnostic.live {
@@ -806,8 +815,42 @@ func (p *proxyOwner) warn(parent *proxyWork, err error) {
 	}
 	go func() {
 		defer diagnostic.finish()
-		p.shim.logf("%s", fatalLine(err))
+		p.warnLine(diagnostic, fatalLine(err))
 	}()
+}
+
+// warnLine writes line, one warning of this owner, on stderr with one Write call.
+//
+// The line's bytes are prepared first; then it waits for the serialization of stderr and only then admits the write,
+// directly before it, against the supervisor's write gate and against this owner's write authority: a line that waited
+// while either stopped admitting is not written. An admitted line is counted as this owner's work until its write
+// returned, as a child of parent, a live reference of the caller, or, with a nil parent, as an effect root of its own,
+// which sealed roots refuse. A write that was admitted finishes; its result is not examined.
+func (p *proxyOwner) warnLine(parent *proxyWork, line string) {
+	b := []byte(line)
+	s := p.shim
+	s.stderrWrites.Lock()
+	defer s.stderrWrites.Unlock()
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return
+	}
+	defer leave()
+	p.mu.Lock()
+	var write *proxyWork
+	switch {
+	case !p.writable:
+	case parent != nil:
+		write = parent.childWorkLocked()
+	default:
+		write, _ = p.rootWorkLocked()
+	}
+	p.mu.Unlock()
+	if write == nil || !write.live {
+		return
+	}
+	defer write.finish()
+	_, _ = s.stderr.Write(b)
 }
 
 // publishObservation orders the observer's result against dispatch.
@@ -1011,7 +1054,7 @@ func (p *proxyOwner) track(ctx context.Context, r *proxyRun, image procinfo.Imag
 		return err
 	}
 	if version != proxyUnknownVersion {
-		p.writeServingVersion(ctx, version)
+		p.writeServingVersion(ctx, version, parent)
 	}
 	return nil
 }
@@ -1129,8 +1172,9 @@ func (p *proxyOwner) identityRefusal(ctx context.Context, r *proxyRun) error {
 }
 
 // writeServingVersion writes version and a newline to the serving-version file through one admitted mutation. A
-// refused admission writes nothing; a failed write is one warning.
-func (p *proxyOwner) writeServingVersion(ctx context.Context, version string) {
+// refused admission writes nothing; a failed write is one warning, admitted by warnLine under parent, the start's live
+// reference.
+func (p *proxyOwner) writeServingVersion(ctx context.Context, version string, parent *proxyWork) {
 	release, err := p.admitMutation(ctx)
 	if err != nil {
 		return
@@ -1141,7 +1185,7 @@ func (p *proxyOwner) writeServingVersion(ctx context.Context, version string) {
 	}
 	release()
 	if err != nil {
-		p.shim.logf("model-gateway: could not write the proxy serving version: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
+		p.warnLine(parent, "model-gateway: could not write the proxy serving version: "+strings.ReplaceAll(err.Error(), "\n", "; ")+"\n")
 	}
 }
 
@@ -1668,7 +1712,7 @@ func (p *proxyOwner) finishExit(r *proxyRun, work *proxyWork) {
 		}
 	}
 	if writes {
-		p.removeRecord(r)
+		p.removeRecord(r, work)
 	}
 	p.mu.Lock()
 	delete(p.children, c.serial)
@@ -1682,8 +1726,9 @@ func (p *proxyOwner) finishExit(r *proxyRun, work *proxyWork) {
 
 // removeRecord removes r's committed record while it is still that record, compared in every field under the
 // exclusion taken for the removal, registering the removal's result in the writes barrier until removed is published.
-// Nothing is removed without a committed record or write authority.
-func (p *proxyOwner) removeRecord(r *proxyRun) {
+// Nothing is removed without a committed record or write authority; a failed removal is warned via warnLine under
+// parent.
+func (p *proxyOwner) removeRecord(r *proxyRun, parent *proxyWork) {
 	c := r.child
 	p.mu.Lock()
 	remove := p.writable && c.published && !r.retain
@@ -1703,7 +1748,9 @@ func (p *proxyOwner) removeRecord(r *proxyRun) {
 	r.removed, r.removing = removed, false
 	p.writerDoneLocked()
 	p.mu.Unlock()
-	p.shim.warnRemoval(proxyRecord, err)
+	if err != nil {
+		p.warnLine(parent, fmt.Sprintf(removalWarning, proxyRecord, strings.ReplaceAll(err.Error(), "\n", "; ")))
+	}
 }
 
 // snapshot returns the registered lifetimes in serial order without holding a lock for the caller.
@@ -1771,6 +1818,35 @@ func (p *proxyOwner) revokeWrites() *proxyStopFailure {
 		p.revocation = &proxyStopFailure{serial: c.serial, pid: c.pid, token: c.token, lastSignal: c.lastSignal, record: state}
 	}
 	return p.revocation
+}
+
+// quiesce seals the effect roots and waits until stop, the stop's own live root reference, is the only counted work
+// left, or until deadline. It reports whether only stop is left. Sealing refuses every new root and every new
+// mutation; work already counted, and the cleanup it registers under its own live reference, goes on and is waited
+// for. The caller releases stop afterwards, which closes late.
+func (p *proxyOwner) quiesce(stop *proxyWork, deadline time.Time) bool {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.workSealed {
+		p.workSealed = true
+		p.workChangedLocked()
+	}
+	for {
+		if stop.live && p.work == 1 {
+			return true
+		}
+		changed := p.workChanged
+		p.mu.Unlock()
+		select {
+		case <-changed:
+		case <-timer.C:
+			p.mu.Lock()
+			return stop.live && p.work == 1
+		}
+		p.mu.Lock()
+	}
 }
 
 // writesIdle returns the current barrier for admitted mutations and publication or removal results.

@@ -302,6 +302,12 @@ func handled(cmd *cobra.Command, err error) error {
 
 // serveShim runs the supervisor in the foreground (lib/commands.js:3039). Its worker is this executable. Without an
 // executable lookup the supervisor gets an empty path, which it refuses only after resolving its state directory.
+//
+// The proxy's legacy authority is judged against this installation's root, the plugin root the environment names or
+// else the gateway home, and against the directories of the plugin registry files. Neither the root nor a registry
+// file is resolved against the working directory, and the root must be a clean absolute path; the state directory,
+// the executable and a registry entry never decide it. A failure to resolve any of them is handed to the supervisor,
+// which refuses only a managed proxy over it, and grants no root it could not resolve.
 func serveShim(call invocation) error {
 	var executable string
 	if call.executable != nil {
@@ -315,9 +321,24 @@ func serveShim(call invocation) error {
 	if call.environ != nil {
 		environ = call.environ()
 	}
+	resolver := paths.New(call.lookup, call.home, func() (string, error) {
+		return "", errors.New("the supervisor does not resolve paths against a working directory")
+	})
+	root, rootErr := installationRoot(call.lookup, resolver)
+	if rootErr == nil && (!filepath.IsAbs(root) || filepath.Clean(root) != root) {
+		rootErr = fmt.Errorf("this installation's root %q must be a clean absolute path", root)
+	}
+	if rootErr != nil {
+		root = ""
+	}
+	files, registryErr := resolver.PluginRegistryPaths()
+	if registryErr != nil {
+		registryErr = fmt.Errorf("could not resolve the plugin registries: %w", registryErr)
+	}
 	return reportFatal(call.streams.Error, serveshim.Run(context.Background(), serveshim.Options{
 		Environment: environ, Home: call.home, Executable: executable,
 		Version: version.String(), Stdout: call.streams.Output, Stderr: call.streams.Error,
+		PluginRoot: root, RegistryDirs: install.RegistryDirectories(files), ProxyPathsErr: errors.Join(rootErr, registryErr),
 	}))
 }
 

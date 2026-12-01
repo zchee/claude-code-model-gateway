@@ -2460,6 +2460,16 @@ func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
 			s.tasks.Done()
 		}
 	}
+	// The proxy's start admissions close in this same transition, under mu and then the owner's lock, so that no proxy
+	// start is admitted once the stop has won. The stop elects itself the closer of the tick caller's barrier when
+	// startup has not launched the caller yet: no caller is launched after this.
+	if p := s.proxy; p != nil {
+		p.closeAdmissions()
+	}
+	if s.proxyTickDone != nil && !s.proxyTickClaimed {
+		s.proxyTickClaimed = true
+		close(s.proxyTickDone)
+	}
 	// A launch that is still preparing or waits for the start fence ends now; whoever sees the notice ended finds the
 	// decision under mu.
 	s.cancelPreparation()
@@ -2469,8 +2479,10 @@ func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
 // finishStop carries out the winning decision once, without waiting for a launch.
 //
 // The first caller runs the completion on its own goroutine: the stop records, the join of an admitted pid-record
-// publication outside mu, the release of shutdown-owned disconnects, and then the end of the captured worker, or the
-// wait for the end its owner reports or for its observed exit. Any later caller waits until that completion returned.
+// publication outside mu, the proxy's stop (stopProxy), whose failure is kept in the decision, the release of
+// shutdown-owned disconnects, and then the end of the captured worker, or the wait for the end its owner reports or
+// for its observed exit. The proxy's stop precedes the release with or without a current worker, so a worker launched
+// after the claim is disconnected after it too. Any later caller waits until that completion returned.
 func (s *shim) finishStop() {
 	s.mu.Lock()
 	d := s.shutdown
@@ -2508,6 +2520,8 @@ func (s *shim) finishStop() {
 	// anything; every later one finds the stop and is not admitted. Taking the lock once joins the admitted attempt.
 	s.publishMu.Lock()
 	s.publishMu.Unlock() //nolint:staticcheck // The empty critical section is the join of an admitted publication.
+	// Set before released is closed; conclude reads it after this completion returned.
+	d.proxyFailure = s.stopProxy(d)
 	close(d.released)
 	if w == nil {
 		return
@@ -2713,16 +2727,162 @@ func (s *shim) watchFixtureChannel() (fixtureWatch, error) {
 	return watch, nil
 }
 
+const (
+	// proxyStopBudget is how long after the stop's entry into the proxy prerequisite its one deadline lies: ten
+	// seconds for the monitor, six for the escalations and two for the exit tasks.
+	proxyStopBudget = 18 * time.Second
+	// proxyMonitorWait bounds one wait of the stop for the monitor's own stop, within the prerequisite's deadline.
+	proxyMonitorWait = 10 * time.Second
+)
+
 // stopProxy completes the proxy prerequisite or returns the immutable incomplete-stop decision.
 //
-// It is to coordinate the proxy's part of a stop before the stop releases its worker: a confirmed normal stop of the
-// monitor and of every proxy child this supervisor started, or, when that stop cannot be completed, the start of the
-// outstanding cleanup and the return of the immutable failure. Nothing calls it yet; until then it does nothing and
-// returns nil, as it will for a supervisor without a proxy monitor.
-func (s *shim) stopProxy(d *shutdownDecision) *proxyStopFailure { return nil }
+// Without a proxy monitor, which is a proxy port of zero, it returns nil at once: no hook runs and nothing is read or
+// waited for. Otherwise it takes one live work reference of the stop before any effect root is sealed, fixes its entry
+// and its one deadline, proxyStopBudget after the entry, and hands both, d's release and the owner's late-work barrier
+// to the ProxyStopWindow hook outside every lock. Every wait below ends at that deadline at the latest.
+//
+// In order it closes the start admissions again; cancels the tick caller and joins it; stops the monitor on a waiter
+// that ends at the earlier of the deadline and proxyMonitorWait from the call and, when that returns an error while
+// time is left, initiates the escalation of every tracked lifetime and stops the monitor once more, bounded the same
+// way, even when a child's failure is latched already; joins the admitted starts; initiates the escalation of every
+// lifetime of the then closed set before it waits for any, and requires each to have stopped with its exit delivered.
+// A nil from the monitor proves that its own work, its proxy-started appends included, was joined, and nothing about
+// the children. Only then does it close noStart for the starts never reported, join every lifetime's cleanup and the
+// admitted writers and results, seal the effect roots and wait until only its own reference is left, which it
+// releases: the stop completed, the late-work barrier closes, and it returns nil.
+//
+// The first stage that fails, the monitor's only after its one retry, enters incompleteProxyStop and never returns to
+// a wait; after the monitor's stage a child's failure latched before or during it is the stop's failure even when the
+// monitor was joined. A tick caller that was not joined first marks the monitor stopped with a waiter that has already
+// ended, which cancels the monitor's work without joining it.
+func (s *shim) stopProxy(d *shutdownDecision) *proxyStopFailure {
+	s.mu.Lock()
+	p, m := s.proxy, s.proxyMonitor
+	cancelTicks, ticks := s.proxyTickCancel, s.proxyTickDone
+	s.mu.Unlock()
+	if m == nil {
+		return nil
+	}
+	// Only this stop seals the roots, and the unique completion runs it once, so the reference is granted.
+	stop, ok := p.rootWork()
+	entry := time.Now()
+	deadline := entry.Add(proxyStopBudget)
+	if hook := hooksOf(s.lifetime).proxyStopWindow; hook != nil {
+		hook(entry, deadline, d.released, p.late)
+	}
+	if !ok {
+		return s.incompleteProxyStop(&proxyWork{owner: p})
+	}
+	settled := p.closeAdmissions()
+	cancelTicks()
+	if !awaitBy(ticks, deadline) {
+		ended, end := context.WithCancel(context.WithoutCancel(s.lifetime))
+		end()
+		_ = m.Stop(ended)
+		return s.incompleteProxyStop(stop)
+	}
+	err := s.stopProxyMonitor(m, deadline)
+	if err != nil && time.Now().Before(deadline) {
+		for _, r := range p.snapshot() {
+			p.beginEscalation(r, stop)
+		}
+		err = s.stopProxyMonitor(m, deadline)
+	}
+	p.mu.Lock()
+	childFailed := p.failed != nil
+	p.mu.Unlock()
+	if err != nil || childFailed || !awaitBy(settled, deadline) {
+		return s.incompleteProxyStop(stop)
+	}
+	runs := p.snapshot()
+	for _, r := range runs {
+		p.beginEscalation(r, stop)
+	}
+	for _, r := range runs {
+		if !awaitBy(r.child.stopped, deadline) {
+			return s.incompleteProxyStop(stop)
+		}
+		r.dispatch.Lock()
+		stopped := r.outcome == proxyStopped
+		r.dispatch.Unlock()
+		if !stopped || !isClosed(r.child.done) {
+			return s.incompleteProxyStop(stop)
+		}
+	}
+	p.sealStarts(runs)
+	for _, r := range runs {
+		if !awaitBy(r.child.cleaned, deadline) {
+			return s.incompleteProxyStop(stop)
+		}
+	}
+	if !awaitBy(p.writesIdle(), deadline) || !p.quiesce(stop, deadline) {
+		return s.incompleteProxyStop(stop)
+	}
+	stop.finish()
+	return nil
+}
+
+// stopProxyMonitor stops m on a waiter that ends at the earlier of deadline and proxyMonitorWait from now.
+func (s *shim) stopProxyMonitor(m *proxyrecovery.Monitor, deadline time.Time) error {
+	if wait := time.Now().Add(proxyMonitorWait); wait.Before(deadline) {
+		deadline = wait
+	}
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(s.lifetime), deadline)
+	defer cancel()
+	return m.Stop(ctx)
+}
+
+// awaitBy waits until ch is closed or the clock reaches deadline, and reports whether ch is closed.
+func awaitBy(ch <-chan struct{}, deadline time.Time) bool {
+	if isClosed(ch) {
+		return true
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return isClosed(ch)
+	}
+}
 
 // incompleteProxyStop seals new effects and initiates all required cleanup before releasing the stop's work reference.
 //
-// It is to revoke the proxy's write authority and start every remaining cleanup when a proxy stop cannot complete.
-// Nothing calls it yet; until then it does nothing and returns nil.
-func (s *shim) incompleteProxyStop(stopWork *proxyWork) *proxyStopFailure { return nil }
+// In one section of the owner it revokes the proxy's write authority, inhibits starts, seals the effect roots, cancels
+// the evidence and adopted work and freezes the failure (revokeWrites); a later call returns that same failure. While
+// stopWork, the stop's live reference, still counts, it initiates the escalation of every lifetime still tracked, each
+// counted under it, and registers the stop's one diagnostic, then releases stopWork exactly once. The diagnostic is
+// the proxy-stop-incomplete record, which Run appends itself, outside the write gate, which may already refuse from
+// the exit deadline of the stop's worker, and before the stop's release; its reference is held until that append
+// attempt returned. The record carries the supervisor's identity and the outcome and, for a child whose exit could not
+// be confirmed, that child's process number, its start token when it is known and the last signal actually attempted,
+// when there was one; for a failure without such a child, the monitor's join, only errorType monitor-join. Nothing
+// here waits for a lifetime, a start, the monitor or the late work, and no write authority is given back: work still
+// counted can only finish what it entered and dispose of its processes.
+func (s *shim) incompleteProxyStop(stopWork *proxyWork) *proxyStopFailure {
+	p := stopWork.owner
+	failure := p.revokeWrites()
+	for _, r := range p.snapshot() {
+		p.beginEscalation(r, stopWork)
+	}
+	diagnostic := stopWork.childWork()
+	stopWork.finish()
+	defer diagnostic.finish()
+	fields := map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "outcome": "stop-incomplete"}
+	if failure.serial == 0 {
+		fields["errorType"] = "monitor-join"
+	} else {
+		child := map[string]any{"component": "proxy", "pid": failure.pid}
+		if failure.token != "" {
+			child["startToken"] = string(failure.token)
+		}
+		fields["child"] = child
+		if failure.lastSignal != "" {
+			fields["signal"] = failure.lastSignal
+		}
+	}
+	s.files.Record("proxy-stop-incomplete", fields)
+	return failure
+}

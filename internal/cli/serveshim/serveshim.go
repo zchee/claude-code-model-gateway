@@ -46,6 +46,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
+	"github.com/zchee/claude-code-model-gateway/internal/supervisor/proxyrecovery"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
 	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
 )
@@ -60,7 +61,9 @@ type Options struct {
 	Stderr      io.Writer
 
 	// PluginRoot, RegistryDirs and ProxyPathsErr are the plugin root and the plugin registry directories that grant
-	// a managed proxy its legacy authority, and the failure to resolve them. Nothing reads them yet.
+	// a managed proxy its legacy authority, and the failure to resolve them. A caller may leave the roots empty, which
+	// grants no legacy authority. Only a managed proxy, with a nonzero proxy port outside shadow mode, needs them:
+	// ProxyPathsErr refuses its start then, and is ignored otherwise.
 	PluginRoot    string
 	RegistryDirs  []string
 	ProxyPathsErr error
@@ -97,6 +100,16 @@ type Options struct {
 // conditions, and one summary line when a further one occurs. The stop prevents new restorations; one already under
 // way finishes, and the reconciliation ends before the record is retired. An interval too large for a timer gives the
 // 5000 ms cadence and one warning line.
+//
+// Once its own pid record is committed and before it serves, it validates the proxy port, in shadow mode too. A
+// nonzero port gets a proxy recovery monitor: managed outside shadow mode, where an unsupported system or a failure to
+// resolve the plugin paths stops the supervisor before any proxy starts, and unmanaged in shadow mode, where it only
+// probes. After readiness and the first worker's scheduling it recovers the proxy at once and then on the recovery
+// interval, and prints a recovery that failed for another reason than the stop as one line with its time. Every stop
+// ends the proxy before it releases the worker's disconnect: it stops the monitor and every proxy this supervisor
+// started within one deadline, 18 s after the stop reached the proxy. A proxy stop that cannot be completed by then
+// is journaled once, before the worker is released, and makes the run fail: an orderly stop returns what is known of
+// the proxy's pid record, and any other failure is returned as it was, with the proxy's one warning line printed.
 func Run(ctx context.Context, opts Options) (runErr error) {
 	env := newEnvironment(opts.Environment)
 	stdout, stderr := writerOr(opts.Stdout), writerOr(opts.Stderr)
@@ -204,6 +217,11 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 		// A supervisor that cannot publish its own record does not serve untracked.
 		return fmt.Errorf("model-gateway: shim supervisor could not publish its pid record: %w", err)
 	}
+	// The proxy is configured before anything is exposed; a configuration it refuses is a startup failure after the
+	// guardian record was committed, which the deferred retirement removes.
+	if err := s.configureProxy(opts); err != nil {
+		return err
+	}
 	// The empty restart slot and the first launch's ticket exist before the supervisor is exposed to anything that could
 	// accept a restart, so that a restart accepted from then on supersedes that ticket instead of being overwritten by
 	// it. No lock is held while the readiness hook runs.
@@ -253,6 +271,9 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 	}
 	// The first launch runs as one of the supervisor's tasks, so that a stop is acted on while it is under way.
 	s.tasks.Go(func() { s.startWorkerTicket(first) })
+	// The proxy's recovery starts only once the supervisor is ready and its first worker is scheduled, on the same
+	// cadence as the guardian's reconciliation but on its own context and barrier.
+	s.startProxyTicks(recovery)
 
 	var sel selection
 	for waiting := true; waiting; {
@@ -294,9 +315,11 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 // nothing. The listener's result is received exactly once, by the wait or here after the teardown, and a failure in it
 // that lost is printed once. A winning control stop's answer is awaited, without a timer of Run's own, before the
 // listener is torn down; the teardown waits for the serving loop, which waits for its request handlers. Only the
-// winner's error is returned. The stop records finishStop writes and the lines conclude prints itself are Run's own
-// and pass no write gate. The gate is closed once wait returned, unless the stop's release at its exit deadline closed
-// it already; from that deadline on it refuses by its own clock check either way.
+// winner's error is returned, or, after an orderly winner, the proxy stop's failure when it could not be completed;
+// after any other winner that failure is printed once instead, and the winner's error is returned. The stop records
+// finishStop writes and the lines conclude prints itself are Run's own and pass no write gate. The gate is closed once
+// wait returned, unless the stop's release at its exit deadline closed it already; from that deadline on it refuses by
+// its own clock check either way.
 func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) error {
 	d, won := s.claimShutdown(sel)
 	switch {
@@ -352,6 +375,12 @@ func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) er
 		s.mu.Unlock()
 		s.runLogf("%s", fatalLine(err))
 	default:
+	}
+	if f := d.proxyFailure; f != nil {
+		if d.err == nil {
+			return f
+		}
+		s.runLogf("%s", fatalLine(f))
 	}
 	return d.err
 }
@@ -796,17 +825,96 @@ func newGeneration() string {
 
 // configureProxy validates configuration and registers an idle nonzero-port monitor before exposure.
 //
-// It is to validate the proxy port, refuse an unsupported managed configuration before any spawn and register the
-// monitor of a nonzero port. Nothing calls it yet; until then it registers nothing and returns nil.
-func (s *shim) configureProxy(opts Options) error { return nil }
+// The proxy port is validated in every mode; an invalid one is refused with exactly the message of ProxyPort. A port
+// of zero registers nothing: no owner, no monitor, no tick and no proxy stop. A nonzero port gets one owner and its
+// monitor, built from the owner's collaborators. A managed owner, outside shadow mode, is refused before any start
+// when this system cannot own a proxy child or when opts carries ProxyPathsErr; shadow mode ignores both, and its
+// monitor only probes. The tick caller's context, its cancellation and its completion barrier are registered with the
+// monitor, idle, before anything is exposed; nothing runs until startProxyTicks.
+func (s *shim) configureProxy(opts Options) error {
+	port, err := ProxyPort(s.env.lookup)
+	if err != nil {
+		return err
+	}
+	if port == 0 {
+		return nil
+	}
+	p := newProxyOwner(s, port, opts)
+	if p.managed {
+		if err := proxyProcessSupported(); err != nil {
+			p.cancelEffects()
+			return fmt.Errorf("model-gateway: proxy recovery cannot own a proxy process on this system: %w", err)
+		}
+		if opts.ProxyPathsErr != nil {
+			p.cancelEffects()
+			return fmt.Errorf("model-gateway: proxy recovery could not resolve the plugin paths that identify this installation: %w", opts.ProxyPathsErr)
+		}
+	}
+	m, err := proxyrecovery.New(p.options())
+	if err != nil {
+		p.cancelEffects()
+		return fmt.Errorf("model-gateway: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(s.lifetime))
+	s.mu.Lock()
+	s.proxy, s.proxyMonitor = p, m
+	s.proxyTickCtx, s.proxyTickCancel, s.proxyTickDone = ctx, cancel, make(chan struct{})
+	s.mu.Unlock()
+	return nil
+}
 
 // startProxyTicks elects the tick barrier's closer and launches the caller only if startup still owns it.
 //
-// It is to start the recovery ticks of a registered monitor once the supervisor is ready. Nothing calls it yet;
-// until then it does nothing.
-func (s *shim) startProxyTicks(interval time.Duration) {}
+// Under mu exactly one side closes the barrier: a stop that won first claimed it and closed it with no caller
+// launched, and then this does nothing. Otherwise startup claims it here and launches the one caller, counted as an
+// effect root of the owner until it physically returns, the reference taken in the same section; the caller alone
+// closes the barrier, after its reference was released. A supervisor already stopped, or an owner whose roots are
+// sealed, launches nothing, and the barrier is closed here. Without a monitor it does nothing.
+func (s *shim) startProxyTicks(interval time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proxyMonitor == nil || s.proxyTickClaimed {
+		return
+	}
+	s.proxyTickClaimed = true
+	done := s.proxyTickDone
+	if s.stopped {
+		close(done)
+		return
+	}
+	work, ok := s.proxy.rootWork()
+	if !ok {
+		close(done)
+		return
+	}
+	ctx := s.proxyTickCtx
+	go func() {
+		defer close(done)
+		defer work.finish()
+		s.runProxyTicks(ctx, interval)
+	}()
+}
 
 // runProxyTicks recovers immediately and on interval ticks until the registered caller context ends.
 //
-// It is to run the monitor's recovery at once and then at interval. Nothing calls it yet; until then it does nothing.
-func (s *shim) runProxyTicks(ctx context.Context, interval time.Duration) {}
+// Each tick waits for the monitor's recovery on ctx; when ctx ends the wait ends, which is not the end of the
+// monitor's work. A recovery that returns an error while ctx is live is printed as one line,
+// `<ISO time> model-gateway: proxy recovery failed: <message>`, admitted as the owner's warning (warnLine); an error the
+// end of ctx caused prints nothing.
+func (s *shim) runProxyTicks(ctx context.Context, interval time.Duration) {
+	s.mu.Lock()
+	p, m := s.proxy, s.proxyMonitor
+	s.mu.Unlock()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if _, err := m.Recover(ctx); err != nil && ctx.Err() == nil {
+			p.warnLine(nil, isoNow()+" model-gateway: proxy recovery failed: "+strings.ReplaceAll(err.Error(), "\n", "; ")+"\n")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
