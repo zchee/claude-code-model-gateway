@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -310,8 +312,8 @@ func (w *startRecTWorld) liveProc(rec procinfo.Record, onPort bool) *cmdStopTPro
 		port: port,
 	}
 	w.host.add(p)
-	if onPort {
-		w.host.hold(w.port, procinfo.Listener{
+	if onPort && port != 0 {
+		w.host.hold(port, procinfo.Listener{
 			State: procinfo.ListenerIdentified,
 			PID:   rec.PID,
 		})
@@ -751,7 +753,7 @@ func TestStartLaunchesAndWaits(t *testing.T) {
 					t.Errorf("Outcome mismatch (-want +got):\n%s", diff)
 				}
 				for _, sub := range []string{"logs", "bin"} {
-					if _, statErr := os.Stat(filepath.Join(w.state, sub)); !os.IsNotExist(statErr) {
+					if _, statErr := os.Stat(filepath.Join(w.state, sub)); !errors.Is(statErr, fs.ErrNotExist) {
 						t.Errorf("refused start should not create %s", sub)
 					}
 				}
@@ -1089,7 +1091,7 @@ func TestReplaceStopsStaleSupervisor(t *testing.T) {
 				w.publish("shim", w.recordFor("shim", startRecTShimPID, startRecTTokenB, startRecTGenA))
 				w.liveProc(w.recordFor("shim", startRecTShimPID, startRecTTokenB, startRecTGenA), false)
 				w.publish("proxy", w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA))
-				w.liveProc(w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA), false)
+				w.liveProc(w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA), true)
 
 				w.host.onSignal = func(pid int, sig os.Signal) {
 					if pid == startRecTGuardianPID && sig == syscall.SIGTERM {
@@ -1287,7 +1289,7 @@ func TestReplaceStopsStaleSupervisor(t *testing.T) {
 				w.publish("shim", w.recordFor("shim", startRecTShimPID, startRecTTokenB, startRecTGenA))
 				w.liveProc(w.recordFor("shim", startRecTShimPID, startRecTTokenB, startRecTGenA), false)
 				w.publish("proxy", w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA))
-				w.liveProc(w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA), false)
+				w.liveProc(w.recordFor("proxy", startRecTProxyPID, startRecTTokenC, startRecTGenA), true)
 
 				newGuardian := w.recordFor("guardian", startRecTReplacePID, startRecTTokenC, startRecTGenB)
 				// Publish a new guardian during shim stop without blocking on records.lock inside Stop("shim");
@@ -1473,7 +1475,7 @@ func TestStartRecoverOwnershipMatrix(t *testing.T) {
 				if !strings.Contains(w.errBuf.String(), wantWarn) {
 					t.Errorf("Error = %q, want retirement notice %q", w.errBuf.String(), wantWarn)
 				}
-				if _, readErr := (ownership.Store{Root: w.state}).Read("guardian"); !os.IsNotExist(readErr) {
+				if _, readErr := (ownership.Store{Root: w.state}).Read("guardian"); !errors.Is(readErr, fs.ErrNotExist) {
 					t.Errorf("stale gone guardian record remained after retirement (err=%v)", readErr)
 				}
 				if len(w.host.delivered()) != 0 {
