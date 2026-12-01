@@ -335,11 +335,16 @@ func (g Gateway) retireGone(ctx context.Context, s recordedStop, name string, ex
 // requested journals the controller's intent to ask for the stop of exp, the process of the record name. It records
 // the intent, not a delivery: the stop may still decide not to signal.
 func (g Gateway) requested(name string, exp procinfo.Record) {
+	g.requestedFor("stop", name, exp)
+}
+
+// requestedFor journals the controller's intent for op to ask for the stop of exp under record name.
+func (g Gateway) requestedFor(op, name string, exp procinfo.Record) {
 	component := name
 	if name == guardianRecord {
 		component = "supervisor"
 	}
-	lifecycle.Files{StateDir: g.StateDir}.Record("stop-"+component+"-stop-requested", map[string]any{
+	lifecycle.Files{StateDir: g.StateDir}.Record(op+"-"+component+"-stop-requested", map[string]any{
 		"component": "controller",
 		"pid":       os.Getpid(),
 		"child":     map[string]any{"component": component, "pid": exp.PID},

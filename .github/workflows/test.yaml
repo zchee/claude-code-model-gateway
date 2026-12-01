@@ -100,6 +100,11 @@ jobs:
         # Both run only on an attested runner.
         if: ${{ !cancelled() && steps.attest.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         run: |
+          # Disposable hosted Linux runners enforce AppArmor user-namespace
+          # restriction; relax it for the process suite's isolated netns test.
+          if [ "$RUNNER_OS" = Linux ] && [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           evidence="$RUNNER_TEMP/go-test-process.jsonl"
           rc=
           ./hack/go-test-evidence process "$TEST_EVIDENCE_RUN_ID" "$evidence" || rc=$?

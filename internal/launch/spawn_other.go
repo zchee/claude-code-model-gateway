@@ -16,8 +16,20 @@
 
 package launch
 
+import "errors"
+
+type unsupportedLaunchError struct{}
+
+func (unsupportedLaunchError) Error() string {
+	return "detached launch is not supported on Windows yet"
+}
+
+func (unsupportedLaunchError) Unwrap() error {
+	return errors.ErrUnsupported
+}
+
 // SpawnDetached starts exe with the single argument serve-shim in a new session, with standard input from the null
 // device and both outputs appended to logPath, and returns its process number without waiting for it.
 func SpawnDetached(exe string, env []string, logPath string) (int, error) {
-	panic("not implemented")
+	return 0, unsupportedLaunchError{}
 }

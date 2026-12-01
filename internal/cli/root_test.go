@@ -46,9 +46,7 @@ func TestRunStubs(t *testing.T) {
 	tests := map[string]struct{ command string }{
 		"error: setup":          {command: "setup"},
 		"error: login":          {command: "login"},
-		"error: start":          {command: "start"},
 		"error: ensure":         {command: "ensure"},
-		"error: recover":        {command: "recover"},
 		"error: readiness-gate": {command: "readiness-gate"},
 		"error: status":         {command: "status"},
 		"error: models":         {command: "models"},

@@ -17,6 +17,8 @@ package ownership_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -198,6 +200,13 @@ func TestNodeGatewayComparedRoot(t *testing.T) {
 			"error: another marketplace's candidate root spelled the same way stays another install": {
 				script: unclean(n.otherMarket), want: nodeReading{n.otherMarket, n.current, false},
 			},
+			"success: an older sibling spelled with forward slashes matches the current install": {
+				script: strings.ReplaceAll(n.older, `\`, "/") + "/bin/model-gateway.js",
+				want:   nodeReading{n.older, n.current, true},
+			},
+		}
+		if runtime.GOOS == "windows" && !strings.Contains(n.current, `\`) {
+			t.Fatalf("expected backslash install path on Windows, got %q", n.current)
 		}
 		for name, tt := range tests {
 			t.Run(name, func(t *testing.T) {

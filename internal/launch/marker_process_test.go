@@ -61,6 +61,7 @@ func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
 		markTAdmissionHelper: markTAdmit,
 		stopRespawnTHelper:   stopRespawnTRunHelper,
+		startRecTSweepHelper: startRecTRunSweepWorker,
 	})
 }
 

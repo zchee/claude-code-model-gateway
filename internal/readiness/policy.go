@@ -15,15 +15,80 @@
 // Package readiness decides whether recovery applies to the effective Claude settings.
 package readiness
 
-import "github.com/zchee/claude-code-model-gateway/internal/config"
+import (
+	json "encoding/json/v2"
+	"os"
+	"path/filepath"
+
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+)
 
 // compatBaseURL is the remote-control compatibility endpoint (lib/runtime.js:44,50).
 const compatBaseURL = "http://api.anthropic.com"
+
+// PluginID is the Go plugin identifier consulted in Claude settings for recovery enablement.
+const PluginID = "model-gateway@claude-code-model-gateway"
 
 // Settings contains the settings members consulted by the recovery policy. Non-boolean plugin entries do not participate.
 type Settings struct {
 	BaseURL        *string
 	EnabledPlugins map[string]any
+}
+
+// PluginEnabled returns the first boolean entry for pluginID across settings, skipping non-boolean values.
+func PluginEnabled(settings []Settings, pluginID string) (enabled, ok bool) {
+	return pluginEnabled(settings, pluginID)
+}
+
+// ReadSettings reads the three Claude settings locations in precedence order (project local, project shared, user) into
+// Settings values; missing, unreadable, or malformed files yield an empty Settings entry, and an empty cwd or home
+// skips those locations.
+func ReadSettings(cwd, home string) []Settings {
+	var paths []string
+	if cwd != "" {
+		paths = append(paths,
+			filepath.Join(cwd, ".claude", "settings.local.json"),
+			filepath.Join(cwd, ".claude", "settings.json"),
+		)
+	}
+	if home != "" {
+		paths = append(paths, filepath.Join(home, ".claude", "settings.json"))
+	}
+	out := make([]Settings, 0, len(paths))
+	for _, path := range paths {
+		out = append(out, readSettingsFile(path))
+	}
+	return out
+}
+
+func readSettingsFile(path string) Settings {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Settings{}
+	}
+	wire, err := jsonx.DecodeWire(data)
+	if err != nil || wire.Kind != '{' {
+		return Settings{}
+	}
+	encoded, err := jsonx.EncodeWire(wire)
+	if err != nil {
+		return Settings{}
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(encoded, &doc); err != nil {
+		return Settings{}
+	}
+	var out Settings
+	if env, ok := doc["env"].(map[string]any); ok {
+		if baseURL, ok := env["ANTHROPIC_BASE_URL"].(string); ok {
+			out.BaseURL = &baseURL
+		}
+	}
+	if plugins, ok := doc["enabledPlugins"].(map[string]any); ok {
+		out.EnabledPlugins = plugins
+	}
+	return out
 }
 
 // Policy returns unwired, disabled, legacy or recover using settings in decreasing precedence order.

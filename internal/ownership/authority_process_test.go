@@ -585,6 +585,19 @@ func pairFixTEnvironmentChange(before, after []string) string {
 	return fmt.Sprintf("added %q, removed %q, changed %q (values withheld)", added, removed, changed)
 }
 
+func pairFixTIsDescendantOf(table map[int]procinfo.Identity, pid, ancestor int) bool {
+	seen := map[int]bool{}
+	for cur := pid; cur != ancestor; {
+		row, ok := table[cur]
+		if !ok || seen[cur] || row.ParentPID <= 0 {
+			return false
+		}
+		seen[cur] = true
+		cur = row.ParentPID
+	}
+	return true
+}
+
 // checkProbeEvidence decides, under whatever terminal width and locale the caller set, that the native probe
 // returns complete command lines, start times, parents and table rows, and that ownership follows the records and
 // the Node install roots.
@@ -730,15 +743,11 @@ func checkProbeEvidence(t *testing.T, ctx context.Context, f probeFixtures) {
 		},
 		"success: each fixture descends from this test process in the table": func(t *testing.T) {
 			for name, c := range children {
-				seen := map[int]bool{}
-				for pid := c.pid; pid != os.Getpid(); {
-					row, ok := table[pid]
-					if !ok || seen[pid] || row.ParentPID <= 0 {
-						t.Errorf("%s fixture's ancestry breaks at %d before reaching this test process", name, pid)
-						break
-					}
-					seen[pid] = true
-					pid = row.ParentPID
+				if !pairFixTIsDescendantOf(table, c.pid, os.Getpid()) {
+					t.Errorf("%s fixture pid %d does not descend from test process %d in process table", name, c.pid, os.Getpid())
+				}
+				if pairFixTIsDescendantOf(table, os.Getpid(), c.pid) {
+					t.Errorf("test process %d unexpectedly descended from %s fixture %d", os.Getpid(), name, c.pid)
 				}
 			}
 		},
@@ -909,4 +918,229 @@ func TestProbeEvidenceUnderLocale(t *testing.T) {
 	if err := live.Err(); err != nil {
 		t.Errorf("the live checks did not finish within their budget: %v", err)
 	}
+}
+
+func startProxyCopyChild(t *testing.T, home string, env gatewaytest.Environment, launchPath string) *child {
+	t.Helper()
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportR, reportW, err := os.Pipe()
+	if err != nil {
+		_ = errors.Join(stdinR.Close(), stdinW.Close())
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(home, "proxy-cwd")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		_ = errors.Join(stdinR.Close(), stdinW.Close(), reportR.Close(), reportW.Close())
+		t.Fatal(err)
+	}
+	cwdFile, err := os.Open(workDir)
+	if err != nil {
+		_ = errors.Join(stdinR.Close(), stdinW.Close(), reportR.Close(), reportW.Close())
+		t.Fatal(err)
+	}
+
+	c := &child{
+		output:  new(lockedBuffer),
+		argv:    []string{launchPath, "-test.run=^TestGatewayFixtureHelper$", "--", "gatewaytest-helper-hold"},
+		stdin:   stdinW,
+		report:  reportR,
+		reports: bufio.NewReader(reportR),
+	}
+	out := &startedWriter{out: c.output, started: make(chan struct{})}
+	cmd := &exec.Cmd{
+		Path:       launchPath,
+		Args:       slices.Clone(c.argv),
+		Dir:        home,
+		WaitDelay:  5 * time.Second,
+		Stdin:      stdinR,
+		Stdout:     out,
+		Stderr:     out,
+		ExtraFiles: []*os.File{cwdFile, reportW},
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := env.RunFixtureWithin(cmd, fixtureLifetime)
+		_ = errors.Join(cwdFile.Close(), reportW.Close())
+		done <- err
+	}()
+	c.join = sync.OnceValue(func() error { return <-done })
+	t.Cleanup(func() {
+		_ = stdinW.Close()
+		_ = c.join()
+		_ = stdinR.Close()
+		_ = reportR.Close()
+	})
+	line, err := c.next(fixtureLifetime)
+	if err != nil {
+		_ = stdinW.Close()
+		t.Fatalf("proxy fixture child (%s) did not report: %v; run=%v; output=%s", launchPath, err, c.join(), c.output)
+	}
+	select {
+	case <-out.started:
+		c.process = cmd.Process
+	case <-time.After(fixtureLifetime):
+		t.Fatal("the runner did not start copying proxy fixture output")
+	}
+	fields := strings.Fields(line)
+	if len(fields) != 2 {
+		t.Fatalf("proxy fixture reported %q", line)
+	}
+	pid, perr := strconv.Atoi(fields[0])
+	port, qerr := strconv.ParseUint(fields[1], 10, 16)
+	if perr != nil || qerr != nil || pid != c.process.Pid || port == 0 {
+		t.Fatalf("proxy fixture reported %q for pid %d", line, c.process.Pid)
+	}
+	c.pid, c.port = pid, uint16(port)
+	return c
+}
+
+func copyTestExecutable(t *testing.T, dstPath string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		_ = src.Close()
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	if err := errors.Join(copyErr, dst.Close(), src.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestProxyBinaryPhysicalExecutableIdentity verifies that a proxy child launched through an alternate dot-dot
+// spelling or symlink resolves to its physical executable identity for ownership proof, while a distinct inode fails.
+func TestProxyBinaryPhysicalExecutableIdentity(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := gatewaytest.NewEnv(home, nil, nil, nil)
+	proxyBinary := filepath.Join(home, "bin", "claude-code-proxy")
+	copyTestExecutable(t, proxyBinary)
+	decoyBinary := filepath.Join(home, "decoy", "claude-code-proxy")
+	copyTestExecutable(t, decoyBinary)
+
+	linkedDir := filepath.Join(home, "linked")
+	if err := os.MkdirAll(linkedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkedProxy := filepath.Join(linkedDir, "claude-code-proxy")
+	if err := os.Symlink(proxyBinary, linkedProxy); err != nil {
+		t.Fatal(err)
+	}
+	altProxy := filepath.Join(home, "bin", "..", "bin", "claude-code-proxy")
+
+	var st unix.Stat_t
+	if err := unix.Stat(proxyBinary, &st); err != nil {
+		t.Fatal(err)
+	}
+	physicalImg := procinfo.Image{Path: proxyBinary, Device: uint64(st.Dev), Inode: st.Ino}
+
+	ctx, cancel := context.WithTimeout(t.Context(), probeBudget)
+	defer cancel()
+
+	p := probe()
+	for name, launchPath := range map[string]string{
+		"success: alternate dot-dot proxy path resolves physical image": altProxy,
+		"success: symlinked proxy path resolves physical image":         linkedProxy,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := startProxyCopyChild(t, home, env, launchPath)
+			id, err := p.Identity(ctx, c.pid)
+			if err != nil {
+				t.Fatalf("Identity(%d): %v", c.pid, err)
+			}
+			if id.Image.Device != physicalImg.Device || id.Image.Inode != physicalImg.Inode {
+				t.Errorf("live image (%d,%d) != physical (%d,%d)", id.Image.Device, id.Image.Inode, physicalImg.Device, physicalImg.Inode)
+			}
+			root := stateRoot(t)
+			rec := procinfo.Record{
+				PID:        c.pid,
+				Role:       roleProxy,
+				Port:       c.port,
+				StateRoot:  root,
+				Generation: "gen-1",
+				Version:    "1.0.0",
+				StartedAt:  procinfo.LegacyStart(id.Birth),
+				StartToken: id.StartToken,
+				Command:    strings.Join(id.Argv, " "),
+				Image:      physicalImg,
+			}
+			seed(t, root, "proxy", rec)
+			sig := &signals{t: t, children: []*child{c}}
+			auth := ownership.Authority{
+				Records:   ownership.Store{Root: root},
+				Processes: p,
+				Signal:    sig.deliver,
+				Wait:      timerWait,
+				Legacy:    ownership.NodeGateway(fixtureThisInstall, nil),
+			}
+			got, err := auth.Resolve(ctx, "proxy", c.port)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if got.Class != ownership.Ours || got.PID != c.pid {
+				t.Errorf("Resolve = (%v, %d, %q); want (Ours, %d)", got.Class, got.PID, got.Reason, c.pid)
+			}
+			if n := len(sig.record()); n != 0 {
+				t.Errorf("resolving sent %d signals", n)
+			}
+		})
+	}
+
+	t.Run("error: distinct-inode proxy copy is rejected against physical record", func(t *testing.T) {
+		c := startProxyCopyChild(t, home, env, decoyBinary)
+		id, err := p.Identity(ctx, c.pid)
+		if err != nil {
+			t.Fatalf("Identity(%d): %v", c.pid, err)
+		}
+		if id.Image.Device == physicalImg.Device && id.Image.Inode == physicalImg.Inode {
+			t.Errorf("decoy image (%d,%d) unexpectedly matched physical (%d,%d)", id.Image.Device, id.Image.Inode, physicalImg.Device, physicalImg.Inode)
+		}
+		root := stateRoot(t)
+		rec := procinfo.Record{
+			PID:        c.pid,
+			Role:       roleProxy,
+			Port:       c.port,
+			StateRoot:  root,
+			Generation: "gen-1",
+			Version:    "1.0.0",
+			StartedAt:  procinfo.LegacyStart(id.Birth),
+			StartToken: id.StartToken,
+			Command:    strings.Join(id.Argv, " "),
+			Image:      physicalImg,
+		}
+		seed(t, root, "proxy", rec)
+		sig := &signals{t: t, children: []*child{c}}
+		auth := ownership.Authority{
+			Records:   ownership.Store{Root: root},
+			Processes: p,
+			Signal:    sig.deliver,
+			Wait:      timerWait,
+		}
+		got, err := auth.Resolve(ctx, "proxy", c.port)
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if id.Image.DirectFromExecutable && got.Class != ownership.Unknown {
+			t.Errorf("Resolve = (%v, %d); want Unknown for distinct-inode direct executable", got.Class, got.PID)
+		}
+		if !id.Image.DirectFromExecutable && got.Class != ownership.Ours {
+			t.Errorf("Resolve = (%v, %d, %q); want Ours when executable evidence is correlated", got.Class, got.PID, got.Reason)
+		}
+	})
 }

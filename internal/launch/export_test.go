@@ -17,6 +17,9 @@ package launch
 // PublishUnderFence exposes the stop marker's fenced publication to the external tests of this package.
 var PublishUnderFence = publishUnderFence
 
+// ResumeStart exposes the resumed-start fence sequence to the external tests of this package.
+var ResumeStart = Gateway.resumeStart
+
 // RecordedStop exposes the common recorded-stop helper to the external tests of this package.
 type RecordedStop = recordedStop
 

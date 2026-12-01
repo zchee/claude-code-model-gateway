@@ -233,7 +233,7 @@ func newProxyOwner(s *shim, port uint16, opts Options) *proxyOwner {
 	close(p.idle)
 	p.effects, p.cancelEffects = context.WithCancel(context.WithoutCancel(s.lifetime))
 	p.store = ownership.Store{Root: s.state, AdmitMutation: p.admitMutation}
-	p.authority = ownership.Authority{Records: p.store, Legacy: ownership.NodeGateway(opts.PluginRoot, opts.RegistryDirs)}
+	p.authority = ownership.Authority{Records: p.store, Processes: p.probe, Probe: &p.probe, Legacy: ownership.NodeGateway(opts.PluginRoot, opts.RegistryDirs)}
 	return p
 }
 
@@ -243,7 +243,13 @@ func (p *proxyOwner) options() proxyrecovery.Options {
 		Managed: p.managed, Port: p.port, Now: time.Now, Probe: proxyrecovery.ModelsProbe(p.port),
 		Listening: p.listening, BinaryExists: p.binaryExists, Resolve: p.resolve, Start: p.start,
 		StopOwned: p.stopOwned, Recorded: p.recorded, WaitRelease: p.waitRelease, Record: p.record,
+		Log: p.logRecovery,
 	}
+}
+
+// logRecovery writes one timestamped proxy recovery diagnostic on stderr through warnLine.
+func (p *proxyOwner) logRecovery(msg string) {
+	p.warnLine(nil, isoNow()+" "+msg+"\n")
 }
 
 const (

@@ -123,17 +123,19 @@ func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duratio
 	if prepared {
 		cmd.Err = nil
 	}
-	if err := cmd.Start(); err != nil {
+	res := runCommandWithProcessGroup(ctx, cmd)
+	if !res.started {
 		if prepared {
 			cmd.Err = ErrFixtureNotValidated
 		}
-		return err
+		return res.err
 	}
-	process := cmd.Process
-	stop := context.AfterFunc(ctx, func() { _ = process.Kill() })
-	err := cmd.Wait()
-	if !stop() {
-		return errors.Join(ctx.Err(), err)
+	err := res.err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = errors.Join(ctxErr, err)
+	}
+	if res.canceledByCmd && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		err = errors.Join(context.Canceled, err)
 	}
 	return err
 }

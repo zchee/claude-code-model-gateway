@@ -80,7 +80,14 @@ func TestRecordValidation(t *testing.T) {
 		start   string
 		unclean bool
 		want    error
-	}{"error: unclean root": {unclean: true, want: ErrStateRoot}, "error: weekday disagrees": {start: "Sun Feb  3 22:15:09 2001", want: ErrStartedAt}, "error: unpadded day": {start: "Sat Feb 3 22:15:09 2001", want: ErrStartedAt}, "error: malformed start": {start: "unknown", want: ErrStartedAt}}
+	}{
+		"error: unclean root":            {unclean: true, want: ErrStateRoot},
+		"error: weekday disagrees":       {start: "Sun Feb  3 22:15:09 2001", want: ErrStartedAt},
+		"error: unpadded day":            {start: "Sat Feb 3 22:15:09 2001", want: ErrStartedAt},
+		"error: French weekday lstart":   {start: "Mer Sep  9 23:24:12 2026", want: ErrStartedAt},
+		"error: French localized lstart": {start: "mer.  9 sept. 23:24:12 2026", want: ErrStartedAt},
+		"error: malformed start":         {start: "unknown", want: ErrStartedAt},
+	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

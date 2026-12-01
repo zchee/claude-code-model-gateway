@@ -63,7 +63,25 @@ type Gateway struct {
 
 // Start runs one start under the lifecycle lock, which it takes, or joins when ctx already holds it.
 func (g Gateway) Start(ctx context.Context, req StartRequest) (Outcome, error) {
-	panic("not implemented")
+	var outcome Outcome
+	err := g.Lock.With(ctx, func(ctx context.Context) error {
+		var err error
+		outcome, err = g.start(ctx, req)
+		return err
+	})
+	return outcome, err
+}
+
+// resumeStart runs the resumed-start fence sequence: acquiring the fence before spawning, keeping the stop marker on
+// any failure, removing the marker before releasing the fence once on success, and reporting release errors.
+func (g Gateway) resumeStart(
+	ctx context.Context,
+	acquire func(context.Context) (release func() error, err error),
+	exe string,
+	env []string,
+	logPath string,
+) (int, error) {
+	return g.resumeStartWithFence(ctx, acquire, exe, env, logPath)
 }
 
 // Stop records the intentional stop and then stops the supervisor, any remaining recorded worker and the proxy, in

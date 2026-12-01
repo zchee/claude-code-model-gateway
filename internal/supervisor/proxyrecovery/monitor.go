@@ -119,6 +119,8 @@ type Options struct {
 	WaitRelease func(context.Context) bool
 	// Record journals one lifecycle event with its fields.
 	Record func(string, map[string]any)
+	// Log writes one diagnostic line when configured. A nil Log writes nothing.
+	Log func(string)
 }
 
 const (
@@ -519,12 +521,22 @@ func (m *Monitor) journal(name string, fields map[string]any) bool {
 	return true
 }
 
-// reset starts the retry schedule again after an answer.
-func (m *Monitor) reset() {
+// logf formats and writes one diagnostic line when Log is configured and Stop has not been called.
+func (m *Monitor) logf(format string, args ...any) {
+	if m.o.Log == nil || !m.admit() {
+		return
+	}
+	m.o.Log(fmt.Sprintf(format, args...))
+}
+
+// reset starts the retry schedule again after an answer and reports whether an attempt had been made since the last one.
+func (m *Monitor) reset() bool {
 	m.mu.Lock()
+	wasDown := m.attempt > 0
 	m.attempt = 0
 	m.retryAt = time.Time{}
 	m.mu.Unlock()
+	return wasDown
 }
 
 // finish journals the outcome of an attempt and returns it, unless Stop arrived first.
@@ -542,8 +554,8 @@ func (m *Monitor) tick(ctx context.Context) Result {
 		return stoppedResult
 	}
 	if m.o.Probe(ctx) {
-		if m.o.Managed {
-			m.reset()
+		if m.o.Managed && m.reset() {
+			m.logf("model-gateway: proxy recovered and /v1/models is ready")
 		}
 		return Result{State: Healthy}
 	}
@@ -578,7 +590,9 @@ func (m *Monitor) tick(ctx context.Context) Result {
 			return stoppedResult
 		}
 		if m.o.Probe(ctx) {
-			m.reset()
+			if m.reset() {
+				m.logf("model-gateway: proxy recovered and /v1/models is ready")
+			}
 			return Result{State: Healthy}
 		}
 	}
@@ -597,6 +611,7 @@ func (m *Monitor) tick(ctx context.Context) Result {
 	if !m.journal("proxy-recovery-started", map[string]any{"outcome": fmt.Sprintf("attempt-%d", n)}) {
 		return stoppedResult
 	}
+	m.logf("model-gateway: proxy /v1/models unavailable; restart attempt %d", n)
 
 	if !m.admit() {
 		return stoppedResult
@@ -824,8 +839,16 @@ func (m *Monitor) start(ctx context.Context, retryAt time.Time) Result {
 		return stoppedResult
 	}
 	if m.o.Probe(ctx) {
-		m.reset()
-		return m.finish(Result{State: Recovered, PID: pid})
+		_ = m.reset()
+		res := m.finish(Result{State: Recovered, PID: pid})
+		if res.State == Recovered {
+			m.logf("model-gateway: proxy recovered and /v1/models is ready")
+		}
+		return res
 	}
-	return m.finish(Result{State: Starting, PID: pid, RetryAt: retryAt})
+	res := m.finish(Result{State: Starting, PID: pid, RetryAt: retryAt})
+	if res.State == Starting {
+		m.logf("model-gateway: proxy restart started; /v1/models is not ready yet")
+	}
+	return res
 }

@@ -66,10 +66,12 @@ var isolatedRowAllowlist = []string{
 }
 
 type isolatedRowDispatch struct {
-	Test   string `json:"test"`
-	RowHex string `json:"row_hex"`
-	Done   string `json:"done"`
-	Token  string `json:"token"`
+	Test           string `json:"test"`
+	RowHex         string `json:"row_hex"`
+	Done           string `json:"done"`
+	Token          string `json:"token"`
+	NetNS          bool   `json:"netns,omitempty"`
+	ParentNetNSIno uint64 `json:"parent_netns_ino,omitempty"`
 }
 
 var (
@@ -80,6 +82,15 @@ var (
 
 // RunIsolatedRows runs each named row in a separate invocation of the current top-level test and requires the selected row to finish and pass.
 func RunIsolatedRows(t *testing.T, rows []string, run func(t *testing.T, row string)) {
+	runIsolatedRowsWith(t, rows, false, run)
+}
+
+// RunIsolatedNetNSRows runs each named row in a separate invocation inside an isolated Linux network namespace and requires the selected row to finish and pass.
+func RunIsolatedNetNSRows(t *testing.T, rows []string, run func(t *testing.T, row string)) {
+	runIsolatedRowsWith(t, rows, true, run)
+}
+
+func runIsolatedRowsWith(t *testing.T, rows []string, netns bool, run func(t *testing.T, row string)) {
 	if t == nil {
 		panic("gatewaytest.RunIsolatedRows: nil *testing.T")
 	}
@@ -132,7 +143,7 @@ func RunIsolatedRows(t *testing.T, rows []string, run func(t *testing.T, row str
 		return
 	}
 
-	runIsolatedRowsParent(t, topTest, rows)
+	runIsolatedRowsParent(t, topTest, rows, netns)
 }
 
 func runIsolatedRowChild(t *testing.T, topTest string, known map[string]struct{}, raw string, run func(t *testing.T, row string)) {
@@ -158,6 +169,12 @@ func runIsolatedRowChild(t *testing.T, topTest string, known map[string]struct{}
 	}
 	if d.Done == "" || !filepath.IsAbs(d.Done) || filepath.Clean(d.Done) != d.Done || d.Token == "" {
 		t.Fatal("gatewaytest.RunIsolatedRows: malformed completion target in selector")
+	}
+	if d.NetNS {
+		if err := enterIsolatedNetNS(d.ParentNetNSIno); err != nil {
+			t.Errorf("isolated row %q: enter network namespace: %v", row, err)
+			return
+		}
 	}
 
 	watchdog := time.AfterFunc(isolatedRowWatchdog, func() {
@@ -213,7 +230,7 @@ func runIsolatedRowChild(t *testing.T, topTest string, known map[string]struct{}
 	t.Logf("isolated row completed: %s", row)
 }
 
-func runIsolatedRowsParent(t *testing.T, topTest string, rows []string) {
+func runIsolatedRowsParent(t *testing.T, topTest string, rows []string, netns bool) {
 	t.Helper()
 
 	exe, err := os.Executable()
@@ -245,30 +262,49 @@ func runIsolatedRowsParent(t *testing.T, topTest string, rows []string) {
 		t.Run(row, func(subT *testing.T) {
 			token := rand.Text()
 			donePath := filepath.Join(markerDir, fmt.Sprintf("done-%d-%s", i, token))
-			payload, err := json.Marshal(isolatedRowDispatch{
-				Test:   topTest,
-				RowHex: hex.EncodeToString([]byte(row)),
-				Done:   donePath,
-				Token:  token,
-			})
-			if err != nil {
-				subT.Fatalf("isolated row %q: encode selector: %v", row, err)
-			}
 
 			ctx, cancel := context.WithTimeout(subT.Context(), isolatedRowOuterBound)
 			defer cancel()
 
 			cmd := exec.CommandContext(ctx, exe, args...)
+			var parentNetNSIno uint64
+			if netns {
+				var nsErr error
+				parentNetNSIno, nsErr = configureIsolatedNetNSCmd(cmd)
+				if nsErr != nil {
+					subT.Fatalf("isolated row %q: configure isolated network namespace: %v", row, nsErr)
+				}
+			}
+
+			payload, err := json.Marshal(isolatedRowDispatch{
+				Test:           topTest,
+				RowHex:         hex.EncodeToString([]byte(row)),
+				Done:           donePath,
+				Token:          token,
+				NetNS:          netns,
+				ParentNetNSIno: parentNetNSIno,
+			})
+			if err != nil {
+				subT.Fatalf("isolated row %q: encode selector: %v", row, err)
+			}
+
 			cmd.Env = append(slices.Clone(baseEnv), isolatedRowEnvKey+"="+string(payload))
 			cmd.WaitDelay = isolatedRowWaitDelay
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
 
-			if err := cmd.Start(); err != nil {
-				subT.Errorf("isolated row %q: start subprocess: %v", row, err)
+			res := runCommandWithProcessGroup(ctx, cmd)
+			if !res.started {
+				subT.Errorf("isolated row %q: start subprocess: %v", row, res.err)
 				return
 			}
-			err = cmd.Wait()
+			err = res.err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = errors.Join(ctxErr, err)
+			}
+			if res.canceledByCmd && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				err = errors.Join(context.Canceled, err)
+			}
 			subT.Logf("isolated row %q output:\n%s", row, out.String())
 
 			parentCancelled := subT.Context().Err() != nil

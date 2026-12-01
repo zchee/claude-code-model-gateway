@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -42,6 +43,8 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-code-model-gateway/internal/readiness"
+	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
 )
 
 // Process holds the facts about the running process that the commands may need. A nil function stands for a fact
@@ -205,13 +208,13 @@ func sourceCommands() []sourceCommand {
 		// lib/commands.js:2937-2943.
 		{name: "login", short: "Run the ChatGPT OAuth flow", mode: scanPresence, flags: []string{"--device"}, handle: stubRun},
 		// lib/commands.js:2944-2948.
-		{name: "start", short: "Start the proxy and shim", mode: scanNone, handle: stubRun},
+		{name: "start", short: "Start the proxy and shim", mode: scanNone, handle: startCommand},
 		// lib/commands.js:2951-2960.
 		{name: "stop", short: "Stop the proxy and shim", mode: scanNone, handle: stopCommand},
 		// lib/commands.js:2961-2964.
 		{name: "ensure", short: "Maintain installed wiring and start unless intentionally stopped", mode: scanPresence, flags: []string{"--quiet"}, handle: stubRun},
 		// lib/commands.js:633-638,2949.
-		{name: "recover", short: "Restore readiness without settings, pin, or cache maintenance", mode: scanNone, handle: stubRun},
+		{name: "recover", short: "Restore readiness without settings, pin, or cache maintenance", mode: scanNone, handle: recoverCommand},
 		// bin/model-gateway.js:4-6 and lib/readiness-gate.js:52-63.
 		{name: "readiness-gate", short: "Check readiness for a hook event", hidden: true, mode: scanStdin, handle: stubRun},
 		// lib/commands.js:955-968,3027.
@@ -355,6 +358,59 @@ func serveWorker(call invocation) error {
 	}))
 }
 
+// startCommand starts or replaces the shim supervisor under the lifecycle lock (lib/commands.js:2944-2948).
+func startCommand(call invocation) error {
+	gateway, err := launchGateway(call)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	var outcome launch.Outcome
+	err = gateway.Lock.With(context.Background(), func(ctx context.Context) error {
+		var startErr error
+		outcome, startErr = gateway.Start(ctx, launch.StartRequest{Operation: "start", ResumeIntent: true})
+		return startErr
+	})
+	return reportStartOutcome(call.streams.Error, outcome, err)
+}
+
+// recoverCommand restores a stopped-down or stale supervisor quietly unless recovery is disabled in settings
+// (lib/commands.js:633-638,2949).
+func recoverCommand(call invocation) error {
+	resolver := paths.New(call.lookup, call.home, call.cwd)
+	cwd, err := call.cwd()
+	if err != nil {
+		cwd = ""
+	}
+	home, err := resolver.HomeDir()
+	if err != nil {
+		home = ""
+		if h, homeErr := call.home(); homeErr == nil {
+			home = h
+		}
+	}
+	settings := readiness.ReadSettings(cwd, home)
+	if enabled, ok := readiness.PluginEnabled(settings, readiness.PluginID); ok && !enabled {
+		_, _ = fmt.Fprintf(call.streams.Error, "Model Gateway recovery is explicitly disabled; re-enable %s in enabledPlugins or unwire with env --remove.\n", readiness.PluginID)
+		return nil
+	}
+	gateway, err := launchGateway(call)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	outcome, err := gateway.Start(context.Background(), launch.StartRequest{Operation: "recover", Quiet: true})
+	return reportStartOutcome(call.streams.Error, outcome, err)
+}
+
+func reportStartOutcome(stderr io.Writer, outcome launch.Outcome, err error) error {
+	if err != nil {
+		return reportFatal(stderr, err)
+	}
+	if !outcome.OK {
+		return reportFatal(stderr, errors.New(outcome.Reason))
+	}
+	return nil
+}
+
 // stopCommand records the intentional stop and stops this state root's supervisor, its remaining worker and its
 // proxy (lib/commands.js:2951-2960). A refusal or a stop that did not complete is printed on stderr with one prefix
 // and a final period; a refusal of a holder that may not be stopped has also been printed on stdout. After a proven
@@ -388,45 +444,133 @@ func stopCommand(call invocation) error {
 // is published: the lock's owner record must name this host, since a lock whose host is empty would match another
 // owner's empty host.
 func stopGateway(call invocation) (launch.Gateway, error) {
+	gateway, _, err := newGatewayBase(call)
+	return gateway, err
+}
+
+func launchGateway(call invocation) (launch.Gateway, error) {
+	if call.executable == nil {
+		return launch.Gateway{}, errors.New("could not locate the gateway executable: no executable lookup")
+	}
+	exe, err := call.executable()
+	if err != nil {
+		return launch.Gateway{}, fmt.Errorf("could not locate the gateway executable: %w", err)
+	}
+	if !filepath.IsAbs(exe) {
+		return launch.Gateway{}, fmt.Errorf("the gateway executable %q must be an absolute path", exe)
+	}
+	exe = filepath.Clean(exe)
+	gateway, probe, err := newGatewayBase(call)
+	if err != nil {
+		return launch.Gateway{}, err
+	}
+	var environ []string
+	if call.environ != nil {
+		environ = call.environ()
+	}
+	gateway.ProxyBinary = paths.ProxyBinary(gateway.StateDir)
+	gateway.Executable = exe
+	gateway.StableCommand = exe
+	gateway.Version = version.String()
+	gateway.Environ = environ
+	gateway.DrainTimeoutMS = config.DrainTimeout.Get(call.lookup)
+	gateway.Readiness = launch.Readiness{
+		Files: lifecycle.Files{StateDir: gateway.StateDir},
+		Probe: func(ctx context.Context) bool {
+			h := shimstate.FetchHealth(ctx, gateway.PublicPort)
+			return h != nil && h.OK
+		},
+		Alive: probe.Alive,
+		Now:   time.Now,
+		Wait:  pauseFor,
+	}
+	gateway.Shim = shimstate.Reader{
+		Authority:  gateway.Authority,
+		Processes:  probe,
+		PublicPort: gateway.PublicPort,
+		HealthPort: gateway.PublicPort,
+		Warn:       call.streams.Error,
+	}
+	execs := sweepExecutables(gateway.StateDir, exe)
+	gateway.Sweep = func(ctx context.Context, supervisor ownership.Owner) {
+		launch.OrphanSweeper{
+			StateDir:    gateway.StateDir,
+			Version:     gateway.Version,
+			Executables: execs,
+			Processes:   probe,
+		}.Sweep(ctx, supervisor)
+	}
+	return gateway, nil
+}
+
+func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
 	resolver := paths.New(call.lookup, call.home, call.cwd)
 	state, err := resolver.StateDir()
 	if err != nil {
-		return launch.Gateway{}, fmt.Errorf("could not resolve the gateway state directory: %w", err)
+		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("could not resolve the gateway state directory: %w", err)
 	}
 	if !filepath.IsAbs(state) || filepath.Clean(state) != state {
-		return launch.Gateway{}, fmt.Errorf("the gateway state directory %q must be a clean absolute path", state)
+		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("the gateway state directory %q must be a clean absolute path", state)
 	}
 	port := config.PublicPort.Get(call.lookup)
 	if math.IsNaN(port) || port < 0 || port > math.MaxUint16 || port != math.Trunc(port) {
-		return launch.Gateway{}, errors.New("CODEX_GATEWAY_PORT is not a valid port")
+		return launch.Gateway{}, procinfo.Probe{}, errors.New("CODEX_GATEWAY_PORT is not a valid port")
 	}
 	current, err := installationRoot(call.lookup, resolver)
 	if err != nil {
-		return launch.Gateway{}, err
+		return launch.Gateway{}, procinfo.Probe{}, err
 	}
 	// A relative home gives a relative gateway home, which can name no installation.
 	if !filepath.IsAbs(current) {
-		return launch.Gateway{}, fmt.Errorf("this installation's root %q must be an absolute path", current)
+		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("this installation's root %q must be an absolute path", current)
 	}
 	files, err := resolver.PluginRegistryPaths()
 	if err != nil {
-		return launch.Gateway{}, fmt.Errorf("could not resolve the plugin registries: %w", err)
+		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("could not resolve the plugin registries: %w", err)
 	}
 	host, err := lockHost(os.Hostname)
 	if err != nil {
-		return launch.Gateway{}, err
+		return launch.Gateway{}, procinfo.Probe{}, err
 	}
+	probe := procinfo.New(call.lookup)
 	return launch.Gateway{
 		StateDir:   state,
 		PublicPort: uint16(port),
 		Authority: ownership.Authority{
 			Records:   ownership.Store{Root: state},
-			Processes: procinfo.New(call.lookup),
+			Processes: probe,
+			Probe:     &probe,
 			Legacy:    ownership.NodeGateway(current, install.RegistryDirectories(files)),
 		},
 		Lock: lifecycle.Lock{StateDir: state, PID: os.Getpid(), Host: host},
 		Log:  call.streams.Log, Output: call.streams.Output, Error: call.streams.Error,
-	}, nil
+	}, probe, nil
+}
+
+func sweepExecutables(state, exe string) []string {
+	var execs []string
+	add := func(p string) {
+		if p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p && !slices.Contains(execs, p) {
+			execs = append(execs, p)
+		}
+	}
+	add(exe)
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		add(resolved)
+	}
+	add(filepath.Join(state, "bin", installedName))
+	return execs
+}
+
+func pauseFor(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // lockHost returns the host name that the lifecycle lock's owner record carries. A lookup that fails, or that
