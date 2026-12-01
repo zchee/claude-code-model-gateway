@@ -74,6 +74,8 @@ func privVerTNewGoldenSpecimen(t *testing.T) *privVerTSpecimen {
 	}
 
 	emptyDigest, _ := addBlob([]byte{})
+	stdinBytes := []byte("{}\n")
+	stdinDigest, stdinSize := addBlob(stdinBytes)
 	envBytes := []byte(`[["HOME","/stage/home"]]` + "\n")
 	envDigest, envSize := addBlob(envBytes)
 	healthBytes := []byte(`{"status":"ok","generation":"` + rehEvTGenHostsStart + `"}` + "\n")
@@ -98,7 +100,7 @@ func privVerTNewGoldenSpecimen(t *testing.T) *privVerTSpecimen {
 		`{"proc":{"pid":42,"birth":100,"exec":%q,"generation":null},"entry":%q,"args":%q,"env":%s,"stdin":%s,"wait":{"exit":0,"signal":null},"stdout":%s,"stderr":%s}`,
 		rehEvPrivTTest, rehEvPrivTRecipe, rehEvPrivTFilter,
 		ref("env", envDigest, envSize),
-		ref("stdin", emptyDigest, 0),
+		ref("stdin", stdinDigest, stdinSize),
 		ref("stream", emptyDigest, 0),
 		ref("stream", emptyDigest, 0),
 	)
