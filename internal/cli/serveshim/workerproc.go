@@ -153,6 +153,8 @@ type shim struct {
 	observeChild  func(pid int) error
 	waitWorker    func(*exec.Cmd) error
 	releaseWorker func(*os.Process) error
+	// observeWorkerStartFence, when non-nil, is notified synchronously under the worker start fence without mu held.
+	observeWorkerStartFence func(WorkerStartFencePhase, int)
 
 	// startupGeneration is the generation Run chooses once, before the bind, for the supervisor's record and proofs.
 	startupGeneration string
@@ -1564,6 +1566,7 @@ func (s *shim) startUnderFence(cmd *exec.Cmd, launch workerproc.Launch, epoch ui
 	case err != nil:
 		return fmt.Errorf("could not check the stop marker: %w", err)
 	case marked:
+		s.observeStartFence(WorkerStartFenceMarkerRefused, 0)
 		return errStartInhibited
 	}
 	if hook := hooksOf(s.lifetime).launchCheck; hook != nil {
@@ -1590,7 +1593,20 @@ func (s *shim) startUnderFence(cmd *exec.Cmd, launch workerproc.Launch, epoch ui
 	if hook := hooksOf(s.lifetime).starting; hook != nil {
 		hook()
 	}
-	return start(cmd)
+	s.observeStartFence(WorkerStartFenceBeforeExec, 0)
+	if err := start(cmd); err != nil {
+		return err
+	}
+	if cmd.Process != nil && cmd.Process.Pid > 0 {
+		s.observeStartFence(WorkerStartFenceStarted, cmd.Process.Pid)
+	}
+	return nil
+}
+
+func (s *shim) observeStartFence(phase WorkerStartFencePhase, pid int) {
+	if s.observeWorkerStartFence != nil {
+		s.observeWorkerStartFence(phase, pid)
+	}
 }
 
 // readReport accepts one listening report from the worker's own generation, publishes the worker's pid record, and

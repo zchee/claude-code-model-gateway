@@ -180,15 +180,16 @@ type sourceCommand struct {
 }
 
 type invocation struct {
-	name       string
-	scan       *commandScan // Nil for the early stdin-only dispatch.
-	streams    argscan.Streams
-	stdin      io.Reader
-	lookup     func(string) (string, bool)
-	environ    func() []string
-	home, cwd  func() (string, error)
-	executable func() (string, error)
-	exit       func(int)
+	name                    string
+	scan                    *commandScan // Nil for the early stdin-only dispatch.
+	streams                 argscan.Streams
+	stdin                   io.Reader
+	lookup                  func(string) (string, bool)
+	environ                 func() []string
+	home, cwd               func() (string, error)
+	executable              func() (string, error)
+	exit                    func(int)
+	observeWorkerStartFence func(serveshim.WorkerStartFencePhase, int)
 }
 
 type commandScan struct {
@@ -259,6 +260,7 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 				call := invocation{
 					name: spec.name, stdin: cmd.InOrStdin(),
 					lookup: p.Lookup, environ: p.Environ, home: p.Home, cwd: p.Cwd, executable: p.Executable, exit: p.Exit,
+					observeWorkerStartFence: p.ObserveWorkerStartFence,
 				}
 				if spec.mode == scanStdin {
 					call.streams = argscan.Streams{Log: stdout, Output: stdout, Error: stderr}
@@ -341,6 +343,7 @@ func serveShim(call invocation) error {
 		Environment: environ, Home: call.home, Executable: executable,
 		Version: version.String(), Stdout: call.streams.Output, Stderr: call.streams.Error,
 		PluginRoot: root, RegistryDirs: install.RegistryDirectories(files), ProxyPathsErr: errors.Join(rootErr, registryErr),
+		ObserveWorkerStartFence: call.observeWorkerStartFence,
 	}))
 }
 
