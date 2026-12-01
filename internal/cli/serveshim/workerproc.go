@@ -652,19 +652,27 @@ func (s *shim) endDrainRecovery(w *workerProc, noticed bool) bool {
 // logf writes a warning of a task, a timer or an exit watcher on stderr through the write gate, and writes nothing once
 // the gate is closed.
 func (s *shim) logf(format string, args ...any) {
-	leave, ok := s.beginTaskWrite()
-	if !ok {
-		return
-	}
-	defer leave()
-	s.runLogf(format, args...)
+	s.writeStderr(fmt.Appendf(nil, format, args...), true)
 }
 
 // runLogf writes a warning of Run itself on stderr, outside the write gate.
 func (s *shim) runLogf(format string, args ...any) {
+	s.writeStderr(fmt.Appendf(nil, format, args...), false)
+}
+
+// writeStderr writes b on stderr with one Write call, serialized by stderrWrites and, when gated, admitted under that
+// lock by the write gate so a queued caller waits on stderrWrites before taking admission.
+func (s *shim) writeStderr(b []byte, gated bool) {
 	s.stderrWrites.Lock()
 	defer s.stderrWrites.Unlock()
-	_, _ = fmt.Fprintf(s.stderr, format, args...)
+	if gated {
+		leave, ok := s.beginTaskWrite()
+		if !ok {
+			return
+		}
+		defer leave()
+	}
+	_, _ = s.stderr.Write(b)
 }
 
 // fail hands a fatal error to Run, which holds one. A failure that arrives while another one is pending is not the
@@ -813,11 +821,14 @@ func (s *shim) removeRecord(name string, rec procinfo.Record) error {
 // removalWarning is the warning line of a failed removal of a pid record, given the record's name and the error.
 const removalWarning = "model-gateway: could not remove the %s pid record: %s\n"
 
+// singleLineErrorReplacer replaces carriage returns and line feeds in an error message so each warning stays one line.
+var singleLineErrorReplacer = strings.NewReplacer("\r\n", "; ", "\r", "; ", "\n", "; ")
+
 // warnRemoval prints a failed removal of the record name as one warning line through the write gate, and nothing for a
 // nil err.
 func (s *shim) warnRemoval(name string, err error) {
 	if err != nil {
-		s.logf(removalWarning, name, strings.ReplaceAll(err.Error(), "\n", "; "))
+		s.logf(removalWarning, name, singleLineErrorReplacer.Replace(err.Error()))
 	}
 }
 
@@ -917,7 +928,7 @@ func (s *shim) retireBirth(b workerproc.Birth) error {
 // warnLine prints what followed by err's message as one warning line, and nothing for a nil err.
 func (s *shim) warnLine(what string, err error) {
 	if err != nil {
-		s.logf("model-gateway: %s: %s\n", what, strings.ReplaceAll(err.Error(), "\n", "; "))
+		s.logf("model-gateway: %s: %s\n", what, singleLineErrorReplacer.Replace(err.Error()))
 	}
 }
 

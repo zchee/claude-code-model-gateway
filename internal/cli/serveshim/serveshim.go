@@ -516,15 +516,7 @@ func (s *shim) failGuardian(err error) {
 // the write: a line that waited while the gate stopped admitting is not written. A write that was admitted finishes;
 // its result is not examined.
 func (s *shim) guardianLine(line string) {
-	b := []byte(line)
-	s.stderrWrites.Lock()
-	defer s.stderrWrites.Unlock()
-	leave, ok := s.beginTaskWrite()
-	if !ok {
-		return
-	}
-	defer leave()
-	_, _ = s.stderr.Write(b)
+	s.writeStderr([]byte(line), true)
 }
 
 // guardianConditions reports each distinct failure condition of the reconciliation once. A condition is identified by
