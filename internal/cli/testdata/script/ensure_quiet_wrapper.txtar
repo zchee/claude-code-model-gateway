@@ -1,0 +1,50 @@
+# ensure wrapper outcomes (disabled plugin, intentional stop marker, busy lifecycle lock) run before hook buffering in both quiet and plain modes.
+
+# 1. Explicit disabled plugin exits 0 before lock acquisition with stderr only and empty stdout (quiet & plain).
+lock-hold
+write-template ${PROJECT}/.claude/settings.local.json disabled.json
+
+model-gateway ensure --quiet
+! stdout .
+stderr 'Model Gateway recovery is explicitly disabled'
+
+model-gateway ensure
+! stdout .
+stderr 'Model Gateway recovery is explicitly disabled'
+
+lock-release
+rm ${PROJECT}/.claude/settings.local.json
+
+# 2. Intentional stop marker exits 0 with stderr only, empty stdout, and preserves marker (quiet & plain).
+write-template ${STATE}/intentionally-stopped.json stop_marker.json
+snap stop ${STATE}/intentionally-stopped.json
+
+model-gateway ensure --quiet
+! stdout .
+stderr 'model-gateway is intentionally stopped; run start to resume\.'
+snap-check stop
+
+model-gateway ensure
+! stdout .
+stderr 'model-gateway is intentionally stopped; run start to resume\.'
+snap-check stop
+
+rm ${STATE}/intentionally-stopped.json
+
+# 3. Busy lifecycle lock exits 1 with timeout diagnostic on stderr and empty stdout (quiet & plain).
+lock-hold
+! model-gateway ensure --quiet
+want-exit 1
+! stdout .
+stderr '^model-gateway: gateway lifecycle is busy or ownership is unknown'
+
+! model-gateway ensure
+want-exit 1
+! stdout .
+stderr '^model-gateway: gateway lifecycle is busy or ownership is unknown'
+lock-release
+
+-- disabled.json --
+{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}
+-- stop_marker.json --
+{"stoppedAt":"2026-12-01T00:00:00Z"}

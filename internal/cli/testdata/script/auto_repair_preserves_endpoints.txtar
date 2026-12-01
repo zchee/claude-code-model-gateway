@@ -1,0 +1,50 @@
+# Automatic repair paths (ensure, readiness-gate) never switch legacy or foreign endpoints and preserve shadowed definitions.
+
+write-proxy 1.0.0 authed
+mock-shim healthy
+mock-proxy
+
+# 1. Effective legacy endpoint in local settings stays untouched by ensure (plain & quiet) and readiness-gate.
+write-template ${PROJECT}/.claude/settings.local.json legacy_local.json
+write-template prompt.json prompt_tmpl.json
+snap legacy-only ${PROJECT}/.claude/settings.local.json
+
+! model-gateway ensure
+want-exit 1
+stderr 'cannot serve the legacy endpoint http://api\.anthropic\.com'
+snap-check legacy-only
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"systemMessage":"Model Gateway cannot serve the legacy endpoint'
+snap-check legacy-only
+
+set-stdin prompt.json
+! model-gateway readiness-gate
+want-exit 2
+stderr 'cannot serve the legacy endpoint http://api\.anthropic\.com'
+snap-check legacy-only
+
+# 2. Effective default URL with shadowed legacy user URL leaves shadowed user settings untouched.
+write-template ${PROJECT}/.claude/settings.local.json default_local.json
+write-template ${HOME}/.claude/settings.json legacy_local.json
+snap shadowed-user ${HOME}/.claude/settings.json
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+snap-check shadowed-user
+grep 'http://api\.anthropic\.com' ${HOME}/.claude/settings.json
+
+set-stdin prompt.json
+model-gateway readiness-gate
+snap-check shadowed-user
+grep 'http://api\.anthropic\.com' ${HOME}/.claude/settings.json
+
+-- legacy_local.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"}}
+-- default_local.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+-- prompt_tmpl.json --
+{"hook_event_name":"UserPromptSubmit","cwd":"${PROJECT}"}

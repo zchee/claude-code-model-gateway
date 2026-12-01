@@ -1,0 +1,42 @@
+# Excluded remote-control command matches unknown-command behavior and is absent from usage, completions, and env advice.
+
+! model-gateway not-a-command
+want-exit 1
+cp stdout unknown.stdout
+
+! model-gateway remote-control
+want-exit 1
+cmp stdout unknown.stdout
+! stderr .
+
+! model-gateway remote-control enable --confirm
+want-exit 1
+cmp stdout unknown.stdout
+! stderr .
+
+model-gateway
+! stdout 'remote-control'
+
+model-gateway completions bash
+stdout '__start_model-gateway'
+! stdout 'remote-control'
+
+model-gateway completions zsh
+stdout 'compdef _model-gateway model-gateway'
+! stdout 'remote-control'
+
+model-gateway completions fish
+stdout '__model_gateway_prepare_completions'
+! stdout 'remote-control'
+
+model-gateway completions powershell
+stdout '__model_gatewayCompleterBlock'
+! stdout 'remote-control'
+
+model-gateway __complete ''
+stdout 'setup'
+! stdout 'remote-control'
+
+model-gateway env
+stdout 'ANTHROPIC_BASE_URL'
+! stdout 'remote-control'

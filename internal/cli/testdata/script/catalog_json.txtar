@@ -1,0 +1,32 @@
+# catalog --json writes exactly one JSON document to stdout and keeps diagnostics on stderr.
+
+# 1. Missing catalog and unreachable shim writes empty stdout and fails.
+! model-gateway catalog --json --refresh
+want-exit 1
+! stdout .
+stderr '^model-gateway: '
+
+# 2. Fresh stored catalog writes single compact JSON document to stdout.
+write-template ${STATE}/catalog.json fresh_catalog.json
+model-gateway catalog --json
+check-json stdout
+stdout '^\{"schemaVersion":4,'
+! stderr .
+
+# 3. Stale stored catalog with unreachable shim and --refresh exits 1 while printing retained JSON on stdout and refusal on stderr.
+write-template ${STATE}/catalog.json stale_catalog.json
+! model-gateway catalog --json --refresh
+want-exit 1
+check-json stdout
+stdout '^\{"schemaVersion":4,'
+stderr '^model-gateway: '
+
+# 4. Stale stored catalog without --refresh exits 0 while printing retained JSON on stdout and refusal on stderr.
+model-gateway catalog --json
+check-json stdout
+stderr '^model-gateway: '
+
+-- fresh_catalog.json --
+{"schemaVersion":4,"source":"model-gateway","updatedAt":"2099-01-01T00:00:00Z","writtenBy":"1.0.0","providers":{"codex":{"ready":true,"state":"ready","message":"ready"}},"codexReadiness":{"ready":true,"state":"ready","message":"ready"},"models":[{"slug":"gpt-6","id":"claude-gpt-6-astra[1m]","label":"GPT-6 Astra","provider":"codex"}]}
+-- stale_catalog.json --
+{"schemaVersion":4,"source":"model-gateway","updatedAt":"2020-01-01T00:00:00Z","writtenBy":"1.0.0","providers":{},"codexReadiness":null,"models":[]}

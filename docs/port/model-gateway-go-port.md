@@ -354,6 +354,7 @@ Direct requirements:
 | `golang.org/x/sys` | v0.50.0 | process control, macOS `sysctl` and rooted file operations | `atomicfile` stages and publishes files using hard links or rename relative to the open parent directory. The calls also allow no-follow opens and mode and ownership checks before publication. |
 | `golang.org/x/text` | v0.44.0 | root collation for the two `localeCompare` tie-breaks (INV-04 §12) | byte order sorts `_` after digits, ICU does not |
 | `github.com/google/go-cmp` | v0.7.0 | test diffs | required by the Go rules |
+| `github.com/rogpeppe/go-internal` | v1.16.0 | `testscript` txtar-driven CLI scenarios in `internal/cli/cli_contract_process_test.go` | scriptable filesystem, stdio, and exit-status harness for compiled CLI contract checks (`testscript`) |
 | `go.uber.org/goleak` | v1.3.0 | goroutine-leak check in relay and stream tests | the "stream left open" bug class (INV-05 §6.2) |
 
 Indirect requirements:
@@ -369,6 +370,7 @@ Indirect requirements:
 | `github.com/tklauser/go-sysconf` | v0.4.0 |
 | `github.com/tklauser/numcpus` | v0.12.0 |
 | `github.com/yusufpapurcu/wmi` | v1.2.4 |
+| `golang.org/x/tools` | v0.52.0 |
 
 Considered and not adopted:
 
@@ -376,7 +378,6 @@ Considered and not adopted:
 |---|---|
 | `github.com/dlclark/regexp2` | replaced by the in-repository ECMA-262 regular-expression syntax checker (§3.1) |
 | `golang.org/x/sync` | replaced by custom shutdown-aware in-flight request sharing in `readiness`, `catalog`, `groktoken`, and `proxyrecovery` |
-| `github.com/rogpeppe/go-internal` | `testscript` CLI scenario runner removed from `go.mod` until T4.7 adds `.txtar` scenario tests importing it directly |
 | `github.com/google/uuid` | go1.27.4 provides the standard package `uuid` (`New`, `NewV4`, `NewV7`, `Parse`); use it instead |
 | `tmaxmax/go-sse` (v0.12.0) | default event limit 64 KiB, joins `data:` lines, drops comments and an unterminated final frame (`event.go:23-109`); the relay must forward an untouched frame byte for byte, rewrite only the first data line of a frame it changes (joining that frame's lines with LF and re-emitting the frame's own delimiter as matched) and emit the unterminated tail (`lib/request-worker.js:1668-1761`). One in-house frame scanner serves relay, peek, observation and Grok translation |
 | `tidwall/gjson`, `tidwall/sjson` | first duplicate wins and invalid JSON is tolerated; the source's routing depends on `JSON.parse` (last wins, invalid rejected) |

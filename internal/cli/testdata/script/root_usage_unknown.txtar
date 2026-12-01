@@ -1,0 +1,53 @@
+# Usage text when no command is given (exit 0) and on unknown commands (exit 1).
+
+# Empty command prints usage on stdout and exits 0.
+model-gateway
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+# Installed binary alias uses its own program name in usage.
+claude-code-model-gateway
+stdout '^usage: claude-code-model-gateway <command>\n'
+! stderr .
+
+# Unknown command prints usage on stdout and exits 1.
+! model-gateway not-a-command
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+# Help aliases and switches are treated as unknown commands.
+! model-gateway help
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+! model-gateway --help
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+! model-gateway -h
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+# JavaScript Object.prototype names are unknown commands.
+! model-gateway toString
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+! model-gateway __proto__
+want-exit 1
+stdout '^usage: model-gateway <command>\n'
+! stderr .
+
+# Home lookup failure when default state dir is needed prints a single stderr diagnostic and exits 1.
+set-home-fail true
+env-unset MODEL_GATEWAY_STATE_DIR
+! model-gateway
+want-exit 1
+! stdout .
+stderr '^model-gateway: cannot determine the home directory:'
+set-home-fail false

@@ -12,24 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !unix
-
-package anthropiccatalog
+package pin_test
 
 import (
-	"errors"
 	"os"
+	"testing"
+
+	"github.com/zchee/claude-code-model-gateway/internal/venue"
 )
 
-// openForRead opens path following symlinks, after checking that it names a regular file; the caller
-// checks the opened handle again before reading it.
-func openForRead(path string) (*os.File, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("anthropiccatalog: not a regular file")
-	}
-	return os.Open(path)
+func TestMain(m *testing.M) {
+	venue.Require()
+	os.Exit(m.Run())
 }

@@ -25,6 +25,10 @@
 #   that start with "--" are reserved: such a value is a usage error.
 #   baseline-bench summary --platform linux|darwin <JSON Lines file of a full run>
 #       prints the latency and resident memory tables of docs/port/baseline-node.md.
+#   baseline-bench compare-ac9 --platform linux|darwin <run output> [<new JSON Lines file>]
+#       finds the one AC9-BENCH-V1 frame, checks both Node and Go paired series,
+#       optionally writes the decoded records byte for byte, prints the
+#       comparison table, and fails if any Go median exceeds Node.
 
 set -euo pipefail
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -66,6 +70,7 @@ HALF_CLOSE_PROVIDER = {'requests', 'requestBytes', 'responseBytesWritten', 'outc
 HALF_CLOSE_CLIENT = {'wireBytes', 'wireSHA256', 'statusLine', 'head', 'framing', 'bodyBytes', 'terminated', 'framingError', 'excessBytes',
                      'bodyMatches', 'bodyComplete', 'end', 'errorCode', 'firstByteMs', 'firstEventMs', 'inputEndMs', 'closeMs'}
 DARWIN_RSS = 'darwin-ps-rss-kib'
+RUNTIMES = ('node', 'go')
 MODELS = ('claude-sonnet-4-6', 'claude-gpt-5.6-sol')
 STAGES = ('before-upload-end', 'awaiting-headers', 'headers-only', 'mid-stream')
 TOPOLOGIES = ('direct', 'relayed')
@@ -195,15 +200,19 @@ def check_run(run, mode, platform, pin):
     require(isinstance(run.get('commands'), dict) and run['commands'] and all(text(v) for v in run['commands'].values()), 'run: invalid commands table')
     require(run.get('settings') == SETTINGS and all(integer(v) for v in run['settings'].values()), 'run: settings differ from the measurement contract')
     if mode == 'full':
-        require('probe' not in run and 'halfCloseSettings' not in run, 'the run is not a full run')
+        require('probe' not in run and 'halfCloseSettings' not in run and 'pair' not in run, 'the run is not a full run')
+    elif mode == 'pair':
+        require(run.get('pair') is True and 'probe' not in run and 'halfCloseSettings' not in run, 'the run is not a paired run')
     else:
-        require(run.get('probe') == 'half-close', 'the run is not a half-close run')
+        require(run.get('probe') == 'half-close' and 'pair' not in run, 'the run is not a half-close run')
         require(run.get('halfCloseSettings') == HALF_CLOSE_SETTINGS and all(integer(v) for v in run['halfCloseSettings'].values()),
                 'run: half-close settings differ from the measurement contract')
     require(utc(run.get('started')), 'run: no UTC start time')
     machine = run.get('machine')
     require(isinstance(machine, dict), 'run: no machine inventory')
     require(machine.get('node') == NODE, f'Node is {machine.get("node")!r}, not {NODE}')
+    if mode == 'pair':
+        require(text(machine.get('go')), 'run: machine has no go')
     for name in ('cpu', 'kernel', 'npm', 'ajv'):
         require(text(machine.get(name)), f'run: machine has no {name}')
     for name in ('logicalCPUs', 'cores', 'availableCPUs', 'memoryBytes'):
@@ -240,12 +249,15 @@ def keyed(records, kind, fields):
     return rows, set(keys)
 
 
-def check_samples(records, kind, value, count):
-    rows, keys = keyed(records, kind, ('series', 'sample'))
-    want = {(s, n) for s in range(1, SETTINGS['series'] + 1) for n in range(SETTINGS['warmups'] + count)}
+def check_samples(records, kind, value, count, runtimes=None):
+    prefix_fields = ('runtime',) if runtimes else ()
+    rows, keys = keyed(records, kind, prefix_fields + ('series', 'sample'))
+    prefixes = [(rt,) for rt in runtimes] if runtimes else [()]
+    want = {p + (s, n) for p in prefixes for s in range(1, SETTINGS['series'] + 1) for n in range(SETTINGS['warmups'] + count)}
     require(keys == want, f'{kind}: {len(want - keys)} samples missing, {len(keys - want)} unexpected')
+    fields = {'type', 'series', 'sample', 'warmup', value} | set(prefix_fields)
     for r in rows:
-        require(set(r) == {'type', 'series', 'sample', 'warmup', value} and r['warmup'] is (r['sample'] < SETTINGS['warmups']) and
+        require(set(r) == fields and r['warmup'] is (r['sample'] < SETTINGS['warmups']) and
                 number(r[value]) and r[value] > 0, f'{kind}: invalid sample {r!r:.160}')
     return len(rows)
 
@@ -379,14 +391,7 @@ def check_half_close(records):
     return len(rows)
 
 
-def check(records, mode, platform, job=None):
-    pin = sys.argv[1].split('\t')
-    require(records, 'no records')
-    check_run(records[0], mode, platform, pin)
-    if job is not None:
-        label = records[0]['commands'].get('job')
-        if label != job:
-            raise Invalid(f'the run is labelled {label!r:.120}, not {job!r:.120}')
+def check_tail(records, platform):
     tail = ['end', 'cleanup'] if platform == 'darwin' else ['end']
     require([r['type'] for r in records[-len(tail):]] == tail, f'the run does not end with {" and ".join(tail)} records')
     end = records[-len(tail)]
@@ -405,33 +410,64 @@ def check(records, mode, platform, job=None):
                 integer(observations['scanIntervalMs'], MIN_SCAN_INTERVAL_MS) and integer(observations['observedDuringCleanup'], 0) and
                 integer(observations['signaled'], 0, 0) and integer(observations['preRunProcesses'], 1),
                 'the cleanup record does not hold clean sweep observations')
+    return counts, end
+
+
+def check_series(records, platform, runtimes=None):
+    counts = {}
+    counts['readiness'] = check_samples(records, 'readiness', 'wallMs', SETTINGS['readinessRuns'], runtimes)
+    counts['ttfb'] = check_samples(records, 'ttfb', 'ttfbMs', SETTINGS['ttfbRuns'], runtimes)
+    prefix_fields = ('runtime',) if runtimes else ()
+    prefixes = [(rt,) for rt in runtimes] if runtimes else [()]
+    series = range(1, SETTINGS['series'] + 1)
+    expected_rss = RSS_OBSERVATIONS * len(prefixes)
+    rows, keys = keyed(records, 'rss', prefix_fields + ('series',))
+    require(keys == {p + (s,) for p in prefixes for s in series}, f'rss: {len(rows)} of {expected_rss} observations')
+    for r in rows:
+        fields = {'type', 'series', 'idleMs', 'supervisorKiB', 'workerKiB', 'sumKiB'} | set(prefix_fields) | ({'metric'} if platform == 'darwin' else set())
+        require(set(r) == fields and number(r['idleMs']) and r['idleMs'] >= SETTINGS['idleMs'], f'rss: series {r["series"]} did not idle {SETTINGS["idleMs"]} ms')
+        require(integer(r['supervisorKiB'], 1) and integer(r['workerKiB'], 1) and integer(r['sumKiB'], 2) and r['sumKiB'] == r['supervisorKiB'] + r['workerKiB'],
+                f'rss: series {r["series"]} has invalid values')
+        require(platform != 'darwin' or r['metric'] == DARWIN_RSS, f'rss: series {r["series"]} is not labelled {DARWIN_RSS}')
+    counts['rss'] = len(rows)
+    rows, keys = keyed(records, 'load', prefix_fields + ('series', 'action', 'boundary'))
+    require(keys == {p + (s, a, b) for p in prefixes for s in series for a in ('readiness', 'ttfb', 'rss') for b in ('start', 'end')}, 'load: boundaries missing')
+    load_fields = {'type', 'series', 'action', 'boundary', 'at', 'averages'} | set(prefix_fields)
+    for r in rows:
+        require(set(r) == load_fields and utc(r['at']) and isinstance(r['averages'], list) and
+                len(r['averages']) == 3 and all(number(v, 0) for v in r['averages']), f'load: invalid sample {r!r:.160}')
+    counts['load'] = len(rows)
+    rows, keys = keyed(records, 'environment', prefix_fields + ('series',))
+    require(keys == {p + (s,) for p in prefixes for s in series}, 'environment: records missing')
+    env_fields = {'type', 'series', 'supervisor', 'readiness', 'workerPort'} | set(prefix_fields)
+    for r in rows:
+        require(set(r) == env_fields and port(r['workerPort']) and
+                exact_env(r['supervisor'], GATEWAY_ENV, f'environment {r["series"]} supervisor') is None and
+                exact_env(r['readiness'], READINESS_ENV, f'environment {r["series"]} readiness') is None,
+                f'environment: invalid record for series {r["series"]}')
+    counts['environment'] = len(rows)
+    return counts
+
+
+def finish_record_check(records, counts):
+    other = {r['type'] for r in records} - set(counts)
+    require(not other, f'unexpected record types: {sorted(other)}')
+    require(sum(counts.values()) == len(records), 'record count does not match the checked observations')
+    require(sum(r['type'] == 'run' for r in records) == 1, 'more than one run record')
+    return counts
+
+
+def check(records, mode, platform, job=None):
+    pin = sys.argv[1].split('\t')
+    require(records, 'no records')
+    check_run(records[0], mode, platform, pin)
+    if job is not None:
+        label = records[0]['commands'].get('job')
+        if label != job:
+            raise Invalid(f'the run is labelled {label!r:.120}, not {job!r:.120}')
+    counts, end = check_tail(records, platform)
     if mode == 'full':
-        counts['readiness'] = check_samples(records, 'readiness', 'wallMs', SETTINGS['readinessRuns'])
-        counts['ttfb'] = check_samples(records, 'ttfb', 'ttfbMs', SETTINGS['ttfbRuns'])
-        series = range(1, SETTINGS['series'] + 1)
-        rows, keys = keyed(records, 'rss', ('series',))
-        require(keys == {(s,) for s in series}, f'rss: {len(rows)} of {RSS_OBSERVATIONS} observations')
-        for r in rows:
-            fields = {'type', 'series', 'idleMs', 'supervisorKiB', 'workerKiB', 'sumKiB'} | ({'metric'} if platform == 'darwin' else set())
-            require(set(r) == fields and number(r['idleMs']) and r['idleMs'] >= SETTINGS['idleMs'], f'rss: series {r["series"]} did not idle {SETTINGS["idleMs"]} ms')
-            require(integer(r['supervisorKiB'], 1) and integer(r['workerKiB'], 1) and integer(r['sumKiB'], 2) and r['sumKiB'] == r['supervisorKiB'] + r['workerKiB'],
-                    f'rss: series {r["series"]} has invalid values')
-            require(platform != 'darwin' or r['metric'] == DARWIN_RSS, f'rss: series {r["series"]} is not labelled {DARWIN_RSS}')
-        counts['rss'] = len(rows)
-        rows, keys = keyed(records, 'load', ('series', 'action', 'boundary'))
-        require(keys == {(s, a, b) for s in series for a in ('readiness', 'ttfb', 'rss') for b in ('start', 'end')}, 'load: boundaries missing')
-        for r in rows:
-            require(set(r) == {'type', 'series', 'action', 'boundary', 'at', 'averages'} and utc(r['at']) and isinstance(r['averages'], list) and
-                    len(r['averages']) == 3 and all(number(v, 0) for v in r['averages']), f'load: invalid sample {r!r:.160}')
-        counts['load'] = len(rows)
-        rows, keys = keyed(records, 'environment', ('series',))
-        require(keys == {(s,) for s in series}, 'environment: records missing')
-        for r in rows:
-            require(set(r) == {'type', 'series', 'supervisor', 'readiness', 'workerPort'} and port(r['workerPort']) and
-                    exact_env(r['supervisor'], GATEWAY_ENV, f'environment {r["series"]} supervisor') is None and
-                    exact_env(r['readiness'], READINESS_ENV, f'environment {r["series"]} readiness') is None,
-                    f'environment: invalid record for series {r["series"]}')
-        counts['environment'] = len(rows)
+        counts.update(check_series(records, platform))
         counts['disconnect'] = check_disconnects(records)
         counts['upgrade'] = check_upgrades(records)
         topologies = TOPOLOGIES
@@ -448,11 +484,18 @@ def check(records, mode, platform, job=None):
                 exact_env(r['gateway'], GATEWAY_ENV, f'probe-environment {r["topology"]}') is None,
                 f'probe-environment: invalid record for {r["topology"]}')
     counts['probe-environment'] = len(rows)
-    other = {r['type'] for r in records} - set(counts)
-    require(not other, f'unexpected record types: {sorted(other)}')
-    require(sum(counts.values()) == len(records), 'record count does not match the checked observations')
-    require(sum(r['type'] == 'run' for r in records) == 1, 'more than one run record')
-    return counts
+    return finish_record_check(records, counts)
+
+
+def check_ac9(records, platform):
+    pin = sys.argv[1].split('\t')
+    require(records, 'no records')
+    check_run(records[0], 'pair', platform, pin)
+    counts, end = check_tail(records, platform)
+    counts.update(check_series(records, platform, RUNTIMES))
+    posts = len(RUNTIMES) * SETTINGS['series'] * (SETTINGS['warmups'] + SETTINGS['ttfbRuns'])
+    require(end['usagePosts'] == posts, f'usage collector received {end["usagePosts"]} posts, expected {posts}')
+    return finish_record_check(records, counts)
 
 
 def nearest_rank(sorted_values, fraction):
@@ -510,8 +553,45 @@ def read_capped(path):
     return data
 
 
-def unframe(output):
-    lines = [line for line in output.splitlines() if line.startswith(b'NODE-BENCH-V1 ')]
+def compare_ac9(records, platform):
+    counts = check_ac9(records, platform)
+    stats = {}
+    for rt in RUNTIMES:
+        rt_records = [r for r in records if r.get('runtime') == rt]
+        readiness_p95 = [
+            nearest_rank(sorted(r['wallMs'] for r in rt_records if r['type'] == 'readiness' and r['series'] == s and not r['warmup']), 0.95)
+            for s in range(1, SETTINGS['series'] + 1)
+        ]
+        ttfb_p99 = [
+            nearest_rank(sorted(r['ttfbMs'] for r in rt_records if r['type'] == 'ttfb' and r['series'] == s and not r['warmup']), 0.99)
+            for s in range(1, SETTINGS['series'] + 1)
+        ]
+        rss_sum = [r['sumKiB'] for r in sorted((r for r in rt_records if r['type'] == 'rss'), key=lambda r: r['series'])]
+        stats[rt] = {
+            'readiness': median(sorted(readiness_p95)),
+            'ttfb': median(sorted(ttfb_p99)),
+            'rss': median(sorted(rss_sum)),
+        }
+    label = 'ps RSS' if platform == 'darwin' else 'RSS'
+    print('| Metric | Node median | Go median | Ratio (Go/Node) | Result |')
+    print('| --- | --- | --- | --- | --- |')
+    failures = []
+    for key, title, form in (('readiness', 'Readiness p95 (ms)', '.3f'),
+                             ('ttfb', 'TTFB p99 (ms)', '.3f'),
+                             ('rss', f'Idle {label} sum (KiB)', '.0f')):
+        nv, gv = stats['node'][key], stats['go'][key]
+        ok = gv <= nv
+        ratio = gv / nv if nv else float('inf')
+        verdict = 'PASS' if ok else 'FAIL'
+        print(f'| {title} | {nv:{form}} | {gv:{form}} | {ratio:.3f}x | {verdict} |')
+        if not ok:
+            failures.append(f'{title}: Go {gv:{form}} exceeds Node {nv:{form}}')
+    require(not failures, '; '.join(failures))
+    return counts
+
+
+def unframe(output, prefix=b'NODE-BENCH-V1 '):
+    lines = [line for line in output.splitlines() if line.startswith(prefix)]
     require(len(lines) == 1, f'expected exactly one evidence frame, found {len(lines)}')
     parts = lines[0].split(b' ')
     require(len(parts) == 3, 'malformed evidence frame')
@@ -535,7 +615,9 @@ def unframe(output):
 def main():
     args = sys.argv[2:]
     usage = ('usage: baseline-bench verify --platform linux|darwin [--job <label>] full|half-close <run output> [<new JSON Lines file>] | '
-             'check --platform linux|darwin [--job <label>] full|half-close <JSON Lines file> | summary --platform linux|darwin <JSON Lines file>; '
+             'check --platform linux|darwin [--job <label>] full|half-close <JSON Lines file> | '
+             'summary --platform linux|darwin <JSON Lines file of a full run> | '
+             'compare-ac9 --platform linux|darwin <run output> [<new JSON Lines file>]; '
              'a <label> or path starting with "--" is reserved')
     if len(args) < 3 or args[1] != '--platform' or args[2] not in ('linux', 'darwin'):
         raise Invalid(usage)
@@ -573,6 +655,19 @@ def main():
         print('Raw JSON Lines SHA-256:', hashlib.sha256(raw).hexdigest())
     elif command == 'summary' and len(rest) == 1:
         summary(decode(read_capped(rest[0])), platform)
+    elif command == 'compare-ac9' and len(rest) in (1, 2):
+        require(len(rest) == 1 or not os.path.lexists(rest[1]), f'{rest[-1]} exists; the decoded records go to a new file')
+        digest, raw = unframe(read_capped(rest[0]), b'AC9-BENCH-V1 ')
+        counts = compare_ac9(decode(raw), platform)
+        if len(rest) == 2:
+            try:
+                with open(rest[1], 'xb') as file:
+                    file.write(raw)
+            except FileExistsError:
+                raise Invalid(f'{rest[1]} exists; the decoded records go to a new file')
+        print(f'Verified paired run on {names[platform]}: {json.dumps(counts, sort_keys=True)}')
+        print('Compressed frame SHA-256:', digest)
+        print('Raw JSON Lines SHA-256:', hashlib.sha256(raw).hexdigest())
     else:
         raise Invalid(usage)
 

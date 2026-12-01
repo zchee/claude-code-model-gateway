@@ -16,6 +16,7 @@ package wiring
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -38,8 +39,13 @@ type recorded struct {
 	rewrite, exists bool
 }
 
-func readRegistry(file string) (recorded, error) {
-	data, _, err := readRegularFile(file)
+// readRegistry reads the registry, checking ctx before each step of the read; a read that fails after ctx has ended
+// returns ctx's error instead of a missing or unusable registry.
+func readRegistry(ctx context.Context, file string) (recorded, error) {
+	data, _, err := readRegularFileContext(ctx, file)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return recorded{}, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errSnapshotTooLarge) {
 			return recorded{}, err
@@ -87,10 +93,27 @@ func normalize(p string) string {
 // registryKey identifies a project directory by the real path of its nearest existing ancestor, with any
 // missing components appended, falling back to the lexical path (lib/settings-wiring.js:178-199).
 func registryKey(project string) string {
+	key, _ := registryKeyContext(context.Background(), project)
+	return key
+}
+
+// registryKeyContext is registryKey checking ctx before each ancestor probe and the link resolution and after each
+// returns; once ctx has ended it returns ctx's error and no key.
+func registryKeyContext(ctx context.Context, project string) (string, error) {
 	resolved := filepath.Clean(project)
 	var missing []string
 	existing := resolved
-	for !exists(existing) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		found := exists(existing)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if found {
+			break
+		}
 		parent := filepath.Dir(existing)
 		if parent == existing {
 			break
@@ -99,13 +122,20 @@ func registryKey(project string) string {
 		existing = parent
 	}
 	key := resolved
-	if real, err := filepath.EvalSymlinks(existing); err == nil {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(existing)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if err == nil {
 		key = filepath.Join(append([]string{real}, missing...)...)
 	}
 	if runtime.GOOS == "windows" {
 		key = strings.ToLower(key)
 	}
-	return key
+	return key, nil
 }
 
 // projectPath returns a registry entry that is an absolute path. A path with an unpaired surrogate cannot name
@@ -120,22 +150,33 @@ func projectPath(entry jsonx.WireValue) (string, bool) {
 
 // registeredWiring evaluates one registry entry (lib/settings-wiring.js:217-242). It returns a wiring, a pruned
 // directory, neither for an entry that is unusable, already seen, or no longer wired, or an error if the project's
-// settings file exceeds the size bound.
-func (s Store) registeredWiring(entry jsonx.WireValue, seen map[string]bool) (*Registration, *Pruned, error) {
+// settings file exceeds the size bound. It checks ctx before each probe of the entry's path, the directory stat and
+// each step of the settings read, and returns ctx's error once ctx has ended.
+func (s Store) registeredWiring(ctx context.Context, entry jsonx.WireValue, seen map[string]bool) (*Registration, *Pruned, error) {
 	p, ok := projectPath(entry)
 	if !ok {
 		return nil, nil, nil
 	}
 	project := normalize(p)
-	key := registryKey(project)
+	key, err := registryKeyContext(ctx, project)
+	if err != nil {
+		return nil, nil, err
+	}
 	if seen[key] {
 		return nil, nil, nil
 	}
-	if info, err := os.Stat(project); err != nil || !info.IsDir() {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	info, err := os.Stat(project)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	if err != nil || !info.IsDir() {
 		return nil, &Pruned{Project: project, Reason: "directory is missing"}, nil
 	}
 	file := filepath.Join(project, ".claude", "settings.local.json")
-	doc, ok, err := readDocument(file)
+	doc, ok, err := readDocumentContext(ctx, file)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -143,7 +184,11 @@ func (s Store) registeredWiring(entry jsonx.WireValue, seen map[string]bool) (*R
 		return nil, nil, nil
 	}
 	value, ok := doc.envValue(baseURLKey)
-	if !s.ours(value, ok) {
+	owned := s.ours(value, ok)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if !owned {
 		return nil, nil, nil
 	}
 	seen[key] = true
@@ -153,11 +198,18 @@ func (s Store) registeredWiring(entry jsonx.WireValue, seen map[string]bool) (*R
 // report is registeredProjectWiringReport: unless readOnly, an existing registry is rewritten with the surviving
 // projects when it was unusable or its list changed (lib/settings-wiring.js:244-253).
 func (s Store) report(readOnly bool) ([]Registration, []Pruned, error) {
-	file, err := s.stateFile(registryName)
+	return s.reportContext(context.Background(), readOnly)
+}
+
+// reportContext is report checking ctx before each step of the registry read, each observation of an entry and
+// immediately before the rewrite. A
+// rewrite that has been invoked is waited for and its own result returned, whether or not ctx ends meanwhile.
+func (s Store) reportContext(ctx context.Context, readOnly bool) ([]Registration, []Pruned, error) {
+	file, err := s.stateFileContext(ctx, registryName)
 	if err != nil {
 		return nil, nil, err
 	}
-	rec, err := readRegistry(file)
+	rec, err := readRegistry(ctx, file)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -165,8 +217,11 @@ func (s Store) report(readOnly bool) ([]Registration, []Pruned, error) {
 	var wirings []Registration
 	var pruned []Pruned
 	for _, entry := range rec.projects {
-		w, p, err := s.registeredWiring(entry, seen)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		w, p, err := s.registeredWiring(ctx, entry, seen)
+		if err := checked(ctx, err); err != nil {
 			return nil, nil, err
 		}
 		if w != nil {
@@ -179,7 +234,14 @@ func (s Store) report(readOnly bool) ([]Registration, []Pruned, error) {
 	if !readOnly && rec.exists {
 		projects := projectsOf(wirings)
 		if rec.rewrite || !sameProjects(rec.projects, projects) {
-			if err := writeRegistry(file, projects); err != nil {
+			write := writeRegistry
+			if s.registryWriter != nil {
+				write = s.registryWriter
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			if err := write(file, projects); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -218,22 +280,38 @@ func (s Store) Projects(readOnly bool) ([]Registration, []Pruned, error) {
 
 // registered reports whether the working project is listed, comparing canonical paths without reading any
 // project's settings (lib/settings-wiring.js:152-156).
-func (s Store) registered() (bool, error) {
+// It checks ctx before each step of the registry read and each probe of a path, and returns ctx's error once ctx
+// has ended.
+func (s Store) registered(ctx context.Context) (bool, error) {
 	project, err := s.projectDir()
 	if err != nil {
 		return false, err
 	}
-	file, err := s.stateFile(registryName)
+	file, err := s.stateFileContext(ctx, registryName)
 	if err != nil {
 		return false, err
 	}
-	rec, err := readRegistry(file)
+	rec, err := readRegistry(ctx, file)
 	if err != nil {
 		return false, err
 	}
-	key := registryKey(project)
+	key, err := registryKeyContext(ctx, project)
+	if err != nil {
+		return false, err
+	}
 	for _, entry := range rec.projects {
-		if p, ok := projectPath(entry); ok && registryKey(p) == key {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var listed string
+		p, ok := projectPath(entry)
+		if ok {
+			listed, err = registryKeyContext(ctx, p)
+		}
+		if err := checked(ctx, err); err != nil {
+			return false, err
+		}
+		if ok && listed == key {
 			return true, nil
 		}
 	}
@@ -244,36 +322,70 @@ func (s Store) registered() (bool, error) {
 // Concurrent updates to the project registry are last-writer-wins, matching the source
 // (lib/settings-wiring.js:201-253,317-331).
 func (s Store) RecordProject() error {
+	_, err := s.recordProject(context.Background())
+	return err
+}
+
+// recordProject is RecordProject reporting whether it appended the project to the registry. It checks ctx before
+// each step of every settings and registry read, each probe of a path and immediately before each registry
+// replacement, and returns ctx's error once ctx has ended; a
+// replacement that has been invoked is waited for, and only its own result decides whether the project was
+// appended, whether or not ctx ends meanwhile.
+func (s Store) recordProject(ctx context.Context) (bool, error) {
 	project, err := s.projectDir()
 	if err != nil {
-		return err
+		return false, err
 	}
 	file := filepath.Join(project, ".claude", "settings.local.json")
-	doc, ok, err := readDocument(file)
+	doc, ok, err := readDocumentContext(ctx, file)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !ok || !s.ours(doc.envValue(baseURLKey)) {
+	wired := ok && s.ours(doc.envValue(baseURLKey))
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !wired {
 		// The source still refreshes the registry here (lib/settings-wiring.js:317-323).
-		_, _, err := s.report(false)
-		return err
+		_, _, err := s.reportContext(ctx, false)
+		return false, err
 	}
-	wirings, _, err := s.report(false)
+	wirings, _, err := s.reportContext(ctx, false)
 	if err != nil {
-		return err
+		return false, err
 	}
-	key := registryKey(project)
-	if slices.ContainsFunc(wirings, func(w Registration) bool { return registryKey(w.Project) == key }) {
-		return nil
-	}
-	registry, err := s.stateFile(registryName)
+	key, err := registryKeyContext(ctx, project)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := writeRegistry(registry, append(projectsOf(wirings), project)); err != nil {
-		return fmt.Errorf("record wired project %s: %w", project, err)
+	for _, w := range wirings {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		listed, err := registryKeyContext(ctx, w.Project)
+		if err := checked(ctx, err); err != nil {
+			return false, err
+		}
+		if listed == key {
+			return false, nil
+		}
 	}
-	return nil
+	registry, err := s.stateFileContext(ctx, registryName)
+	if err != nil {
+		return false, err
+	}
+	write := writeRegistry
+	if s.registryWriter != nil {
+		write = s.registryWriter
+	}
+	projects := append(projectsOf(wirings), project)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := write(registry, projects); err != nil {
+		return false, fmt.Errorf("record wired project %s: %w", project, err)
+	}
+	return true, nil
 }
 
 // pinKeys lists the pin keys in traversal order.
@@ -323,7 +435,9 @@ func applyPins(doc *document, stale []Entry) error {
 	return doc.edit(edits...)
 }
 
-// SyncPins updates registered projects without replacing user-owned pins or choices.
+// SyncPins updates registered projects without replacing user-owned pins or choices. A file it writes stays wired
+// and so gets the readiness hook unless the document disables all hooks; with a relative gateway home such a write
+// returns an error and is not made.
 func (s Store) SyncPins() (Changes, error) {
 	wirings, pruned, err := s.report(false)
 	if err != nil {

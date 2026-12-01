@@ -35,14 +35,20 @@ type Pins struct {
 // Store resolves project and user settings without consulting the process environment.
 // Replace is a byte-only test seam: when non-nil, it wraps the settings replacement operation and
 // derives existence and file identity on its own. Production writes leave Replace nil and call
-// atomicfile.ReplaceSettingsInfo directly on the opened target.
+// atomicfile.ReplaceSettingsInfo, or atomicfile.ReplaceSettingsInfoChecked when a write vetoes at the final check,
+// directly on the opened target. observeSettingsWrite, nil in production, is told that a write of file reached a
+// point; it returns nothing and receives no bytes, so it cannot approve, replace or suppress a check.
 type Store struct {
-	Paths               paths.Resolver
-	Project             string
-	Lookup              config.LookupEnv
-	Pins                Pins
-	Replace             func(string, func([]byte) ([]byte, error)) error
-	replaceSettingsInfo func(string, func([]byte, fs.FileInfo) ([]byte, error)) error
+	Paths                paths.Resolver
+	Project              string
+	Lookup               config.LookupEnv
+	Pins                 Pins
+	Replace              func(string, func([]byte) ([]byte, error)) error
+	replaceSettingsInfo  func(string, func([]byte, fs.FileInfo) ([]byte, error)) error
+	observeSettingsWrite func(file string, point settingsWritePoint)
+	// registryWriter, when non-nil, replaces writeRegistry for this store's registry replacements, so that the
+	// package's tests can observe and hold one; nil selects writeRegistry.
+	registryWriter func(file string, projects []string) error
 }
 
 // Definition identifies a base URL and the file or environment that supplied it.

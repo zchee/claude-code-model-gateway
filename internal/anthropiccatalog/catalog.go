@@ -20,20 +20,16 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
-	"io"
 	"io/fs"
-	"math"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog/modeldata"
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
 	"github.com/zchee/claude-code-model-gateway/internal/policy"
 )
 
@@ -83,97 +79,16 @@ func idString(v jsonx.WireValue) (string, bool) {
 	return string(utf16.Decode(v.Text)), true
 }
 
-func validRows(rows jsonx.WireValue) (jsonx.WireValue, error) {
-	if rows.Kind != '[' {
-		return jsonx.WireValue{}, errors.New("invalid catalog data")
-	}
-	rows.Elements = slices.DeleteFunc(rows.Elements, func(row jsonx.WireValue) bool {
-		id, ok := idString(field(row, "id"))
-		rest, prefixed := strings.CutPrefix(id, "claude-")
-		if !ok || !prefixed || rest == "" || field(row, "display_name").Kind != '"' {
-			return true
-		}
-		return strings.ContainsFunc(rest, func(r rune) bool {
-			return (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("._-", r)
-		})
-	})
-	return rows, nil
-}
-
-// numberInput converts only the timestamp to config.JSNumber's decoded JSON types.
-// A JSON object that shadows toString has no callable primitive conversion.
-func numberInput(v jsonx.WireValue) (any, bool) {
-	switch v.Kind {
-	case '"':
-		return string(utf16.Decode(v.Text)), true
-	case '0':
-		return v.Number, true
-	case 't', 'f':
-		return v.Kind == 't', true
-	case '{':
-		return map[string]any{}, field(v, "toString").Kind == 0
-	case '[':
-		a := make([]any, len(v.Elements))
-		for i, el := range v.Elements {
-			var ok bool
-			if a[i], ok = numberInput(el); !ok {
-				return nil, false
-			}
-		}
-		return a, true
-	default:
-		return nil, true
-	}
-}
-
-// readRegular reads path, following symlinks, only when the opened handle is a regular file. The open
-// never waits on a FIFO, so a reader that holds a lock across this read is never parked by one.
-func readRegular(path string) ([]byte, error) {
-	f, err := openForRead(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("anthropiccatalog: not a regular file")
-	}
-	return io.ReadAll(f)
-}
-
 // Read returns a normalized cache object, retaining unknown fields and their ordering.
 // A missing, non-regular or malformed cache supplies empty data and a zero update time.
 func Read(path string) Snapshot {
-	empty := Snapshot{Object: jsontext.Value(`{"data":[],"updatedAt":0}`)}
-	data, err := readRegular(path)
+	// The saved catalog has no size limit and is read the worker's way, not through the strict
+	// modeldata.Read.
+	obj, updatedAt, err := modeldata.ReadSnapshot(path)
 	if err != nil {
-		return empty
+		return Snapshot{Object: jsontext.Value(`{"data":[],"updatedAt":0}`)}
 	}
-	obj, err := jsonx.DecodeWire(data)
-	if err != nil {
-		return empty
-	}
-	rows, err := validRows(field(obj, "data"))
-	if err != nil {
-		return empty
-	}
-	stamp, ok := numberInput(field(obj, "updatedAt"))
-	if !ok {
-		return empty
-	}
-	n := config.JSNumber(stamp)
-	if math.IsNaN(n) || n == 0 {
-		n = 0
-	}
-	obj.Members = append(obj.Members, member("data", rows), member("updatedAt", number(n)))
-	encoded, err := jsonx.EncodeWire(obj)
-	if err != nil {
-		return empty
-	}
-	return Snapshot{Object: encoded, UpdatedAt: n}
+	return Snapshot{Object: obj, UpdatedAt: updatedAt}
 }
 
 // WriteSuccess stores valid upstream rows with the supplied refresh time and clears old errors.
@@ -182,7 +97,7 @@ func WriteSuccess(path string, rows jsontext.Value, at time.Time) error {
 	if err != nil {
 		return errors.New("invalid catalog data")
 	}
-	v, err = validRows(v)
+	v, err = modeldata.ValidRows(v)
 	if err != nil {
 		return err
 	}
@@ -246,14 +161,14 @@ func WithPrevious(models, serverRows jsontext.Value, currentPins map[string]stri
 		if !ok {
 			return jsonx.WireValue{}, "", false
 		}
-		v, ok := pins.ParseVersion(id)
+		v, ok := modeldata.ParseVersion(id)
 		if !ok {
 			return jsonx.WireValue{}, "", false
 		}
-		if sign, _ := pins.Compare(id, currentPins[v.Family]); sign != -1 {
+		if sign, _ := modeldata.Compare(id, currentPins[v.Family]); sign != -1 {
 			return jsonx.WireValue{}, "", false
 		}
-		return jsonx.WireValue{Kind: '{', Members: []jsonx.Member{member("id", text(id)), member("display_name", text(pins.DisplayName(id)+" (previous)"))}}, id, true
+		return jsonx.WireValue{Kind: '{', Members: []jsonx.Member{member("id", text(id)), member("display_name", text(modeldata.DisplayName(id)+" (previous)"))}}, id, true
 	})
 }
 

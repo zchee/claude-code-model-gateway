@@ -19,6 +19,7 @@
 package paths
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -278,4 +279,45 @@ func (r Resolver) resolve(name string) (string, error) {
 		return "", errors.New("resolve working directory: not absolute")
 	}
 	return filepath.Join(dir, name), nil
+}
+
+// WithContext returns a copy of r whose environment, home and working directory lookups end with ctx.
+// A lookup that would start after ctx has ended is not started, and a value a lookup returned after ctx
+// ended is discarded: the environment lookup then reports its variable as unset, and the home and working
+// directory lookups return ctx's error. A nil lookup stays nil and the platform is kept. While ctx has not
+// ended the copy resolves every path exactly as r does. An environment lookup cannot report an error, so a
+// caller that must stop with ctx checks it after each method of the copy.
+func (r Resolver) WithContext(ctx context.Context) Resolver {
+	bound := r
+	if env := r.env; env != nil {
+		bound.env = func(key string) (string, bool) {
+			if ctx.Err() != nil {
+				return "", false
+			}
+			value, ok := env(key)
+			if ctx.Err() != nil {
+				return "", false
+			}
+			return value, ok
+		}
+	}
+	// bind wraps a home or working directory lookup in the same checks; its error carries ctx's end.
+	bind := func(lookup func() (string, error)) func() (string, error) {
+		if lookup == nil {
+			return nil
+		}
+		return func() (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			dir, err := lookup()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			return dir, err
+		}
+	}
+	bound.home = bind(r.home)
+	bound.cwd = bind(r.cwd)
+	return bound
 }

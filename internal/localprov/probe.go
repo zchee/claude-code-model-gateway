@@ -46,16 +46,9 @@ const (
 	maxProbeBody = 16 << 20
 )
 
-// probeTransport is the dedicated transport of probes whose client has no transport of its own or
-// names the process-wide default. It never consults the environment's proxy settings and keeps no
-// idle connections, so it outlives no probe. It neither asks for nor decodes a compressed body, as
-// the source sends no Accept-Encoding and reads the bytes as sent, so the size bound counts the bytes
-// on the wire.
-var probeTransport = &http.Transport{
-	Proxy:              nil,
-	DialContext:        (&net.Dialer{}).DialContext,
-	DisableKeepAlives:  true,
-	DisableCompression: true,
+// contextDialer dials one connection.
+type contextDialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // ProbeOptions configures live HTTP probes against local model servers.
@@ -65,6 +58,9 @@ var probeTransport = &http.Transport{
 type ProbeOptions struct {
 	Client  *http.Client
 	Timeout time.Duration
+
+	// dial, when set, dials every connection a probe without a transport of its own makes, redirect hops included.
+	dial contextDialer
 }
 
 // probeResponse is one completed probe: the final status and the bounded body.
@@ -73,22 +69,43 @@ type probeResponse struct {
 	body   []byte
 }
 
-// get issues one GET through the configured client's transport. The redirect policy is always the
-// probe's own and no cookie jar is consulted. A transport failure is returned as a classified,
-// payload-free code such as "ECONNREFUSED"; a body over maxProbeBody is "response too large".
+// get issues one GET through the configured client's transport, or, when the client has none of its
+// own or names the process-wide default, through a probeExchange of this probe alone: when get
+// returns, the dials, connections and goroutines that exchange owns have ended (probeExchange names
+// the platform and library work it does not own). The redirect policy is always the probe's own and
+// no cookie jar is consulted. A transport failure is returned as a classified, payload-free code
+// such as "ECONNREFUSED"; a body whose payload, after the transfer framing is removed and with no
+// content decompression, is over maxProbeBody is "response too large". On the probeExchange path
+// an error is classified as it was when the exchange observed it, and the probe's end, which its
+// checks observe on the probe's and the caller's contexts and record once, is named as recorded,
+// without a context being read to name it.
 func (o ProbeOptions) get(ctx context.Context, target, authorization string) (probeResponse, string) {
 	timeout := o.Timeout
 	if timeout <= 0 {
 		timeout = DefaultProbeTimeout
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var transport http.RoundTripper = probeTransport
+	var transport http.RoundTripper
+	var x *probeExchange
 	if o.Client != nil && o.Client.Transport != nil && o.Client.Transport != http.DefaultTransport {
 		transport = o.Client.Transport
+	} else {
+		// Deferred before the response body's close, so it runs after it, and after the result is
+		// decided: end closes what is still open and joins the watcher before get returns.
+		x = newProbeExchange(ctx, caller, o.dial)
+		defer x.end()
+		transport = x
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: followProbeRedirect}
+	failure := func(err error) string {
+		if x != nil {
+			return failureName(err, target)
+		}
+		return transportFailure(ctx, err, target)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
@@ -100,16 +117,23 @@ func (o ProbeOptions) get(ctx context.Context, target, authorization string) (pr
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return probeResponse{}, transportFailure(ctx, err, target)
+		return probeResponse{}, failure(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody+1))
 	switch {
 	case err != nil:
-		return probeResponse{}, transportFailure(ctx, err, target)
+		return probeResponse{}, failure(err)
 	case len(body) > maxProbeBody:
 		// A body cut at the bound is not the server's answer; the probe counts as unreadable.
 		return probeResponse{}, "response too large"
+	}
+	if x != nil {
+		// A body the exchange had already buffered can finish after the probe's end; on the probe's
+		// own path that is the probe's end, not an answer.
+		if err := x.bound(nil); err != nil {
+			return probeResponse{}, failure(err)
+		}
 	}
 	return probeResponse{status: resp.StatusCode, body: body}, ""
 }
@@ -155,7 +179,15 @@ func origin(u *url.URL) string {
 // addresses or response fragments. Known socket errors keep their errno name as the source reports
 // them; an expired probe deadline reports the source's timeout wording.
 func transportFailure(ctx context.Context, err error, target string) string {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "timeout: " + target
+	}
+	return failureName(err, target)
+}
+
+// failureName names err as transportFailure does, from err alone.
+func failureName(err error, target string) string {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout: " + target
 	}
 	if errno, ok := errors.AsType[syscall.Errno](err); ok {

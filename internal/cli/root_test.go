@@ -42,35 +42,15 @@ func testHome() (string, error) {
 	return sandboxHome, nil
 }
 
-func TestRunStubs(t *testing.T) {
-	tests := map[string]struct{ command string }{
-		"error: setup":          {command: "setup"},
-		"error: login":          {command: "login"},
-		"error: ensure":         {command: "ensure"},
-		"error: readiness-gate": {command: "readiness-gate"},
-		"error: status":         {command: "status"},
-		"error: models":         {command: "models"},
-		"error: catalog":        {command: "catalog"},
-		"error: pin":            {command: "pin"},
-		"error: context-window": {command: "context-window"},
-		"error: env":            {command: "env"},
-		"error: doctor":         {command: "doctor"},
+func TestSourceCommandsWired(t *testing.T) {
+	commands := sourceCommands()
+	if len(commands) != 16 {
+		t.Fatalf("sourceCommands count = %d, want 16", len(commands))
 	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			var stdin, stdout, stderr bytes.Buffer
-			args := []string{"claude-code-model-gateway", tt.command, "--help", "--unknown", "value"}
-			got := Run(args, &stdin, &stdout, &stderr, testEnv(nil).lookup, testHome)
-			if diff := gocmp.Diff(1, got); diff != "" {
-				t.Errorf("exit status mismatch (-want +got):\n%s", diff)
-			}
-			if diff := gocmp.Diff("", stdout.String()); diff != "" {
-				t.Errorf("stdout mismatch (-want +got):\n%s", diff)
-			}
-			if diff := gocmp.Diff("model-gateway: "+tt.command+": not implemented\n", stderr.String()); diff != "" {
-				t.Errorf("stderr mismatch (-want +got):\n%s", diff)
-			}
-		})
+	for _, spec := range commands {
+		if spec.handle == nil {
+			t.Errorf("command %q has nil handler", spec.name)
+		}
 	}
 }
 

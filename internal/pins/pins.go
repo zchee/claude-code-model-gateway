@@ -17,16 +17,12 @@ package pins
 
 import (
 	"cmp"
-	"encoding/json/jsontext"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
-
+	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog/modeldata"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
 )
 
@@ -50,82 +46,24 @@ func aliases() [3]alias {
 }
 
 // Version contains the lowercased family and numeric fields of a concrete model ID.
-type Version struct {
-	Family       string
-	Major, Minor float64
-}
+type Version modeldata.Version
 
 // ParseVersion parses a canonical pin, treating an omitted minor as zero.
 func ParseVersion(id string) (Version, bool) {
-	if !utf8.ValidString(id) {
-		return Version{}, false
-	}
-	rest, ok := strings.CutPrefix(strings.TrimSuffix(id, "[1m]"), "claude-")
-	family, fields, hasMajor := strings.Cut(rest, "-")
-	if !ok || !hasMajor {
-		return Version{}, false
-	}
-	major, minor, hasMinor := strings.Cut(fields, "-")
-	// Longer decimal integers stringify in exponential notation, so none round-trip.
-	if len(major) > 21 || len(minor) > 21 || strings.ContainsRune(minor, '-') {
-		return Version{}, false
-	}
-	if !hasMinor {
-		minor = "0"
-	}
-	v := Version{Family: cases.Lower(language.Und).String(family), Major: config.JSParseInt(major, 10), Minor: config.JSParseInt(minor, 10)}
-	if numberText(v.Major) != major || numberText(v.Minor) != minor {
-		return Version{}, false
-	}
-	return v, true
-}
-
-func numberText(n float64) string {
-	if math.IsNaN(n) {
-		return "NaN"
-	}
-	if math.IsInf(n, 1) {
-		return "Infinity"
-	}
-	return string(jsontext.AppendFloat(nil, n, 64))
+	v, ok := modeldata.ParseVersion(id)
+	return Version(v), ok
 }
 
 // Compare returns the sign of the version difference, or false for unrelated or invalid IDs.
 // Unicode lowercasing uses bounded context: for long families or runs of combining
 // marks after a capital sigma, spellings JavaScript equates may compare as unrelated.
 func Compare(first, second string) (float64, bool) {
-	a, ok := ParseVersion(first)
-	b, valid := ParseVersion(second)
-	if !ok || !valid || a.Family != b.Family {
-		return 0, false
-	}
-	diff := a.Major - b.Major
-	if diff == 0 || math.IsNaN(diff) {
-		diff = a.Minor - b.Minor
-	}
-	if diff == 0 || math.IsNaN(diff) {
-		return diff, true
-	}
-	return math.Copysign(1, diff), true
+	return modeldata.Compare(first, second)
 }
 
 // DisplayName formats a concrete model number, retaining an explicitly written zero minor.
 func DisplayName(id string) string {
-	v, ok := ParseVersion(id)
-	if !ok || v.Family == "" {
-		return id
-	}
-	r, size := utf8.DecodeRuneInString(v.Family)
-	family := v.Family
-	// JavaScript indexes the first UTF-16 unit, not the first code point.
-	if r <= 0xffff {
-		family = cases.Upper(language.Und).String(family[:size]) + family[size:]
-	}
-	name := family + " " + numberText(v.Major)
-	if strings.Count(id, "-") == 3 {
-		name += "." + numberText(v.Minor)
-	}
-	return name
+	return modeldata.DisplayName(id)
 }
 
 // Cache holds normalized pin history from prior detections and catalog refreshes.

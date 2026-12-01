@@ -1,0 +1,39 @@
+# pin and context-window retain option/value validation and reject unknown options with status 2 and no partial writes.
+
+# Valid pin pairs write pins.json and reset with default.
+model-gateway pin --opus claude-opus-5-5[1m] --sonnet default
+exists $WORK/home/.claude/model-gateway/pins.json
+grep 'claude-opus-5-5\[1m\]' $WORK/home/.claude/model-gateway/pins.json
+
+snap pre-pin $WORK/home/.claude/model-gateway/pins.json
+
+! model-gateway pin --unknown value
+want-exit 2
+! model-gateway pin --opus ''
+want-exit 2
+! model-gateway pin --opus
+want-exit 2
+! model-gateway pin --opus not-a-valid-model-id
+want-exit 2
+! stderr 'not-a-valid-model-id'
+
+snap-check pre-pin
+
+# Valid context-window pairs write context-window.json.
+model-gateway context-window --codex 272000 --grok-compact-at 180000
+exists $WORK/home/.claude/model-gateway/context-window.json
+
+snap pre-cw $WORK/home/.claude/model-gateway/context-window.json
+
+! model-gateway context-window --unknown 200000
+want-exit 2
+! model-gateway context-window --claude-compact-at 180000
+want-exit 2
+! model-gateway context-window --codex 100
+want-exit 2
+! model-gateway context-window --codex
+want-exit 2
+! model-gateway context-window --claude 272000
+want-exit 2
+
+snap-check pre-cw

@@ -1,0 +1,39 @@
+# Unknown flags are ignored even after a positional argument only for flag-scanning commands (setup, login, ensure, catalog, env); pin and context-window reject unknown options.
+
+# 1. env ignores --unknown followed by positional before --write-project.
+model-gateway env --unknown positional --write-project
+exists .claude/settings.local.json
+grep 'ANTHROPIC_BASE_URL' .claude/settings.local.json
+rm .claude/settings.local.json
+
+# 2. catalog ignores --unknown followed by positional before --json.
+write-template ${STATE}/catalog.json catalog_tmpl.json
+model-gateway catalog --unknown positional --json
+check-json stdout
+stdout '"schemaVersion":4'
+
+# 3. ensure ignores --unknown followed by positional before --quiet.
+model-gateway ensure --unknown positional --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"hookEventName":"SessionStart"'
+
+# 4. login ignores --unknown followed by positional before --device.
+write-proxy 1.0.0 authed
+model-gateway login --unknown positional --device
+grep 'codex auth device' $WORK/proxy-calls.log
+
+# 5. setup ignores --unknown followed by positional before --preserve-wiring (dispatches into setup without flag-parse error).
+! model-gateway setup --unknown positional --preserve-wiring
+want-exit 1
+stderr 'cannot install an unversioned model-gateway build'
+! stderr 'unknown flag'
+
+# 6. pin and context-window reject unknown flags even after positional arguments.
+! model-gateway pin positional --opus claude-opus-5-5[1m]
+want-exit 2
+! model-gateway context-window positional --codex 272000
+want-exit 2
+
+-- catalog_tmpl.json --
+{"schemaVersion":4,"source":"model-gateway","updatedAt":"2099-01-01T00:00:00Z","writtenBy":"1.0.0","providers":{},"codexReadiness":null,"models":[{"slug":"gpt-6","id":"claude-gpt-6-astra[1m]","label":"GPT-6 Astra","provider":"codex"}]}

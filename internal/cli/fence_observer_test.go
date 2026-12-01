@@ -45,8 +45,9 @@ func TestRunProcessObserverNotPassedToOtherRoutes(t *testing.T) {
 			args:       []string{"model-gateway", "not-a-command"},
 			wantStatus: 1,
 		},
-		"error: stub command does not invoke ObserveWorkerStartFence": {
+		"error: status error does not invoke ObserveWorkerStartFence": {
 			args:       []string{"model-gateway", "status"},
+			env:        map[string]string{"CODEX_GATEWAY_PORT": "not-a-port"},
 			wantStatus: 1,
 		},
 		"error: stop does not invoke ObserveWorkerStartFence": {

@@ -51,9 +51,22 @@ override run_native_process_tests = $(require_test_venue) && (set -eu; \
 	case "$$(uname -s)" in Linux) sum=$$(sha256sum < "$$d/observer"); id=$$(stat -c '%d:%i' "$$d/observer");; \
 	Darwin) sum=$$(shasum -a 256 < "$$d/observer"); id=$$(stat -f '%d:%i' "$$d/observer");; \
 	*) printf '%s\n' 'unsupported native fixture venue' >&2; exit 1;; esac; \
+	inst_imgs=""; inst_ids=""; \
+	for v in 1 2 3 4; do \
+		cc -std=c11 -O2 -Wall -Wextra -Werror -DFIXTURE_JOB=\"$$tag\" -DFIXTURE_VARIANT=$$v \
+			internal/gatewaytest/testdata/native-fixture.c -o "$$d/observer-$$v" >&2; \
+		chmod 0500 "$$d/observer-$$v"; \
+		case "$$(uname -s)" in Linux) vsum=$$(sha256sum < "$$d/observer-$$v"); vid=$$(stat -c '%d:%i' "$$d/observer-$$v");; \
+		Darwin) vsum=$$(shasum -a 256 < "$$d/observer-$$v"); vid=$$(stat -f '%d:%i' "$$d/observer-$$v");; \
+		esac; \
+		inst_imgs="$${inst_imgs:+$${inst_imgs}:}$$d/observer-$$v"; \
+		inst_ids="$${inst_ids:+$${inst_ids},}$$v:$$tag:$${vsum%% *}:$$vid"; \
+	done; \
 	printf 'native fixture build: %ss\n' "$$(($$(date +%s)-start))" >&2; \
-	MODEL_GATEWAY_TEST_NATIVE_IMAGE="$$d/observer" go test $(1) -count=1 -tags process \
-		-ldflags="-X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeFixtureIdentity=$$tag:$${sum%% *}:$$id" ./...)
+	MODEL_GATEWAY_TEST_NATIVE_IMAGE="$$d/observer" \
+	MODEL_GATEWAY_TEST_NATIVE_INSTALLER_IMAGES="$$inst_imgs" \
+	go test $(1) -count=1 -tags process \
+		-ldflags="-X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeFixtureIdentity=$$tag:$${sum%% *}:$$id -X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeInstallerIdentities=$$inst_ids" ./...)
 
 override run_script = if [ -f "hack/$@" ] && [ -x "hack/$@" ]; then \
 		"./hack/$@"; \
@@ -64,7 +77,7 @@ override run_script = if [ -f "hack/$@" ] && [ -x "hack/$@" ]; then \
 TRIPWIRE_NAME ?= phase-0-baseline
 unexport TRIPWIRE_NAME
 
-.PHONY: build vet build-windows fmt fmt-check env-doc lint check-test-venue test test-process test-json test-process-json conformance baseline-node assertion-sites bench tripwire tools
+.PHONY: build vet build-windows fmt fmt-check env-doc lint check-test-venue test test-process test-json test-process-json conformance baseline-node assertion-sites bench bench-ac9 tripwire tools
 
 build:
 	go build ./...
@@ -183,6 +196,9 @@ conformance-static:
 
 conformance baseline-node assertion-sites bench:
 	@$(require_test_venue) && $(run_script)
+
+bench-ac9:
+	@$(require_test_venue) && BENCH_PAIR=1 ./hack/bench
 
 tripwire:
 	@./hack/tripwire compare $(call shell_quote,$(value TRIPWIRE_NAME))

@@ -39,6 +39,19 @@ case ${BENCH_PROBE-} in
     ''|half-close) ;;
     *) printf 'bench: unknown BENCH_PROBE: %s\n' "$BENCH_PROBE" >&2; exit 2 ;;
 esac
+# When set to 1, runs Node and Go side-by-side and emits a paired evidence frame.
+case ${BENCH_PAIR-} in
+    ''|1) ;;
+    *) printf 'bench: unknown BENCH_PAIR: %s\n' "$BENCH_PAIR" >&2; exit 2 ;;
+esac
+if [[ -n ${BENCH_PAIR-} && -n ${BENCH_PROBE-} ]]; then
+    printf 'bench: BENCH_PAIR cannot be combined with BENCH_PROBE\n' >&2
+    exit 2
+fi
+if [[ ${BENCH_PAIR-} == 1 ]] && ! command -v go >/dev/null; then
+    printf 'bench: go must resolve on venue PATH for BENCH_PAIR=1\n' >&2
+    exit 1
+fi
 # The hosted macOS runner keeps each attempt's diagnostics and partial samples
 # here as they are written; the directory must be new and empty so that it
 # holds one attempt only. Other systems ignore it.
@@ -118,7 +131,7 @@ def supervise():
         raise OSError(errno, os.strerror(errno), 'PR_SET_CHILD_SUBREAPER')
     children()  # Refuse before launch if the signal target interface is absent.
 
-    job_deadline = time.monotonic() + 360
+    job_deadline = time.monotonic() + (900 if os.environ.get('BENCH_PAIR') == '1' else 360)
     job_pid = None if stopping() else os.fork()
     if job_pid == 0:
         try:
@@ -620,11 +633,13 @@ def supervise(job, root, work, fixture=''):
             found[identity] = (reason, record['comm'], record['version'])
         return found, unknown
 
+    frame_prefix = b'AC9-BENCH-V1' if os.environ.get('BENCH_PAIR') == '1' else b'NODE-BENCH-V1'
+
     def harness_frame():
         # The frame the harness writes only after a complete, successful run.
         with open(work + '/result', 'rb') as file:
             parts = file.read().rstrip(b'\n').split(b' ')
-        if len(parts) != 3 or parts[0] != b'NODE-BENCH-V1':
+        if len(parts) != 3 or parts[0] != frame_prefix:
             raise ValueError('no evidence frame from the harness')
         payload = base64.b64decode(parts[2], validate=True)
         if hashlib.sha256(payload).hexdigest().encode() != parts[1]:
@@ -645,7 +660,7 @@ def supervise(job, root, work, fixture=''):
         raw = gzip.decompress(payload) + (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
         payload = gzip.compress(raw, mtime=0)
         with open(path + '.new', 'xb') as file:
-            file.write(b'NODE-BENCH-V1 ' + hashlib.sha256(payload).hexdigest().encode() + b' ' +
+            file.write(frame_prefix + b' ' + hashlib.sha256(payload).hexdigest().encode() + b' ' +
                        base64.b64encode(payload) + b'\n')
         os.replace(path + '.new', path)
 
@@ -670,7 +685,7 @@ def supervise(job, root, work, fixture=''):
     previous = {(pid, record['start']) for pid, record in processes.items()}
 
     # The hosted runner is slower than the Linux venue; the budget is larger.
-    job_deadline = time.monotonic() + 600
+    job_deadline = time.monotonic() + (900 if os.environ.get('BENCH_PAIR') == '1' else 600)
     job_pid = None if stopping() else os.fork()
     if job_pid == 0:
         try:
@@ -883,7 +898,16 @@ run_job() {
     "${clean[@]}" "npm_config_cache=$work/npm-cache" \
         npm --prefix "$plugin" ci --ignore-scripts --no-audit --no-fund >&2
 
-    exec "${clean[@]}" node --input-type=commonjs - "$plugin" "$work" ${BENCH_PROBE:+"$BENCH_PROBE"} > "$work/result" <<'JS'
+    local mode=${BENCH_PROBE-} go_bin='' plugin_version
+    if [[ ${BENCH_PAIR-} == 1 ]]; then
+        mode=pair
+        plugin_version=$("${clean[@]}" node -e "process.stdout.write(require(process.argv[1]).version)" "$plugin/.claude-plugin/plugin.json")
+        go_bin=$work/bin/model-gateway
+        "${clean[@]}" ${GOCACHE:+"GOCACHE=$GOCACHE"} ${GOMODCACHE:+"GOMODCACHE=$GOMODCACHE"} ${GOTOOLCHAIN:+"GOTOOLCHAIN=$GOTOOLCHAIN"} \
+            go build -C "$root" -ldflags "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=$plugin_version" -o "$go_bin" . >&2
+    fi
+
+    exec "${clean[@]}" node --input-type=commonjs - "$plugin" "$work" ${mode:+"$mode"} ${go_bin:+"$go_bin"} > "$work/result" <<'JS'
 'use strict';
 const assert = require('node:assert/strict');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
@@ -897,9 +921,11 @@ const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { gzipSync } = require('node:zlib');
 
-const [plugin, work, probeSelection = ''] = process.argv.slice(2);
-assert(['', 'half-close'].includes(probeSelection), `unknown probe selection: ${probeSelection}`);
+const [plugin, work, probeSelection = '', goBin = ''] = process.argv.slice(2);
+assert(['', 'half-close', 'pair'].includes(probeSelection), `unknown mode selection: ${probeSelection}`);
 const halfClose = probeSelection === 'half-close';
+const paired = probeSelection === 'pair';
+if (paired) assert(goBin, 'paired benchmark requires go binary path');
 const cli = path.join(plugin, 'bin/model-gateway.js');
 const { writeCommandLauncher } = require(path.join(plugin, 'hooks/registry-writer.js'));
 const pluginVersion = require(path.join(plugin, '.claude-plugin/plugin.json')).version;
@@ -964,8 +990,17 @@ if (halfClose) Object.assign(commands, {
   make: 'make -- bench with BENCH_PROBE=half-close in the environment → ./hack/venue-check && ./hack/bench',
   harness: `${commands.harness} half-close`,
 });
+if (paired) Object.assign(commands, {
+  run: 'VENUE_HOST=debian-13-trixie.gaudiy-platform ./hack/remote run bench-ac9',
+  make: 'make -- bench-ac9 → ./hack/venue-check && BENCH_PAIR=1 ./hack/bench',
+  harness: `${commands.harness} pair "$GO_BIN"`,
+  goBuild: 'go build -C "$ROOT" -ldflags "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=$PLUGIN_VERSION" -o "$GO_BIN" .',
+  goSupervisor: '"$GO_BIN" serve-shim',
+  goReadiness: '"$GO_BIN" readiness-gate',
+});
 const run = { commit, rootTree, pluginTree, pluginVersion, commands, settings,
-  ...(halfClose ? { probe: 'half-close', halfCloseSettings } : {}) };
+  ...(halfClose ? { probe: 'half-close', halfCloseSettings } : {}),
+  ...(paired ? { pair: true } : {}) };
 const command = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', env: launchEnv }).trim();
 const date = () => darwin ? command('perl', ...utcMicroseconds) : command('date', '-u', '+%Y-%m-%dT%H:%M:%S.%NZ');
 const load = () => ({ at: date(), averages: os.loadavg() });
@@ -1096,7 +1131,7 @@ function request(port, url, body) {
   });
 }
 
-function gateway(commandName, home, upstreams) {
+function gateway(commandName, home, upstreams, runtime = 'node') {
   fs.mkdirSync(home);
   // The application environment this launch is given; the IPC channel the
   // fixture shutdown needs makes Node add its own transport variables at spawn.
@@ -1113,7 +1148,9 @@ function gateway(commandName, home, upstreams) {
   // sun_path on macOS holds 104 bytes, including the terminating NUL.
   if (darwin) assert(Buffer.byteLength(env.CODEX_GATEWAY_SOCKET_PATH) < 104, `socket path too long: ${env.CODEX_GATEWAY_SOCKET_PATH}`);
   fs.writeFileSync(env.CODEX_GATEWAY_HOSTS_FILE, '');
-  const child = spawn(node, [cli, commandName], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const child = runtime === 'go' ?
+    spawn(goBin, [commandName], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] }) :
+    spawn(node, [cli, commandName], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -1123,8 +1160,8 @@ function gateway(commandName, home, upstreams) {
   // A spawn error can arrive before the readiness poll enters its stop path.
   void status.catch(() => {});
   const state = path.join(home, '.claude/model-gateway');
-  const topology = { child, env, home, state, port: null, workerPid: null, workerPort: null };
-  const diagnostic = () => `${commandName}: ${stdout}${stderr}`;
+  const topology = { child, env, home, state, runtime, port: null, workerPid: null, workerPort: null };
+  const diagnostic = () => `${runtime}:${commandName}: ${stdout}${stderr}`;
   topology.ready = async () => {
     const began = performance.now();
     while (elapsed(began) < settings.timeoutMs && child.exitCode === null && child.signalCode === null) {
@@ -1157,9 +1194,12 @@ function gateway(commandName, home, upstreams) {
     throw new Error(`listener not ready: ${diagnostic()}`);
   };
   topology.stop = async () => {
-    if (child.exitCode === null && child.signalCode === null && child.connected) {
-      if (commandName === 'serve-shim') child.send({ type: 'fixture-shutdown' }, (err) => { if (err) child.kill('SIGTERM'); });
-      else child.disconnect();
+    if (child.exitCode === null && child.signalCode === null) {
+      if (runtime === 'go') child.kill('SIGTERM');
+      else if (child.connected) {
+        if (commandName === 'serve-shim') child.send({ type: 'fixture-shutdown' }, (err) => { if (err) child.kill('SIGTERM'); });
+        else child.disconnect();
+      }
     }
     let outcome;
     try { outcome = await reapChild(child, status, `stop ${commandName}`); }
@@ -1265,18 +1305,29 @@ const rss = darwin ? (pid) => {
 } : linuxRSS;
 
 function readinessFixture(shim) {
-  const { home, state, port, child, env } = shim;
-  const plugins = path.join(home, '.claude/plugins');
-  fs.mkdirSync(plugins, { recursive: true });
-  fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'model-gateway@fixture': [{ version: pluginVersion, installPath: plugin }] } }));
-  fs.writeFileSync(path.join(state, 'guardian.pid'), String(child.pid));
-  fs.writeFileSync(path.join(state, 'guardian.pid.json'), JSON.stringify({ pid: child.pid, command: `node "${cli}" serve-shim` }));
-  const { file } = writeCommandLauncher({ home });
+  const { home, state, port, child, env, runtime } = shim;
   const hookEnv = { ...env, CODEX_GATEWAY_PORT: String(port), CODEX_GATEWAY_WORKER_PORT: String(port), ANTHROPIC_BASE_URL: portURL(port) };
   const payload = JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: home });
+  let spawnCmd = goBin, spawnArgs = ['readiness-gate'];
+  if (runtime === 'go') {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude/settings.local.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: portURL(port) },
+      enabledPlugins: { 'model-gateway@claude-code-model-gateway': true },
+    }));
+  } else {
+    const plugins = path.join(home, '.claude/plugins');
+    fs.mkdirSync(plugins, { recursive: true });
+    fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'model-gateway@fixture': [{ version: pluginVersion, installPath: plugin }] } }));
+    fs.writeFileSync(path.join(state, 'guardian.pid'), String(child.pid));
+    fs.writeFileSync(path.join(state, 'guardian.pid.json'), JSON.stringify({ pid: child.pid, command: `node "${cli}" serve-shim` }));
+    const { file } = writeCommandLauncher({ home });
+    spawnCmd = node;
+    spawnArgs = [file, 'readiness-gate'];
+  }
   return { env: hookEnv, invoke: async () => {
     const began = performance.now();
-    const hook = spawn(node, [file, 'readiness-gate'], { cwd: home, env: hookEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const hook = spawn(spawnCmd, spawnArgs, { cwd: home, env: hookEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     let output = '';
     hook.stdout.on('data', (c) => { output += c; });
     hook.stderr.on('data', (c) => { output += c; });
@@ -1292,11 +1343,12 @@ function readinessFixture(shim) {
 
 async function measure(shim, index) {
   const hook = readinessFixture(shim);
-  const sample = (action, boundary, values) => records.push(record('load', { series: index, action, boundary, ...values }));
-  records.push(record('environment', { series: index, supervisor: envForReport(shim.env), readiness: envForReport(hook.env), workerPort: shim.workerPort }));
+  const tag = paired ? { runtime: shim.runtime } : {};
+  const sample = (action, boundary, values) => records.push(record('load', { ...tag, series: index, action, boundary, ...values }));
+  records.push(record('environment', { ...tag, series: index, supervisor: envForReport(shim.env), readiness: envForReport(hook.env), workerPort: shim.workerPort }));
   sample('readiness', 'start', load());
   for (let i = 0; i < settings.warmups + settings.readinessRuns; i++) {
-    records.push(record('readiness', { series: index, sample: i, warmup: i < settings.warmups, wallMs: await hook.invoke() }));
+    records.push(record('readiness', { ...tag, series: index, sample: i, warmup: i < settings.warmups, wallMs: await hook.invoke() }));
   }
   sample('readiness', 'end', load());
   sample('ttfb', 'start', load());
@@ -1305,7 +1357,7 @@ async function measure(shim, index) {
     assert.equal(result.status, 200);
     assert.equal(result.body, response, 'response was not the entire fixture SSE stream');
     assert(result.ttfbMs > 0);
-    records.push(record('ttfb', { series: index, sample: i, warmup: i < settings.warmups, ttfbMs: result.ttfbMs }));
+    records.push(record('ttfb', { ...tag, series: index, sample: i, warmup: i < settings.warmups, ttfbMs: result.ttfbMs }));
   }
   sample('ttfb', 'end', load());
   sample('rss', 'start', load());
@@ -1319,7 +1371,7 @@ async function measure(shim, index) {
   assert.equal(parentPID(shim.workerPid), pid);
   const supervisorKiB = rss(pid), workerKiB = rss(shim.workerPid);
   // The macOS value is ps resident set size, not Linux VmRSS: the record names it.
-  records.push(record('rss', { series: index, idleMs, supervisorKiB, workerKiB, sumKiB: supervisorKiB + workerKiB,
+  records.push(record('rss', { ...tag, series: index, idleMs, supervisorKiB, workerKiB, sumKiB: supervisorKiB + workerKiB,
     ...(darwin ? { metric: 'darwin-ps-rss-kib' } : {}) }));
   sample('rss', 'end', load());
 }
@@ -1651,7 +1703,7 @@ async function main() {
     assert(cores > 0, darwin ? 'no core count from sysctl hw.physicalcpu' : 'no processor topology from lscpu');
     records.push(record('run', { ...run, started: date(), machine: { cpu: os.cpus()[0].model, logicalCPUs: os.cpus().length, cores,
       availableCPUs: os.availableParallelism(), memoryBytes: os.totalmem(), kernel: command('uname', '-srvm'),
-      node: process.version, npm: command('npm', '--version'),
+      node: process.version, ...(paired ? { go: command('go', 'version') } : {}), npm: command('npm', '--version'),
       ajv: require(path.join(plugin, 'node_modules/ajv/package.json')).version,
       ...(darwin ? { system: { version: command('/usr/bin/sw_vers', '-productVersion'), build: command('/usr/bin/sw_vers', '-buildVersion'),
         model: command('/usr/sbin/sysctl', '-n', 'hw.model') } } : {}) },
@@ -1674,6 +1726,14 @@ async function main() {
           }
         }
       } finally { await topology.stop(); }
+    } else if (paired) {
+      for (let i = 1; i <= settings.series; i++) {
+        for (const runtime of ['node', 'go']) {
+          const shim = gateway('serve-shim', path.join(work, `shim-${runtime}-${i}`), upstreams, runtime);
+          try { await shim.ready(); await measure(shim, i); }
+          finally { await shim.stop(); }
+        }
+      }
     } else {
       for (let i = 1; i <= settings.series; i++) {
         const shim = gateway('serve-shim', path.join(work, `shim-${i}`), upstreams);
@@ -1710,10 +1770,12 @@ async function main() {
   }
   if (errors.length) throw new AggregateError(errors, 'benchmark job failed');
   // The half-close run has no fixed count of completed streams, so it records the count without asserting one.
-  if (!halfClose) assert.equal(usage.usagePosts(), settings.series * (settings.warmups + settings.ttfbRuns), 'expected one usage record per completed stream');
+  const expectedStreams = (paired ? 2 : 1) * settings.series * (settings.warmups + settings.ttfbRuns);
+  if (!halfClose) assert.equal(usage.usagePosts(), expectedStreams, 'expected one usage record per completed stream');
   records.push(record('end', { ended: date(), ownedProcessesAndListenersGone: true, usagePosts: usage.usagePosts() }));
   const payload = gzipSync(records.map((r) => JSON.stringify(r)).join('\n') + '\n');
-  process.stdout.write(`NODE-BENCH-V1 ${createHash('sha256').update(payload).digest('hex')} ${payload.toString('base64')}\n`);
+  const framePrefix = paired ? 'AC9-BENCH-V1' : 'NODE-BENCH-V1';
+  process.stdout.write(`${framePrefix} ${createHash('sha256').update(payload).digest('hex')} ${payload.toString('base64')}\n`);
 }
 main().catch((error) => {
   console.error(error);
@@ -1755,8 +1817,10 @@ cleanup() {
     # like other venue targets, even if the remote reader delays delivery.
     if (( ${#logs[@]} )) && ! cat -- "${logs[@]}" 9<&- >&2; then rc=1; fi
     if (( rc == 0 )); then
+        local expected_prefix=NODE-BENCH-V1
+        if [[ ${BENCH_PAIR-} == 1 ]]; then expected_prefix=AC9-BENCH-V1; fi
         if ! bounded 10 "$root/hack/venue-check" 9<&- ||
-           ! IFS= read -r result < "$work/result" || [[ $result != NODE-BENCH-V1\ * ]]; then
+           ! IFS= read -r result < "$work/result" || [[ $result != "$expected_prefix "* ]]; then
             printf 'bench: missing valid evidence or venue check failed\n' >&2
             rc=1
         fi

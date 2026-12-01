@@ -1,0 +1,31 @@
+# Retired env mode switches exit 2 with usage guidance, and mutually exclusive env flags also exit 2.
+
+! model-gateway env --mode default
+want-exit 2
+! stdout .
+stderr '^model-gateway: env --mode was removed\. Use env --write-project'
+
+! model-gateway env --mode compat
+want-exit 2
+! stdout .
+stderr '^model-gateway: env --mode was removed\. Use env --write-project'
+
+! model-gateway env --show-mode
+want-exit 2
+! stdout .
+stderr '^model-gateway: env --show-mode was removed\. Use env --write-project'
+
+! model-gateway env --write-project --write-user
+want-exit 2
+! stdout .
+stderr '^model-gateway: '
+
+! model-gateway env --reconcile
+want-exit 2
+! stdout .
+stderr '^model-gateway: '
+
+! model-gateway env --write-project --reconcile
+want-exit 2
+! stdout .
+stderr '^model-gateway: '

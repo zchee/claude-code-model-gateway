@@ -1,0 +1,86 @@
+# ensure --quiet and plain outcome matrix across missing binary, start failure, buffered failure, legacy endpoint, and completion.
+
+# 1. Binary missing, unwired: quiet exits 0 with SessionStart JSON; plain exits 0 with log notice.
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"hookEventName":"SessionStart"'
+stdout '"systemMessage":"model-gateway is installed but not set up'
+
+model-gateway ensure
+stdout 'model-gateway is installed but not set up'
+
+# 2. Binary missing, wired: quiet exits 0 with SessionStart JSON notice; plain exits 1 on stderr.
+write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"systemMessage":"Codex dispatch refused: claude-code-proxy is missing'
+
+! model-gateway ensure
+want-exit 1
+stderr 'Codex dispatch refused: claude-code-proxy is missing'
+
+# 3. Start not ok (foreign port holder on gateway port, valid proxy): quiet exits 0 with JSON notice; plain exits 1 on stderr.
+write-proxy 1.0.0 authed
+mock-shim foreign
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"systemMessage":"model-gateway could not start:'
+
+! model-gateway ensure
+want-exit 1
+stderr 'model-gateway could not start:'
+
+# 4. Thrown/fatal error after buffered repair notice flushes single JSON to stdout, writes stderr diagnostic, and exits 1.
+write-template ${PROJECT}/.claude/settings.json orphan_shared.json
+write-proxy 1.0.0 authed 0777
+
+! model-gateway ensure --quiet
+want-exit 1
+check-json stdout
+no-trailing-nl stdout
+stdout '"systemMessage":"model-gateway: repaired leftover gateway settings'
+stderr '^model-gateway: unsafe proxy binary'
+
+! model-gateway ensure
+want-exit 1
+stderr '^model-gateway: unsafe proxy binary'
+
+# 5. Completed ready path: plain ensures discovery cache and prints status; subsequent quiet emits additionalContext without systemMessage.
+write-proxy 1.0.0 authed 0700
+mock-shim healthy
+mock-proxy
+
+model-gateway ensure
+stdout 'Codex readiness: ready'
+exists ${HOME}/.claude/cache/gateway-models.json
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"additionalContext":"[^"]*discovery cache: unchanged'
+! stdout 'systemMessage'
+
+# 6. Start not ok, wait cut short: sleeper child stays alive without binding /healthz across the quiet wait window; ensure --quiet exits 0 with JSON notice and records ensure-hook-wait-cut-short.
+reset-shim
+write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
+write-sleeper-exe ${WORK}/bin/slow-shim ${WORK}/slow-shim.pid
+set-exe ${WORK}/bin/slow-shim
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+stdout '"systemMessage":"model-gateway is still starting; retry the Codex model in a few seconds"'
+grep '"ensure-hook-wait-cut-short"' ${STATE}/logs/lifecycle.jsonl
+
+kill-pidfile ${WORK}/slow-shim.pid
+set-exe default
+
+-- wired_settings.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+-- orphan_shared.json --
+{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"1"}}

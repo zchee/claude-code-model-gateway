@@ -30,13 +30,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
@@ -441,69 +439,6 @@ func descriptorOf(t *testing.T, fd uint32, f *os.File, access uint8, appendMode 
 	return NativeDescriptor{FD: fd, Mode: id.mode & (syscall.S_IFMT | 0o7777), Dev: id.dev, Ino: id.ino, Rdev: id.rdev, Access: access, Append: appendMode}
 }
 
-// The Darwin proc_info system call lists a process's open descriptors. The numbers are those of <sys/syscall.h>,
-// <sys/proc_info.h> and xnu's proc_info_private.h; the golang.org/x/sys module has no wrapper for the call.
-const (
-	darwinSysProcInfo  = 336 // SYS_proc_info.
-	darwinCallPIDInfo  = 2   // PROC_INFO_CALL_PIDINFO.
-	darwinListFDs      = 1   // PROC_PIDLISTFDS.
-	darwinFDInfoLength = 8   // sizeof(struct proc_fdinfo): an int32 descriptor and a uint32 type.
-)
-
-// darwinOpenSlots returns every open descriptor of this process from one complete kernel list. The kernel copies
-// at most the buffer's capacity, so a list that fills its buffer may be truncated and is fetched again larger.
-func darwinOpenSlots() ([]int, error) {
-	pid := uintptr(os.Getpid())
-	estimate, _, errno := syscall.Syscall6(darwinSysProcInfo, darwinCallPIDInfo, pid, darwinListFDs, 0, 0, 0)
-	if errno != 0 {
-		return nil, fmt.Errorf("size the descriptor list: %w", errno)
-	}
-	capacity := int(estimate)/darwinFDInfoLength + 64
-	for range 4 {
-		buf := make([]byte, capacity*darwinFDInfoLength)
-		n, _, errno := syscall.Syscall6(darwinSysProcInfo, darwinCallPIDInfo, pid, darwinListFDs, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if errno != 0 {
-			return nil, fmt.Errorf("list descriptors: %w", errno)
-		}
-		if int(n) > len(buf) || int(n)%darwinFDInfoLength != 0 {
-			return nil, fmt.Errorf("malformed descriptor list of %d bytes", n)
-		}
-		if int(n) == len(buf) {
-			capacity *= 2
-			continue
-		}
-		slots := make([]int, 0, int(n)/darwinFDInfoLength)
-		for rec := buf[:n]; len(rec) > 0; rec = rec[darwinFDInfoLength:] {
-			slots = append(slots, int(int32(binary.NativeEndian.Uint32(rec))))
-		}
-		return slots, nil
-	}
-	return nil, errors.New("the descriptor list stayed truncated")
-}
-
-// linuxOpenSlots returns every open descriptor of this process from procfs, and the descriptor of the listing
-// itself, which the caller excludes.
-func linuxOpenSlots() ([]int, int, error) {
-	fd, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, -1, err
-	}
-	dir := os.NewFile(uintptr(fd), "/proc/self/fd")
-	names, err := dir.Readdirnames(-1)
-	if err := errors.Join(err, dir.Close()); err != nil {
-		return nil, -1, err
-	}
-	slots := make([]int, 0, len(names))
-	for _, name := range names {
-		slot, err := strconv.Atoi(name)
-		if err != nil || slot < 0 || strconv.Itoa(slot) != name {
-			return nil, -1, fmt.Errorf("unexpected descriptor entry %q", name)
-		}
-		slots = append(slots, slot)
-	}
-	return slots, fd, nil
-}
-
 // nativeMaxReportSlots is the most descriptor records one REPORT carries: its 4096-byte payload holds the 57-byte
 // fixed part and 34 bytes per record.
 const nativeMaxReportSlots = (4096 - 57) / 34
@@ -521,17 +456,7 @@ type nativeAmbient struct {
 // positive control, and records number, type, device and inode of every remaining descriptor without close-on-exec.
 // The enumeration descriptor and the child's destination slots, which the launch replaces, are excluded.
 func nativeAmbientSample(passed []*os.File) ([]nativeAmbient, error) {
-	var slots []int
-	enumeration := -1
-	var err error
-	switch runtime.GOOS {
-	case "linux":
-		slots, enumeration, err = linuxOpenSlots()
-	case "darwin":
-		slots, err = darwinOpenSlots()
-	default:
-		err = fmt.Errorf("no complete descriptor inventory on %s", runtime.GOOS)
-	}
+	slots, enumeration, err := openProcessFDSlots()
 	if err != nil {
 		return nil, fmt.Errorf("incomplete inventory: %w", err)
 	}

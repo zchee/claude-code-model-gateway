@@ -35,6 +35,7 @@
 #elif defined(__APPLE__)
   #include <libproc.h>
   #include <mach-o/dyld.h>
+  #include <sys/acl.h>
   #include <sys/proc_info.h>
   #include <sys/ucred.h>
 #else
@@ -46,6 +47,13 @@
 #endif
 
 _Static_assert(sizeof(FIXTURE_JOB) == 33, "FIXTURE_JOB must hold 32 hexadecimal digits");
+
+#ifndef FIXTURE_VARIANT
+  #define FIXTURE_VARIANT 0
+#endif
+
+_Static_assert(FIXTURE_VARIANT == 0 || (FIXTURE_VARIANT >= 1 && FIXTURE_VARIANT <= 4),
+               "FIXTURE_VARIANT must be 0 or 1..4");
 
 extern char **environ;
 
@@ -78,17 +86,28 @@ enum {
   OP_WORKER_EXIT = 18,
   OP_WORKER_EXITING = 19,
   OP_WORKER_DENIED = 20,
+  OP_OUTPUT = 15,
+  OP_COMPLETED = 16,
+  OP_LOGIN_EXIT = 15,
+  OP_LOGIN_KILL = 16,
+  OP_LOGIN_HOLD = 17,
+  OP_LOGIN_ARMED = 18,
+  OP_LOGIN_INPUT = 19,
+  OP_LOGIN_MARK = 20,
+  OP_LOGIN_MARKED = 21,
 };
 
-#define FRAME_HEADER   10
-#define MAX_PAYLOAD    4096
-#define SECRET_LEN     16
-#define NS_PER_SEC     INT64_C(1000000000)
-#define NS_PER_MS      INT64_C(1000000)
-#define NO_DEADLINE    INT64_MAX
-#define REPORT_FIXED   57
-#define REPORT_RECORD  34
-#define DETACHED_ADMIT 17
+#define FRAME_HEADER        10
+#define MAX_PAYLOAD         4096
+#define SECRET_LEN          16
+#define NS_PER_SEC          INT64_C(1000000000)
+#define NS_PER_MS           INT64_C(1000000)
+#define NO_DEADLINE         INT64_MAX
+#define REPORT_FIXED        57
+#define REPORT_RECORD       34
+#define DETACHED_ADMIT      17
+#define LOGIN_REPORT_HEADER 9
+#define LOGIN_MAX_INPUT     64
 
 // The worker family. One staged image answers "version" and "serve-worker"; the tickets file beside it holds a bank
 // of one-use tickets for each, and the CHALLENGE names the ticket the controller expects by its index in the bank.
@@ -136,6 +155,8 @@ struct fixture {
   uint8_t cap[SECRET_LEN];
   uint8_t gcap[SECRET_LEN];
   int has_gcap;
+  uint64_t ticket_dev;
+  uint64_t ticket_ino;
   int64_t entry;
   int sock;
   int lifeline;  // Read end held by the grandchild; end-of-file means the stand-in wants it gone.
@@ -257,6 +278,7 @@ static int arm_alarm(const struct itimerval *timer) {
   return sigprocmask(SIG_UNBLOCK, &alarm_only, NULL);
 }
 
+#if FIXTURE_VARIANT == 0
 // Sets the running alarm to expire lifetime seconds after start. The roles that run less than the initial fail-safe
 // shorten it; the worker extends it once, measured from the same entry, as soon as its invocation is identified.
 static void alarm_from_entry(int64_t start, int lifetime) {
@@ -275,6 +297,7 @@ static void alarm_from_entry(int64_t start, int lifetime) {
     _exit(EXIT_OBSERVATION);
   }
 }
+#endif
 
 static int ignore_sigpipe(void) {
   struct sigaction action;
@@ -311,6 +334,7 @@ static int decode_hex(const char *text, size_t len, uint8_t *out) {
   return 0;
 }
 
+#if FIXTURE_VARIANT == 0
 // The executed image path comes from the kernel or the loader, never from argv.
 static int executed_path(char *out, size_t size) {
 #if defined(__linux__)
@@ -346,6 +370,7 @@ static int clean_absolute(const char *path) {
   }
   return 1;
 }
+#endif
 
 // Parses a canonical positive decimal greater than one; returns the end of the digits or NULL.
 static const char *parse_pid(const char *p, pid_t *out) {
@@ -385,6 +410,7 @@ static int parse_hex_field(const char **cursor, uint8_t *out, char *text) {
   return 0;
 }
 
+#if FIXTURE_VARIANT == 0
 // Parses a canonical unsigned decimal that fits in 64 bits; returns the end of the digits or NULL.
 static const char *parse_u64(const char *p, uint64_t *out) {
   uint64_t value = 0;
@@ -403,10 +429,88 @@ static const char *parse_u64(const char *p, uint64_t *out) {
   return p;
 }
 
+static uint64_t normalize_dev_u64(dev_t d) {
+#if defined(__APPLE__)
+  return (uint64_t)(uint32_t)d;
+#else
+  return (uint64_t)d;
+#endif
+}
+
+static const char *parse_u64_decimal(const char *p, uint64_t *out) {
+  uint64_t value = 0;
+  if (*p < '0' || *p > '9') {
+    return NULL;
+  }
+  if (*p == '0') {
+    if (p[1] >= '0' && p[1] <= '9') {
+      return NULL;
+    }
+    *out = 0;
+    return p + 1;
+  }
+  while (*p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (value > (UINT64_MAX - digit) / 10) {
+      return NULL;
+    }
+    value = value * 10 + digit;
+    p++;
+  }
+  *out = value;
+  return p;
+}
+
+static int parse_login_locator(struct fixture *f) {
+  static const char suffix[] = "/.claude/model-gateway/bin/claude-code-proxy";
+  size_t exe_len = strlen(f->exe);
+  size_t suf_len = sizeof suffix - 1;
+  char home_base[256];
+  const char *home_end;
+  const char *home_start;
+  const char *p;
+  uint8_t id_bytes[SECRET_LEN];
+  if (exe_len <= suf_len || memcmp(f->exe + exe_len - suf_len, suffix, suf_len) != 0) {
+    return -1;
+  }
+  home_end = f->exe + exe_len - suf_len;
+  home_start = home_end;
+  while (home_start > f->exe && home_start[-1] != '/') {
+    home_start--;
+  }
+  if (home_start == f->exe || home_end <= home_start || (size_t)(home_end - home_start) >= sizeof home_base) {
+    return -1;
+  }
+  memcpy(home_base, home_start, (size_t)(home_end - home_start));
+  home_base[home_end - home_start] = '\0';
+  if (strncmp(home_base, "mgwf1.p.", 8) != 0) {
+    return -1;
+  }
+  p = home_base + 8;
+  p = parse_pid(p, &f->controller);
+  if (p == NULL || *p++ != '.') {
+    return -1;
+  }
+  if (parse_hex_field(&p, id_bytes, f->id) != 0 || *p++ != '.') {
+    return -1;
+  }
+  p = parse_u64_decimal(p, &f->ticket_dev);
+  if (p == NULL || *p++ != '.') {
+    return -1;
+  }
+  p = parse_u64_decimal(p, &f->ticket_ino);
+  if (p == NULL || *p != '\0' || f->ticket_ino == 0) {
+    return -1;
+  }
+  f->role = 'p';
+  return 0;
+}
+
 // The basename grammar is mgwf1.<role>.<controller-pid>.<id>.<cap>[.<gcap>]; only a stand-in may carry gcap and the
 // grandchild role is never accepted at image entry. The worker family and the scripted role carry no capability in
 // their name: mgwf1.<w|a>.<controller-pid>.<id>.<tickets-dev>.<tickets-ino> names the tickets file beside the image
-// by its identity.
+// by its identity. Login proxy binaries use the home locator naming
+// mgwf1.p.<controller-pid>.<id>.<ticket-dev>.<ticket-ino> above .claude/model-gateway/bin/claude-code-proxy.
 static int parse_locator(struct fixture *f) {
   const char *base;
   const char *p;
@@ -415,6 +519,9 @@ static int parse_locator(struct fixture *f) {
     return -1;
   }
   base = strrchr(f->exe, '/') + 1;
+  if (strcmp(base, "claude-code-proxy") == 0) {
+    return parse_login_locator(f);
+  }
   if (strncmp(base, "mgwf1.", 6) != 0) {
     return -1;
   }
@@ -462,6 +569,7 @@ static int parse_locator(struct fixture *f) {
   }
   return *p == '\0' ? 0 : -1;
 }
+#endif
 
 static int poll_timeout(int64_t deadline) {
   int64_t left;
@@ -507,6 +615,7 @@ static void decide_liveness_end(void) {
   _exit(0);
 }
 
+#if FIXTURE_VARIANT == 0
 // Polls liveness without waiting, retrying an interrupted poll, and returns 1 once its end was seen.
 static int liveness_gone(int fd) {
   struct pollfd pfd;
@@ -530,6 +639,7 @@ static int liveness_gone(int fd) {
     }
   }
 }
+#endif
 
 // Waits until fd is ready for events. The grandchild's lifeline ends it without a signal; the end of a worker's
 // liveness, watched while it waits for admission, ends it cleanly.
@@ -626,6 +736,7 @@ static void put_u64(uint8_t *p, uint64_t v) {
   }
 }
 
+#if FIXTURE_VARIANT == 0
 static uint64_t get_u64(const uint8_t *p) {
   uint64_t v = 0;
   for (int i = 0; i < 8; i++) {
@@ -633,6 +744,7 @@ static uint64_t get_u64(const uint8_t *p) {
   }
   return v;
 }
+#endif
 
 static void send_frame(const struct fixture *f, uint8_t op, const uint8_t *payload, size_t len, int64_t deadline) {
   uint8_t frame[FRAME_HEADER + MAX_PAYLOAD];
@@ -827,6 +939,7 @@ static void handshake(struct fixture *f, const uint8_t *cap, uint8_t *admission,
   expect_frame(f, OP_ADMIT, admission, capacity, admit, deadline);
 }
 
+#if FIXTURE_VARIANT == 0
 static void encode_slot_mode(struct slot *s, const struct stat *st, int flags) {
   s->mode = (uint32_t)(st->st_mode & (S_IFMT | 07777));
   s->dev = (uint64_t)st->st_dev;
@@ -1293,6 +1406,646 @@ static int run_hang(struct fixture *f) {
   _exit(EXIT_PROTOCOL);
 }
 
+static void record_stdio_slot(int fd, struct slot *out) {
+  struct stat st;
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fstat(fd, &st) != 0) {
+    _exit(EXIT_OBSERVATION);
+  }
+  out->fd = fd;
+  switch (flags & O_ACCMODE) {
+    case O_RDONLY:
+      out->access = 0;
+      break;
+    case O_WRONLY:
+      out->access = 1;
+      break;
+    case O_RDWR:
+      out->access = 2;
+      break;
+    default:
+      _exit(EXIT_OBSERVATION);
+  }
+  encode_slot_mode(out, &st, flags);
+#if defined(__APPLE__)
+  normalize_devices(out, &st);
+#endif
+}
+
+static void load_login_evidence(struct fixture *f, uint64_t *exec_dev, uint64_t *exec_ino) {
+  char bin_dir[PATH_MAX];
+  const char *slash = strrchr(f->exe, '/');
+  int bin_fd;
+  int ticket_fd;
+  int staged_fd;
+  struct stat st_bin;
+  struct stat st_ticket;
+  struct stat st_staged;
+  size_t done = 0;
+  uint8_t extra;
+  ssize_t n;
+  if (slash == NULL || slash == f->exe || (size_t)(slash - f->exe) >= sizeof bin_dir) {
+    _exit(EXIT_UNADMITTED);
+  }
+  memcpy(bin_dir, f->exe, (size_t)(slash - f->exe));
+  bin_dir[slash - f->exe] = '\0';
+  bin_fd = open(bin_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (bin_fd < 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  if (fstat(bin_fd, &st_bin) != 0 || !S_ISDIR(st_bin.st_mode) || st_bin.st_uid != geteuid() ||
+      (st_bin.st_mode & 0222) != 0) {
+    (void)close(bin_fd);
+    _exit(EXIT_UNADMITTED);
+  }
+  ticket_fd = openat(bin_fd, "tickets", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (ticket_fd < 0) {
+    (void)close(bin_fd);
+    _exit(EXIT_UNADMITTED);
+  }
+  if (fstat(ticket_fd, &st_ticket) != 0 || !S_ISREG(st_ticket.st_mode) || st_ticket.st_uid != geteuid() ||
+      (st_ticket.st_mode & 0377) != 0 || st_ticket.st_nlink != 1 || st_ticket.st_size != SECRET_LEN ||
+      normalize_dev_u64(st_ticket.st_dev) != f->ticket_dev || (uint64_t)st_ticket.st_ino != f->ticket_ino) {
+    (void)close(ticket_fd);
+    (void)close(bin_fd);
+    _exit(EXIT_UNADMITTED);
+  }
+  while (done < SECRET_LEN) {
+    n = read(ticket_fd, f->cap + done, SECRET_LEN - done);
+    if (n > 0) {
+      done += (size_t)n;
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      (void)close(ticket_fd);
+      (void)close(bin_fd);
+      _exit(EXIT_UNADMITTED);
+    }
+  }
+  do {
+    n = read(ticket_fd, &extra, 1);
+  } while (n < 0 && errno == EINTR);
+  (void)close(ticket_fd);
+  if (n != 0) {
+    (void)close(bin_fd);
+    _exit(EXIT_UNADMITTED);
+  }
+
+  staged_fd = openat(bin_fd, "claude-code-proxy", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  (void)close(bin_fd);
+  if (staged_fd < 0) {
+    _exit(EXIT_UNADMITTED);
+  }
+  if (fstat(staged_fd, &st_staged) != 0 || !S_ISREG(st_staged.st_mode) || st_staged.st_uid != geteuid() ||
+      (st_staged.st_mode & 0222) != 0) {
+    (void)close(staged_fd);
+    _exit(EXIT_UNADMITTED);
+  }
+#if defined(__linux__)
+  {
+    int self_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    struct stat st_self;
+    if (self_fd < 0 || fstat(self_fd, &st_self) != 0 || st_self.st_dev != st_staged.st_dev ||
+        st_self.st_ino != st_staged.st_ino) {
+      if (self_fd >= 0) {
+        (void)close(self_fd);
+      }
+      (void)close(staged_fd);
+      _exit(EXIT_UNADMITTED);
+    }
+    (void)close(self_fd);
+  }
+#endif
+  *exec_dev = normalize_dev_u64(st_staged.st_dev);
+  *exec_ino = (uint64_t)st_staged.st_ino;
+  (void)close(staged_fd);
+}
+
+static void login_handshake(struct fixture *f, uint64_t exec_dev, uint64_t exec_ino, int64_t deadline) {
+  uint8_t challenge[SECRET_LEN];
+  uint8_t auth[3 * SECRET_LEN + 20];
+  uint8_t tag[SECRET_LEN];
+  if (decode_hex(job_hex, strlen(job_hex), tag) != 0) {
+    finish(EXIT_UNADMITTED);
+  }
+  connect_controller(f, deadline);
+  expect_frame(f, OP_CHALLENGE, challenge, sizeof challenge, sizeof challenge, deadline);
+  memcpy(auth, challenge, SECRET_LEN);
+  memcpy(auth + SECRET_LEN, f->cap, SECRET_LEN);
+  put_u32(auth + 2 * SECRET_LEN, (uint32_t)getpid());
+  memcpy(auth + 2 * SECRET_LEN + 4, tag, SECRET_LEN);
+  put_u64(auth + 3 * SECRET_LEN + 4, exec_dev);
+  put_u64(auth + 3 * SECRET_LEN + 12, exec_ino);
+  send_frame(f, OP_AUTH, auth, sizeof auth, deadline);
+  expect_frame(f, OP_ADMIT, NULL, 0, 0, deadline);
+}
+
+static void login_hold(struct fixture *f, const struct slot *stdin_slot, uint64_t dev, uint64_t ino, int64_t deadline) {
+  struct stat st0;
+  int flags = fcntl(0, F_GETFL);
+  uint8_t reply[1 + LOGIN_MAX_INPUT];
+  size_t total = 0;
+  int saw_eof = 0;
+  if (flags < 0 || fstat(0, &st0) != 0 || !S_ISFIFO(stdin_slot->mode) || !S_ISFIFO(st0.st_mode) ||
+      stdin_slot->access != 0 || (flags & O_ACCMODE) != O_RDONLY || stdin_slot->dev != dev ||
+      stdin_slot->ino != ino || normalize_dev_u64(st0.st_dev) != dev || (uint64_t)st0.st_ino != ino) {
+    finish(EXIT_PROTOCOL);
+  }
+  if (fcntl(0, F_SETFL, flags | O_NONBLOCK) != 0) {
+    finish(EXIT_OBSERVATION);
+  }
+  send_frame(f, OP_LOGIN_ARMED, NULL, 0, deadline);
+  while (!saw_eof && total < LOGIN_MAX_INPUT) {
+    struct pollfd pfd[2];
+    int timeout = poll_timeout(deadline);
+    int rc;
+    pfd[0].fd = 0;
+    pfd[0].events = POLLIN;
+    pfd[0].revents = 0;
+    pfd[1].fd = f->sock;
+    pfd[1].events = POLLIN;
+    pfd[1].revents = 0;
+    rc = poll(pfd, 2, timeout);
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      finish(EXIT_OBSERVATION);
+    }
+    if (rc == 0) {
+      finish(EXIT_DEADLINE);
+    }
+    if (pfd[1].revents != 0) {
+      finish(EXIT_PROTOCOL);
+    }
+    if (pfd[0].revents != 0) {
+      for (;;) {
+        ssize_t n;
+        if (total == LOGIN_MAX_INPUT) {
+          break;
+        }
+        n = read(0, reply + 1 + total, LOGIN_MAX_INPUT - total);
+        if (n > 0) {
+          total += (size_t)n;
+          continue;
+        }
+        if (n == 0) {
+          saw_eof = 1;
+          break;
+        }
+        if (errno == EINTR) {
+          continue;
+        }
+        if (errno == EAGAIN) {
+          break;
+        }
+        finish(EXIT_OBSERVATION);
+      }
+    }
+  }
+  reply[0] = (uint8_t)total;
+  send_frame(f, OP_LOGIN_INPUT, reply, 1 + total, deadline);
+}
+
+static void login_mark(const struct fixture *f, const struct slot *stdout_slot, uint64_t dev, uint64_t ino,
+                       int64_t deadline) {
+  static const char marker[] = "mgwf stdout\n";
+  struct stat st1;
+  int flags = fcntl(1, F_GETFL);
+  uint8_t wrote = 0;
+  if (flags >= 0 && fstat(1, &st1) == 0 && S_ISREG(stdout_slot->mode) && S_ISREG(st1.st_mode) &&
+      stdout_slot->access != 0 && (flags & O_ACCMODE) != O_RDONLY && stdout_slot->dev == dev &&
+      stdout_slot->ino == ino && normalize_dev_u64(st1.st_dev) == dev && (uint64_t)st1.st_ino == ino) {
+    size_t done = 0;
+    size_t len = sizeof marker - 1;
+    while (done < len) {
+      ssize_t n = write(1, marker + done, len - done);
+      if (n > 0) {
+        done += (size_t)n;
+      } else if (n == 0 || errno != EINTR) {
+        finish(EXIT_OBSERVATION);
+      }
+    }
+    wrote = 1;
+  }
+  send_frame(f, OP_LOGIN_MARKED, &wrote, 1, deadline);
+}
+
+static int run_login_proxy(struct fixture *f, int argc, char **argv) {
+  struct slot stdio[3];
+  uint8_t tail = 0;
+  uint64_t exec_dev = 0;
+  uint64_t exec_ino = 0;
+  uint8_t report[LOGIN_REPORT_HEADER + 3 * REPORT_RECORD];
+  uint8_t *p = report;
+  int64_t handshake_deadline = f->entry + HANDSHAKE_NS;
+  int64_t deadline = f->entry + LONG_LIFETIME_NS;
+  int exit_only = 0;
+
+  if (argc != 4 || argv == NULL || argv[1] == NULL || argv[2] == NULL || argv[3] == NULL ||
+      strcmp(argv[1], "codex") != 0 || strcmp(argv[2], "auth") != 0) {
+    return EXIT_UNADMITTED;
+  }
+  if (strcmp(argv[3], "login") == 0) {
+    tail = 1;
+  } else if (strcmp(argv[3], "device") == 0) {
+    tail = 2;
+  } else {
+    return EXIT_UNADMITTED;
+  }
+
+  for (int fd = 0; fd < 3; fd++) {
+    record_stdio_slot(fd, &stdio[fd]);
+  }
+  load_login_evidence(f, &exec_dev, &exec_ino);
+  login_handshake(f, exec_dev, exec_ino, handshake_deadline);
+
+  put_u32(p, (uint32_t)argc);
+  p[4] = tail;
+  put_u32(p + 5, (uint32_t)getppid());
+  p += LOGIN_REPORT_HEADER;
+  for (int i = 0; i < 3; i++) {
+    put_u32(p, (uint32_t)stdio[i].fd);
+    put_u32(p + 4, stdio[i].mode);
+    put_u64(p + 8, stdio[i].dev);
+    put_u64(p + 16, stdio[i].ino);
+    put_u64(p + 24, stdio[i].rdev);
+    p[32] = stdio[i].access;
+    p[33] = stdio[i].append;
+    p += REPORT_RECORD;
+  }
+  send_frame(f, OP_REPORT, report, sizeof report, deadline);
+  send_frame(f, OP_READY, NULL, 0, deadline);
+
+  for (;;) {
+    size_t len = 0;
+    uint8_t op = recv_header(f, &len, deadline);
+    if (op == OP_LOGIN_EXIT) {
+      uint8_t code = 0;
+      if (len != 1) {
+        finish(EXIT_PROTOCOL);
+      }
+      read_exact(f, &code, 1, deadline);
+      send_frame(f, OP_DONE, NULL, 0, deadline);
+      _exit((int)code);
+    }
+    if (exit_only) {
+      finish(EXIT_PROTOCOL);
+    }
+    switch (op) {
+      case OP_LOGIN_KILL: {
+        uint8_t sig = 0;
+        if (len != 1) {
+          finish(EXIT_PROTOCOL);
+        }
+        read_exact(f, &sig, 1, deadline);
+        if (sig != (uint8_t)SIGKILL) {
+          finish(EXIT_PROTOCOL);
+        }
+        (void)kill(getpid(), SIGKILL);
+        _exit(EXIT_OBSERVATION);
+      }
+      case OP_LOGIN_HOLD: {
+        uint8_t ids[16];
+        if (len != sizeof ids) {
+          finish(EXIT_PROTOCOL);
+        }
+        read_exact(f, ids, sizeof ids, deadline);
+        login_hold(f, &stdio[0], get_u64(ids), get_u64(ids + 8), deadline);
+        exit_only = 1;
+        break;
+      }
+      case OP_LOGIN_MARK: {
+        uint8_t ids[16];
+        if (len != sizeof ids) {
+          finish(EXIT_PROTOCOL);
+        }
+        read_exact(f, ids, sizeof ids, deadline);
+        login_mark(f, &stdio[1], get_u64(ids), get_u64(ids + 8), deadline);
+        exit_only = 1;
+        break;
+      }
+      default:
+        finish(EXIT_PROTOCOL);
+    }
+  }
+}
+#else
+#define INSTALLER_OUT_CAP 16384
+#define INSTALLER_FD_CAP 64
+
+static const uint8_t fixture_variant_tag[4] = {'i', 'v', (uint8_t)('0' + FIXTURE_VARIANT), 0};
+
+static uint32_t get_u32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t normalize_dev_val(dev_t d) {
+#if defined(__APPLE__)
+  return (uint64_t)(uint32_t)d;
+#else
+  return (uint64_t)d;
+#endif
+}
+
+static void write_fd_tolerant(int fd, const void *buf, size_t len, int allow_epipe) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = write(fd, p + done, len - done);
+    if (n > 0) {
+      done += (size_t)n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (allow_epipe && n < 0 && errno == EPIPE) {
+      return;
+    }
+    _exit(EXIT_OBSERVATION);
+  }
+}
+
+static uint8_t observe_cwd_acl(int cwd_fd) {
+#if defined(__APPLE__)
+  errno = 0;
+  acl_t acl = acl_get_fd_np(cwd_fd, ACL_TYPE_EXTENDED);
+  if (acl == NULL) {
+    return errno == ENOENT ? 1 : 3;
+  }
+  acl_entry_t entry = NULL;
+  int rc = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+  uint8_t state = (rc == 0) ? 2 : 1;
+  (void)acl_free(acl);
+  return state;
+#else
+  (void)cwd_fd;
+  return 0;
+#endif
+}
+
+static void observe_exe(uint8_t *has_exe, uint64_t *dev, uint64_t *ino) {
+#if defined(__linux__)
+  struct stat st;
+  if (stat("/proc/self/exe", &st) == 0) {
+    *has_exe = 1;
+    *dev = normalize_dev_val(st.st_dev);
+    *ino = (uint64_t)st.st_ino;
+  }
+#elif defined(__APPLE__)
+  struct proc_regionwithpathinfo rpi;
+  memset(&rpi, 0, sizeof rpi);
+  int rc = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, (uint64_t)(uintptr_t)fixture_variant_tag, &rpi,
+                        (int)sizeof rpi);
+  if (rc == (int)sizeof rpi) {
+    *has_exe = 1;
+    *dev = (uint64_t)rpi.prp_vip.vip_vi.vi_stat.vst_dev;
+    *ino = (uint64_t)rpi.prp_vip.vip_vi.vi_stat.vst_ino;
+  }
+#endif
+}
+
+static void scan_open_fds(uint32_t *fds, uint32_t *count, uint8_t *overflow, uint8_t *has_fd3, uint64_t *fd3_dev,
+                          uint64_t *fd3_ino) {
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > (rlim_t)INT_MAX ||
+      limit.rlim_cur == 0) {
+    _exit(EXIT_OBSERVATION);
+  }
+  int cap = (int)limit.rlim_cur;
+  if (cap > 4096) {
+    cap = 4096;
+  }
+  for (int fd = 0; fd < cap; fd++) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+      if (errno == EBADF) {
+        continue;
+      }
+      _exit(EXIT_OBSERVATION);
+    }
+    if (*count < INSTALLER_FD_CAP) {
+      fds[(*count)++] = (uint32_t)fd;
+    } else {
+      *overflow = 1;
+    }
+    if (fd == 3) {
+      struct stat st3;
+      if (fstat(3, &st3) == 0) {
+        *has_fd3 = 1;
+        *fd3_dev = normalize_dev_val(st3.st_dev);
+        *fd3_ino = (uint64_t)st3.st_ino;
+      }
+    }
+  }
+}
+
+static int parse_installer_token(const char *val, struct fixture *f) {
+  uint8_t id_bytes[SECRET_LEN];
+  const char *p = parse_pid(val, &f->controller);
+  if (p == NULL || *p++ != '.') {
+    return -1;
+  }
+  if (parse_hex_field(&p, id_bytes, f->id) != 0 || *p++ != '.') {
+    return -1;
+  }
+  if (parse_hex_field(&p, f->cap, NULL) != 0) {
+    return -1;
+  }
+  return *p == '\0' ? 0 : -1;
+}
+
+static int scan_installer_env(struct fixture *f, uint8_t *ambient_set) {
+  static const char amb_prefix[] = "SINST_AMBIENT_SENTINEL=";
+  static const char tok_prefix[] = "SINST_FIXTURE_TOKEN=";
+  const char *token_val = NULL;
+  int token_count = 0;
+  if (environ == NULL) {
+    return -1;
+  }
+  for (char **ep = environ; *ep != NULL; ep++) {
+    const char *e = *ep;
+    if (strncmp(e, amb_prefix, sizeof amb_prefix - 1) == 0) {
+      *ambient_set = 1;
+    } else if (strncmp(e, tok_prefix, sizeof tok_prefix - 1) == 0) {
+      token_count++;
+      token_val = e + (sizeof tok_prefix - 1);
+    }
+  }
+  if (token_count != 1 || token_val == NULL) {
+    return -1;
+  }
+  return parse_installer_token(token_val, f);
+}
+
+static void hold_until_elapsed(const struct fixture *f, uint32_t hold_ms, int64_t deadline) {
+  int64_t end = monotonic_ns() + (int64_t)hold_ms * NS_PER_MS;
+  if (end > deadline) {
+    end = deadline;
+  }
+  for (;;) {
+    struct pollfd pfd;
+    int timeout = poll_timeout(end);
+    int n;
+    if (timeout == 0) {
+      return;
+    }
+    pfd.fd = f->sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    n = poll(&pfd, 1, timeout);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      _exit(EXIT_OBSERVATION);
+    }
+    if (n == 0) {
+      if (monotonic_ns() >= end) {
+        return;
+      }
+      continue;
+    }
+    // Any incoming event or hangup from the controller during a hold ends the hold without sending OP_COMPLETED.
+    _exit(0);
+  }
+}
+
+static int run_installer(struct fixture *f, int argc, char **argv) {
+  uint8_t variant = (uint8_t)FIXTURE_VARIANT;
+  if (fixture_variant_tag[2] != (uint8_t)('0' + variant)) {
+    return EXIT_UNADMITTED;
+  }
+  uint8_t args_ok = (argc == 2 && argv != NULL && argv[1] != NULL && strcmp(argv[1], "version") == 0) ? 1 : 0;
+  uint8_t ambient_set = 0;
+  if (scan_installer_env(f, &ambient_set) != 0) {
+    return EXIT_UNADMITTED;
+  }
+
+  uint32_t open_fds[INSTALLER_FD_CAP];
+  uint32_t open_fd_count = 0;
+  uint8_t fd_overflow = 0;
+  uint8_t has_fd3 = 0;
+  uint64_t fd3_dev = 0;
+  uint64_t fd3_ino = 0;
+  scan_open_fds(open_fds, &open_fd_count, &fd_overflow, &has_fd3, &fd3_dev, &fd3_ino);
+
+  uint8_t has_exe = 0;
+  uint64_t exe_dev = 0;
+  uint64_t exe_ino = 0;
+  observe_exe(&has_exe, &exe_dev, &exe_ino);
+
+  uint8_t has_cwd = 0;
+  uint8_t cwd_acl_state = 0;
+  uint32_t cwd_mode = 0;
+  uint32_t cwd_uid = 0;
+  uint64_t cwd_dev = 0;
+  uint64_t cwd_ino = 0;
+  int cwd_fd = open(".", O_RDONLY | O_DIRECTORY);
+  if (cwd_fd >= 0) {
+    struct stat st_cwd;
+    if (fstat(cwd_fd, &st_cwd) == 0) {
+      has_cwd = 1;
+      cwd_mode = (uint32_t)(st_cwd.st_mode & 07777);
+      cwd_uid = (uint32_t)st_cwd.st_uid;
+      cwd_dev = normalize_dev_val(st_cwd.st_dev);
+      cwd_ino = (uint64_t)st_cwd.st_ino;
+    }
+    cwd_acl_state = observe_cwd_acl(cwd_fd);
+    (void)close(cwd_fd);
+  } else {
+    cwd_acl_state = 3;
+  }
+
+  int64_t handshake_deadline = f->entry + HANDSHAKE_NS;
+  int64_t deadline = f->entry + LONG_LIFETIME_NS;
+  handshake(f, f->cap, NULL, 0, handshake_deadline);
+
+  uint8_t announce[72 + 4 * INSTALLER_FD_CAP];
+  announce[0] = variant;
+  announce[1] = args_ok;
+  announce[2] = ambient_set;
+  announce[3] = has_fd3;
+  announce[4] = has_exe;
+  announce[5] = has_cwd;
+  announce[6] = cwd_acl_state;
+  announce[7] = fd_overflow;
+  put_u32(announce + 8, (uint32_t)argc);
+  put_u32(announce + 12, cwd_mode);
+  put_u32(announce + 16, cwd_uid);
+  put_u64(announce + 20, cwd_dev);
+  put_u64(announce + 28, cwd_ino);
+  put_u64(announce + 36, exe_dev);
+  put_u64(announce + 44, exe_ino);
+  put_u64(announce + 52, fd3_dev);
+  put_u64(announce + 60, fd3_ino);
+  put_u32(announce + 68, open_fd_count);
+  for (uint32_t i = 0; i < open_fd_count; i++) {
+    put_u32(announce + 72 + 4 * i, open_fds[i]);
+  }
+  send_frame(f, OP_ANNOUNCE, announce, 72 + 4 * (size_t)open_fd_count, deadline);
+
+  uint8_t out_buf[INSTALLER_OUT_CAP];
+  size_t out_len = 0;
+  uint8_t write_diag = 0;
+  uint8_t exit_code = 0;
+  uint32_t hold_ms = 0;
+  for (;;) {
+    size_t flen = 0;
+    uint8_t op = recv_header(f, &flen, deadline);
+    if (op == OP_OUTPUT) {
+      if (flen > MAX_PAYLOAD || out_len + flen > sizeof out_buf) {
+        finish(EXIT_PROTOCOL);
+      }
+      if (flen > 0) {
+        read_exact(f, out_buf + out_len, flen, deadline);
+        out_len += flen;
+      }
+      continue;
+    }
+    if (op == OP_RELEASE) {
+      uint8_t rel[6];
+      if (flen != sizeof rel) {
+        finish(EXIT_PROTOCOL);
+      }
+      read_exact(f, rel, sizeof rel, deadline);
+      write_diag = rel[0];
+      exit_code = rel[1];
+      hold_ms = get_u32(rel + 2);
+      break;
+    }
+    finish(EXIT_PROTOCOL);
+  }
+
+  if (!args_ok || ambient_set) {
+    send_frame(f, OP_DONE, NULL, 0, deadline);
+    expect_frame(f, OP_RECEIVED, NULL, 0, 0, deadline);
+    return (int)exit_code;
+  }
+
+  if (write_diag != 0) {
+    static const char diag[] = "fixture diagnostics\n";
+    write_fd_tolerant(2, diag, sizeof diag - 1, 1);
+  }
+  send_frame(f, OP_READY, NULL, 0, deadline);
+  if (out_len > 0) {
+    write_fd_tolerant(1, out_buf, out_len, 1);
+  }
+  send_frame(f, OP_PRINTED, NULL, 0, deadline);
+
+  if (hold_ms > 0) {
+    hold_until_elapsed(f, hold_ms, deadline);
+    send_frame(f, OP_COMPLETED, NULL, 0, deadline);
+  } else {
+    send_frame(f, OP_DONE, NULL, 0, deadline);
+  }
+  expect_frame(f, OP_RECEIVED, NULL, 0, 0, deadline);
+  return (int)exit_code;
+}
+#endif
+
+#if FIXTURE_VARIANT == 0
 static uint64_t device_of(const struct stat *st) {
 #if defined(__APPLE__)
   return (uint64_t)(uint32_t)st->st_dev;  // Darwin's dev_t is signed; the controller names its bit pattern.
@@ -2817,6 +3570,8 @@ static int run_scripted(struct fixture *f, int argc, char **argv) {
   _exit(s.status);
 }
 
+#endif
+
 int main(int argc, char **argv) {
   struct itimerval timer;
   struct fixture f;
@@ -2833,6 +3588,10 @@ int main(int argc, char **argv) {
   if (ignore_sigpipe() != 0) {
     return EXIT_OBSERVATION;
   }
+#if FIXTURE_VARIANT != 0
+  f.role = 'i';
+  return run_installer(&f, argc, argv);
+#else
   if (parse_locator(&f) != 0) {
     return EXIT_UNADMITTED;
   }
@@ -2851,7 +3610,10 @@ int main(int argc, char **argv) {
       return run_worker_family(&f, argc, argv);
     case 'a':
       return run_scripted(&f, argc, argv);
+    case 'p':
+      return run_login_proxy(&f, argc, argv);
     default:
       return EXIT_UNADMITTED;
   }
+#endif
 }

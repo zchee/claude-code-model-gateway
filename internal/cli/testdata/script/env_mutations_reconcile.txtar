@@ -1,0 +1,50 @@
+# Explicit env write replaces legacy URLs with the default, removal clears owned legacy entries, and reconcile previews before removing on confirmation.
+
+# 1. Explicit project write replaces legacy URL and retires owned legacy markers while keeping personal entries.
+write-template ${PROJECT}/.claude/settings.local.json legacy_project.json
+model-gateway env --write-project
+stdout 'written to .*settings\.local\.json'
+grep 'http://127\.0\.0\.1:' ${PROJECT}/.claude/settings.local.json
+! grep 'http://api\.anthropic\.com' ${PROJECT}/.claude/settings.local.json
+! grep '920000' ${PROJECT}/.claude/settings.local.json
+! grep '/tmp/gw\.sock' ${PROJECT}/.claude/settings.local.json
+grep 'CUSTOM_KEEP' ${PROJECT}/.claude/settings.local.json
+
+# 2. Removal clears owned legacy entries in both local and shared project files while preserving personal pins.
+write-template ${PROJECT}/.claude/settings.local.json legacy_with_pin.json
+write-template ${PROJECT}/.claude/settings.json legacy_shared.json
+model-gateway env --remove
+stdout 'preserved user pins.*ANTHROPIC_DEFAULT_OPUS_MODEL'
+stdout 'removed from .*settings\.local\.json'
+stdout 'removed from .*settings\.json'
+! grep 'ANTHROPIC_BASE_URL' ${PROJECT}/.claude/settings.local.json
+! grep 'ANTHROPIC_BASE_URL' ${PROJECT}/.claude/settings.json
+grep 'my-personal-opus' ${PROJECT}/.claude/settings.local.json
+
+# 3. User-scope preview lists conflicting registered project without modifying it; --reconcile removes on confirmation.
+write-template ${WORK}/conflict-proj/.claude/settings.local.json conflict_project.json
+write-template ${STATE}/wired-projects.json registry.json
+snap conflict-pre ${WORK}/conflict-proj/.claude/settings.local.json
+
+model-gateway env --write-user
+stdout 'written to .*/\.claude/settings\.json'
+stdout '1 recorded project-local wiring entry overrides the user-scoped URL:'
+stdout 'project files were not changed'
+grep 'http://127\.0\.0\.1:' ${HOME}/.claude/settings.json
+snap-check conflict-pre
+
+model-gateway env --write-user --reconcile
+stdout 'removed model-gateway-owned wiring from 1 project'
+! grep 'ANTHROPIC_BASE_URL' ${WORK}/conflict-proj/.claude/settings.local.json
+grep 'KEEP_CONFLICT' ${WORK}/conflict-proj/.claude/settings.local.json
+
+-- legacy_project.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"920000","ANTHROPIC_UNIX_SOCKET":"/tmp/gw.sock","CUSTOM_KEEP":"yes"}}
+-- legacy_with_pin.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","ANTHROPIC_DEFAULT_OPUS_MODEL":"my-personal-opus"}}
+-- legacy_shared.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"}}
+-- conflict_project.json --
+{"theme":"dark","env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","KEEP_CONFLICT":"v1"}}
+-- registry.json --
+{"projects":["${WORK}/conflict-proj"]}

@@ -1,0 +1,819 @@
+// Copyright 2026 The claude-code-model-gateway Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build process && (linux || darwin)
+
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/rogpeppe/go-internal/testscript"
+
+	"github.com/zchee/claude-code-model-gateway/internal/cli"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+)
+
+type contractStateKey struct{}
+
+type contractState struct {
+	mu           sync.Mutex
+	workDir      string
+	homeDir      string
+	projectDir   string
+	stateDir     string
+	baseVars     []string
+	unsetVars    map[string]bool
+	emptyVars    map[string]bool
+	lastExit     int
+	nextStdin    string
+	hasStdin     bool
+	exeMode      string // "", "none", "fail", or explicit path
+	failHome     bool
+	failCwd      bool
+	lockReleases []func()
+	shimServers  []*httptest.Server
+	snaps        map[string][]contractSnap
+}
+
+type contractSnap struct {
+	path   string
+	absent bool
+	sum    [32]byte
+}
+
+// TestCLIContract executes the txtar-driven compiled CLI contract scenarios in an isolated sandbox.
+func TestCLIContract(t *testing.T) {
+	testscript.Run(t, testscript.Params{
+		Dir:                filepath.Join("testdata", "script"),
+		RequireUniqueNames: true,
+		Setup:              setupContractEnv,
+		Cmds: map[string]func(*testscript.TestScript, bool, []string){
+			"model-gateway":             cmdModelGateway("model-gateway"),
+			"claude-code-model-gateway": cmdModelGateway("claude-code-model-gateway"),
+			"want-exit":                 cmdWantExit,
+			"set-stdin":                 cmdSetStdin,
+			"set-exe":                   cmdSetExe,
+			"set-home-fail":             cmdSetHomeFail,
+			"env-set":                   cmdEnvSet,
+			"env-empty":                 cmdEnvEmpty,
+			"env-unset":                 cmdEnvUnset,
+			"mock-shim":                 cmdMockShim,
+			"reset-shim":                cmdResetShim,
+			"mock-proxy":                cmdMockProxy,
+			"write-proxy":               cmdWriteProxy,
+			"write-sleeper-exe":         cmdWriteSleeperExe,
+			"kill-pidfile":              cmdKillPidfile,
+			"lock-hold":                 cmdLockHold,
+			"lock-release":              cmdLockRelease,
+			"check-json":                cmdCheckJSON,
+			"no-trailing-nl":            cmdNoTrailingNL,
+			"snap":                      cmdSnap,
+			"snap-check":                cmdSnapCheck,
+			"write-template":            cmdWriteTemplate,
+		},
+	})
+}
+
+func setupContractEnv(env *testscript.Env) error {
+	workDir, err := filepath.EvalSymlinks(env.WorkDir)
+	if err != nil {
+		workDir = filepath.Clean(env.WorkDir)
+	}
+	homeDir := filepath.Join(workDir, "home")
+	projectDir := filepath.Join(workDir, "project")
+	claudeDir := filepath.Join(homeDir, ".claude")
+	codexDir := filepath.Join(homeDir, ".codex")
+	grokDir := filepath.Join(homeDir, ".grok")
+	stateDir := filepath.Join(claudeDir, "model-gateway")
+	tmpDir := filepath.Join(workDir, "tmp")
+	emptyBin := filepath.Join(workDir, "empty-bin")
+	hostsFile := filepath.Join(workDir, "hosts")
+	for _, dir := range []string{
+		homeDir, projectDir, claudeDir, codexDir, grokDir,
+		stateDir, filepath.Join(stateDir, "bin"), filepath.Join(stateDir, "logs"),
+		tmpDir, emptyBin,
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+		return err
+	}
+
+	ports, err := reserveEphemeralPorts(4)
+	if err != nil {
+		return err
+	}
+
+	baseVars := []string{
+		"HOME=" + homeDir,
+		"USERPROFILE=" + homeDir,
+		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
+		"CLAUDE_CONFIG_DIR=" + claudeDir,
+		"CODEX_HOME=" + codexDir,
+		"CODEX_GATEWAY_GROK_HOME=" + grokDir,
+		"MODEL_GATEWAY_STATE_DIR=" + stateDir,
+		"MODEL_GATEWAY_HOST_OBSERVATION_ROOT=" + filepath.Join(workDir, "hostroot"),
+		"CODEX_GATEWAY_HOSTS_FILE=" + hostsFile,
+		"CODEX_GATEWAY_CLAUDE_BIN=" + filepath.Join(workDir, "missing-claude"),
+		"CODEX_GATEWAY_PORT=" + strconv.Itoa(ports[0]),
+		"CODEX_GATEWAY_WORKER_PORT=" + strconv.Itoa(ports[1]),
+		"CODEX_GATEWAY_PROXY_PORT=" + strconv.Itoa(ports[2]),
+		"CODEX_GATEWAY_COMPAT_PORT=" + strconv.Itoa(ports[3]),
+		"CODEX_GATEWAY_DRAIN_TIMEOUT_MS=200",
+		"CODEX_GATEWAY_PROBE_TIMEOUT_MS=500",
+		"TMPDIR=" + tmpDir,
+		"TEMP=" + tmpDir,
+		"TMP=" + tmpDir,
+		"PATH=" + emptyBin + string(os.PathListSeparator) + "/usr/bin:/bin",
+	}
+	for _, kv := range baseVars {
+		k, v, _ := strings.Cut(kv, "=")
+		env.Setenv(k, v)
+	}
+	env.Cd = projectDir
+	if env.Values == nil {
+		env.Values = map[any]any{}
+	}
+	st := &contractState{
+		workDir:    workDir,
+		homeDir:    homeDir,
+		projectDir: projectDir,
+		stateDir:   stateDir,
+		baseVars:   baseVars,
+		unsetVars:  map[string]bool{},
+		emptyVars:  map[string]bool{},
+		snaps:      map[string][]contractSnap{},
+	}
+	env.Values[contractStateKey{}] = st
+	env.Defer(func() {
+		st.mu.Lock()
+		releases := slices.Clone(st.lockReleases)
+		st.lockReleases = nil
+		st.mu.Unlock()
+		for _, release := range slices.Backward(releases) {
+			release()
+		}
+	})
+	return nil
+}
+
+func reserveEphemeralPorts(n int) ([]int, error) {
+	ports := make([]int, 0, n)
+	held := make([]net.Listener, 0, n)
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+	var lc net.ListenConfig
+	for len(ports) < n {
+		ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if port == 80 || port == 18764 || port == 18765 {
+			_ = ln.Close()
+			continue
+		}
+		held = append(held, ln)
+		ports = append(ports, port)
+	}
+	return ports, nil
+}
+
+func getState(ts *testscript.TestScript) *contractState {
+	st, _ := ts.Value(contractStateKey{}).(*contractState)
+	if st == nil {
+		ts.Fatalf("missing contract state")
+	}
+	return st
+}
+
+func cmdModelGateway(progName string) func(*testscript.TestScript, bool, []string) {
+	return func(ts *testscript.TestScript, neg bool, args []string) {
+		st := getState(ts)
+		stdout := ts.Stdout()
+		stderr := ts.Stderr()
+
+		st.mu.Lock()
+		var stdin io.Reader = strings.NewReader("")
+		if st.hasStdin {
+			stdin = strings.NewReader(st.nextStdin)
+			st.nextStdin = ""
+			st.hasStdin = false
+		}
+		failHome := st.failHome
+		failCwd := st.failCwd
+		exeMode := st.exeMode
+		unsetSnapshot := slices.Clone(sortedKeys(st.unsetVars))
+		emptySnapshot := slices.Clone(sortedKeys(st.emptyVars))
+		st.mu.Unlock()
+
+		unsetSet := make(map[string]bool, len(unsetSnapshot))
+		for _, k := range unsetSnapshot {
+			unsetSet[k] = true
+		}
+		emptySet := make(map[string]bool, len(emptySnapshot))
+		for _, k := range emptySnapshot {
+			emptySet[k] = true
+		}
+
+		lookup := func(key string) (string, bool) {
+			if unsetSet[key] {
+				return "", false
+			}
+			if emptySet[key] {
+				return "", true
+			}
+			v := ts.Getenv(key)
+			if v == "" {
+				return "", false
+			}
+			return v, true
+		}
+		environ := func() []string {
+			seen := map[string]bool{}
+			var out []string
+			for _, kv := range st.baseVars {
+				k, _, _ := strings.Cut(kv, "=")
+				if !seen[k] {
+					seen[k] = true
+					if v, ok := lookup(k); ok {
+						out = append(out, k+"="+v)
+					}
+				}
+			}
+			for _, v := range config.Variables() {
+				if !seen[v.Name] {
+					seen[v.Name] = true
+					if val, ok := lookup(v.Name); ok {
+						out = append(out, v.Name+"="+val)
+					}
+				}
+			}
+			for _, k := range emptySnapshot {
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, k+"=")
+				}
+			}
+			return out
+		}
+		homeFn := func() (string, error) {
+			if failHome {
+				return "", errors.New("lookup unavailable")
+			}
+			h := ts.Getenv("HOME")
+			if h == "" {
+				return "", errors.New("HOME is unset")
+			}
+			return h, nil
+		}
+		cwdFn := func() (string, error) {
+			if failCwd {
+				return "", errors.New("working directory is unavailable")
+			}
+			dir := ts.MkAbs(".")
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				return resolved, nil
+			}
+			return filepath.Clean(dir), nil
+		}
+		exeFn := func() (string, error) {
+			switch exeMode {
+			case "none":
+				return "", nil
+			case "fail":
+				return "", errors.New("executable lookup failed")
+			case "":
+				return os.Executable()
+			default:
+				return exeMode, nil
+			}
+		}
+
+		argv := slices.Concat([]string{progName}, args)
+		code := cli.RunProcess(argv, stdin, stdout, stderr, cli.Process{
+			Lookup:     lookup,
+			Environ:    environ,
+			Home:       homeFn,
+			Cwd:        cwdFn,
+			Executable: exeFn,
+		})
+
+		st.mu.Lock()
+		st.lastExit = code
+		st.mu.Unlock()
+
+		if neg {
+			if code == 0 {
+				ts.Fatalf("%s %v succeeded unexpectedly (exit 0)", progName, args)
+			}
+			return
+		}
+		if code != 0 {
+			ts.Fatalf("%s %v failed with exit status %d", progName, args, code)
+		}
+	}
+}
+
+func cmdWantExit(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: want-exit <status>")
+	}
+	want, err := strconv.Atoi(args[0])
+	ts.Check(err)
+	st := getState(ts)
+	st.mu.Lock()
+	got := st.lastExit
+	st.mu.Unlock()
+	if got != want {
+		ts.Fatalf("exit status = %d, want %d\nstdout:\n%s\nstderr:\n%s", got, want, ts.ReadFile("stdout"), ts.ReadFile("stderr"))
+	}
+}
+
+func cmdSetStdin(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: set-stdin <file>")
+	}
+	data := ts.ReadFile(args[0])
+	st := getState(ts)
+	st.mu.Lock()
+	st.nextStdin = data
+	st.hasStdin = true
+	st.mu.Unlock()
+}
+
+func cmdSetExe(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: set-exe <default|none|fail|path>")
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	switch args[0] {
+	case "default":
+		st.exeMode = ""
+	case "none", "fail":
+		st.exeMode = args[0]
+	default:
+		st.exeMode = ts.MkAbs(args[0])
+	}
+}
+
+func cmdSetHomeFail(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: set-home-fail <true|false>")
+	}
+	v, err := strconv.ParseBool(args[0])
+	ts.Check(err)
+	st := getState(ts)
+	st.mu.Lock()
+	st.failHome = v
+	st.mu.Unlock()
+}
+
+func cmdEnvSet(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: env-set <KEY=VALUE>")
+	}
+	k, v, ok := strings.Cut(args[0], "=")
+	if !ok || k == "" {
+		ts.Fatalf("usage: env-set <KEY=VALUE>")
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	delete(st.unsetVars, k)
+	if v == "" {
+		st.emptyVars[k] = true
+	} else {
+		delete(st.emptyVars, k)
+	}
+	st.mu.Unlock()
+	ts.Setenv(k, v)
+}
+
+func cmdEnvEmpty(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: env-empty <KEY>")
+	}
+	k := args[0]
+	st := getState(ts)
+	st.mu.Lock()
+	delete(st.unsetVars, k)
+	st.emptyVars[k] = true
+	st.mu.Unlock()
+	ts.Setenv(k, "")
+}
+
+func cmdEnvUnset(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: env-unset <KEY>")
+	}
+	k := args[0]
+	st := getState(ts)
+	st.mu.Lock()
+	delete(st.emptyVars, k)
+	st.unsetVars[k] = true
+	st.mu.Unlock()
+	ts.Setenv(k, "")
+}
+
+func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 1 {
+		ts.Fatalf("usage: mock-shim <healthy|unhealthy|foreign> [models=<file>] [models-status=<code>] [version=<ver>]")
+	}
+	mode := args[0]
+	modelsBody := `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]","display_name":"GPT-6 Astra"}]}`
+	modelsStatus := http.StatusOK
+	ver := version.String()
+	for _, arg := range args[1:] {
+		switch {
+		case strings.HasPrefix(arg, "models="):
+			modelsBody = ts.ReadFile(strings.TrimPrefix(arg, "models="))
+		case strings.HasPrefix(arg, "models-status="):
+			s, err := strconv.Atoi(strings.TrimPrefix(arg, "models-status="))
+			ts.Check(err)
+			modelsStatus = s
+		case strings.HasPrefix(arg, "version="):
+			ver = strings.TrimPrefix(arg, "version=")
+		default:
+			ts.Fatalf("unknown mock-shim option %q", arg)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/healthz":
+			switch mode {
+			case "unhealthy":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"ok":false,"status":"starting"}`)
+			case "foreign":
+				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"proxyRecovery":true}`, ver)
+			case "healthy":
+				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"supervisorVersion":%q,"proxyRecovery":true,"supervisorPid":%d,"models":1}`, ver, ver, os.Getpid())
+			default:
+				http.Error(w, "unknown mode", http.StatusInternalServerError)
+			}
+		case "/v1/models":
+			w.WriteHeader(modelsStatus)
+			if modelsStatus == http.StatusOK {
+				_, _ = io.WriteString(w, modelsBody)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	ts.Defer(srv.Close)
+
+	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
+	ts.Setenv("CODEX_GATEWAY_PORT", port)
+	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
+	st := getState(ts)
+	st.mu.Lock()
+	st.shimServers = append(st.shimServers, srv)
+	delete(st.unsetVars, "CODEX_GATEWAY_PORT")
+	delete(st.emptyVars, "CODEX_GATEWAY_PORT")
+	delete(st.unsetVars, "CODEX_GATEWAY_WORKER_PORT")
+	delete(st.emptyVars, "CODEX_GATEWAY_WORKER_PORT")
+	st.mu.Unlock()
+
+	if mode == "healthy" {
+		id, err := procinfo.New(nil).Identity(context.Background(), os.Getpid())
+		ts.Check(err)
+		portNum, err := strconv.Atoi(port)
+		ts.Check(err)
+		rec := procinfo.Record{
+			Role:       "supervisor",
+			PID:        id.PID,
+			StartedAt:  procinfo.LegacyStart(id.Birth),
+			Command:    strings.Join(id.Argv, " "),
+			Port:       uint16(portNum),
+			StateRoot:  st.stateDir,
+			Generation: "contract-gen",
+			StartToken: id.StartToken,
+			Version:    ver,
+			Image: procinfo.Image{
+				Path:   id.Image.Path,
+				Device: id.Image.Device,
+				Inode:  id.Image.Inode,
+			},
+		}
+		wire, err := json.Marshal(rec)
+		ts.Check(err)
+		ts.Check(os.WriteFile(filepath.Join(st.stateDir, "guardian.pid.json"), append(wire, '\n'), 0o600))
+		ts.Check(os.WriteFile(filepath.Join(st.stateDir, "guardian.pid"), fmt.Appendf(nil, "%d\n", id.PID), 0o600))
+	}
+}
+
+func cmdResetShim(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("usage: reset-shim")
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	servers := slices.Clone(st.shimServers)
+	st.shimServers = nil
+	st.mu.Unlock()
+	for _, srv := range servers {
+		srv.Close()
+	}
+	for _, name := range []string{"guardian.pid", "guardian.pid.json"} {
+		err := os.Remove(filepath.Join(st.stateDir, name))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			ts.Fatalf("remove %s: %v", name, err)
+		}
+	}
+	ports, err := reserveEphemeralPorts(1)
+	ts.Check(err)
+	port := strconv.Itoa(ports[0])
+	ts.Setenv("CODEX_GATEWAY_PORT", port)
+	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
+}
+
+func cmdWriteSleeperExe(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("usage: write-sleeper-exe <exe-path> <pidfile>")
+	}
+	exePath := ts.MkAbs(args[0])
+	pidFile := ts.MkAbs(args[1])
+	ts.Check(os.MkdirAll(filepath.Dir(exePath), 0o700))
+	ts.Check(os.MkdirAll(filepath.Dir(pidFile), 0o700))
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%d\\n' \"$$\" > %q\nexec sleep 30\n", pidFile)
+	ts.Check(os.WriteFile(exePath, []byte(script), 0o700))
+	ts.Check(os.Chmod(exePath, 0o700))
+	ts.Defer(func() {
+		killRecordedPID(pidFile)
+	})
+}
+
+func cmdKillPidfile(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: kill-pidfile <pidfile>")
+	}
+	pidFile := ts.MkAbs(args[0])
+	killRecordedPID(pidFile)
+}
+
+func killRecordedPID(pidFile string) {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err == nil && pid > 0 {
+		if proc, findErr := os.FindProcess(pid); findErr == nil {
+			_ = proc.Kill()
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+				break
+			}
+			<-ticker.C
+		}
+	}
+	_ = os.Remove(pidFile)
+}
+
+func cmdMockProxy(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("mock-proxy cannot be negated")
+	}
+	body := `{"object":"list","data":[]}`
+	if len(args) > 0 {
+		body = ts.ReadFile(args[0])
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	ts.Defer(srv.Close)
+
+	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
+	ts.Setenv("CODEX_GATEWAY_PROXY_PORT", port)
+	st := getState(ts)
+	st.mu.Lock()
+	delete(st.unsetVars, "CODEX_GATEWAY_PROXY_PORT")
+	delete(st.emptyVars, "CODEX_GATEWAY_PROXY_PORT")
+	st.mu.Unlock()
+}
+
+func cmdWriteProxy(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 2 || len(args) > 3 {
+		ts.Fatalf("usage: write-proxy <version> <authed|unauthed> [mode]")
+	}
+	ver, authState := args[0], args[1]
+	perm := fs.FileMode(0o700)
+	if len(args) == 3 {
+		parsed, err := strconv.ParseUint(args[2], 8, 32)
+		ts.Check(err)
+		perm = fs.FileMode(parsed)
+	}
+	authClause := "printf 'Signed in with a ChatGPT account\\n'; exit 0"
+	if authState == "unauthed" {
+		authClause = "printf 'Not signed in\\n'; exit 1"
+	}
+	st := getState(ts)
+	logFile := filepath.Join(st.workDir, "proxy-calls.log")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  --version) printf 'claude-code-proxy %s\n'; exit 0 ;;
+  codex)
+    if [ "$2" = "auth" ] && [ "$3" = "status" ]; then
+      %s
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+`, logFile, ver, authClause)
+	binDir := filepath.Join(st.stateDir, "bin")
+	ts.Check(os.MkdirAll(binDir, 0o755))
+	proxyPath := filepath.Join(binDir, "claude-code-proxy")
+	ts.Check(os.WriteFile(proxyPath, []byte(script), perm))
+	ts.Check(os.Chmod(proxyPath, perm))
+}
+
+func cmdLockHold(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("usage: lock-hold")
+	}
+	st := getState(ts)
+	lock := lifecycle.Lock{StateDir: st.stateDir, PID: os.Getpid()}
+	release, err := lock.Acquire(context.Background())
+	ts.Check(err)
+	st.mu.Lock()
+	st.lockReleases = append(st.lockReleases, release)
+	st.mu.Unlock()
+}
+
+func cmdLockRelease(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("usage: lock-release")
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	releases := slices.Clone(st.lockReleases)
+	st.lockReleases = nil
+	st.mu.Unlock()
+	for _, release := range slices.Backward(releases) {
+		release()
+	}
+}
+
+func cmdCheckJSON(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 1 {
+		ts.Fatalf("usage: check-json <stdout|stderr|file>")
+	}
+	raw := ts.ReadFile(args[0])
+	if strings.TrimSpace(raw) == "" {
+		ts.Fatalf("%s is empty; expected single JSON value", args[0])
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
+	if _, err := dec.ReadValue(); err != nil {
+		ts.Fatalf("%s is not valid JSON (%v):\n%s", args[0], err, raw)
+	}
+	if tok, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		ts.Fatalf("%s contains trailing JSON token/data (%v, err=%v):\n%s", args[0], tok, err, raw)
+	}
+}
+
+func cmdNoTrailingNL(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: no-trailing-nl <stdout|stderr>")
+	}
+	raw := ts.ReadFile(args[0])
+	if raw == "" {
+		ts.Fatalf("%s is empty", args[0])
+	}
+	if strings.HasSuffix(raw, "\n") || strings.HasSuffix(raw, "\r") {
+		ts.Fatalf("%s has forbidden trailing newline: %q", args[0], raw)
+	}
+}
+
+func cmdSnap(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 2 {
+		ts.Fatalf("usage: snap <name> <path...>")
+	}
+	name := args[0]
+	snaps := make([]contractSnap, 0, len(args)-1)
+	for _, p := range args[1:] {
+		abs := ts.MkAbs(p)
+		data, err := os.ReadFile(abs)
+		if errors.Is(err, fs.ErrNotExist) {
+			snaps = append(snaps, contractSnap{path: abs, absent: true})
+			continue
+		}
+		ts.Check(err)
+		snaps = append(snaps, contractSnap{path: abs, sum: sha256.Sum256(data)})
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	st.snaps[name] = snaps
+	st.mu.Unlock()
+}
+
+func cmdSnapCheck(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("usage: snap-check <name>")
+	}
+	name := args[0]
+	st := getState(ts)
+	st.mu.Lock()
+	snaps := slices.Clone(st.snaps[name])
+	st.mu.Unlock()
+	if len(snaps) == 0 {
+		ts.Fatalf("unknown snapshot %q", name)
+	}
+	for _, s := range snaps {
+		data, err := os.ReadFile(s.path)
+		if s.absent {
+			if !errors.Is(err, fs.ErrNotExist) {
+				ts.Fatalf("file %s unexpectedly created (err=%v)", s.path, err)
+			}
+			continue
+		}
+		ts.Check(err)
+		if got := sha256.Sum256(data); !bytes.Equal(got[:], s.sum[:]) {
+			ts.Fatalf("file %s was modified unexpectedly", s.path)
+		}
+	}
+}
+
+func cmdWriteTemplate(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("usage: write-template <dst> <src>")
+	}
+	st := getState(ts)
+	raw := ts.ReadFile(args[1])
+	replacer := strings.NewReplacer(
+		"${WORK}", st.workDir,
+		"${HOME}", st.homeDir,
+		"${PROJECT}", st.projectDir,
+		"${STATE}", st.stateDir,
+		"${CODEX_GATEWAY_PORT}", ts.Getenv("CODEX_GATEWAY_PORT"),
+		"${CODEX_GATEWAY_WORKER_PORT}", ts.Getenv("CODEX_GATEWAY_WORKER_PORT"),
+		"${CODEX_GATEWAY_PROXY_PORT}", ts.Getenv("CODEX_GATEWAY_PROXY_PORT"),
+		"${CODEX_GATEWAY_HOSTS_FILE}", ts.Getenv("CODEX_GATEWAY_HOSTS_FILE"),
+	)
+	dst := ts.MkAbs(args[0])
+	ts.Check(os.MkdirAll(filepath.Dir(dst), 0o700))
+	ts.Check(os.WriteFile(dst, []byte(replacer.Replace(raw)), 0o600))
+}
+
+func sortedKeys(m map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

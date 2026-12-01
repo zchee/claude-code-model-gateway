@@ -17,6 +17,7 @@ package wiring
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -132,6 +133,39 @@ func (s Store) settingsPath(scope string) (string, error) {
 		return filepath.Join(dir, ".claude", "settings.json"), err
 	}
 	return s.Paths.UserSettingsPath()
+}
+
+// settingsPathContext is settingsPath checking ctx before the resolver is called and after it returns.
+func (s Store) settingsPathContext(ctx context.Context, scope string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	file, err := s.settingsPath(scope)
+	return file, checked(ctx, err)
+}
+
+// stateFileContext is stateFile checking ctx before the resolver is called and after it returns.
+func (s Store) stateFileContext(ctx context.Context, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	file, err := s.stateFile(name)
+	return file, checked(ctx, err)
+}
+
+// guardedLookup is lookup that does not consult the environment once ctx has ended and discards an answer returned
+// after the end, reporting the variable as unset. Every use of an answer it gave checks ctx first.
+func guardedLookup(ctx context.Context, lookup config.LookupEnv) config.LookupEnv {
+	return func(key string) (string, bool) {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		value, ok := lookup(key)
+		if ctx.Err() != nil {
+			return "", false
+		}
+		return value, ok
+	}
 }
 
 func (s Store) stateFile(name string) (string, error) {
@@ -500,11 +534,17 @@ func (s Store) isOwnedSocket(v jsonx.WireValue, ok bool) bool {
 // returns an error naming the file, while a secondary shared file aliasing the user file during
 // "project" removal is left untouched and returns nil. A project file that is a symbolic link to
 // some other regular file is edited through the link, matching the source.
+//
+// A write that would add the readiness hook names the absolute gateway binary; with a relative gateway home that
+// write returns an error and is not made. Removal does not need an absolute gateway home.
 func (s Store) WriteEnv(scope, mode string, remove bool) error {
 	if !remove && mode == "compat" {
 		return errors.New("the remote-control compatibility mode is not supported; wire the default gateway URL")
 	}
-	return s.writeEnv(scope, remove)
+	if _, err := s.writeEnv(scope, remove); err != nil {
+		return err
+	}
+	return s.recordIfProject(scope)
 }
 
 func isProjectScope(scope string) bool {
@@ -522,27 +562,29 @@ func (s Store) recordIfProject(scope string) error {
 	return nil
 }
 
-// writeEnv follows lib/commands.js:1177-1218 for the default mode only. Publishing the stable launcher, which the
-// source does here, belongs to installation.
-func (s Store) writeEnv(scope string, removeAll bool) error {
+// writeEnv follows lib/commands.js:1177-1218 for the default mode only and returns one result per settings target
+// it inspected, in target order. Publishing the stable launcher, which the source does here, belongs to
+// installation, and recording the project belongs to the caller after success. A write's result describes the
+// verified direct assignment only, never the preparatory migration of the shared file.
+func (s Store) writeEnv(scope string, removeAll bool) ([]EditResult, error) {
 	if removeAll {
 		return s.removeEnv(scope)
 	}
 	// A committed project settings.json with gateway keys outranks the user file, so migrate it even for a
 	// user-scope write. This write is explicit, so a migrated compatibility URL becomes the gateway URL.
 	if _, err := s.migrateLegacy(true); err != nil {
-		return err
+		return nil, err
 	}
 	file, err := s.settingsPath(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := readSettingsForWrite(file); err != nil {
-		return err
+		return nil, err
 	}
 	forms, err := s.hookForms()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	block := s.EnvBlock("default")
 	if cache, err := s.Paths.DiscoveryCachePath(); err == nil {
@@ -559,69 +601,122 @@ func (s Store) writeEnv(scope string, removeAll bool) error {
 		}
 		return assignEnv(doc, file, block)
 	}
-	if _, err := s.writeSettings(file, change); err != nil {
-		return err
+	// Whether the write changed the file is what the settings writer reports for the attempt it committed; an
+	// explicit write assigns the requested pins over personal ones, so it preserves none.
+	var changed bool
+	if isProjectScope(scope) {
+		changed, err = s.writeProjectSettings(file, change)
+	} else {
+		changed, err = s.writeSettings(file, change)
+	}
+	if err != nil {
+		return nil, err
 	}
 	verified, err := readSettingsForWrite(file)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, text(block[0].Value), true) {
-		return fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
+		return nil, fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return s.recordIfProject(scope)
+	return []EditResult{{File: file, Changed: changed}}, nil
 }
 
-func (s Store) removeEnv(scope string) error {
+// writeProjectSettings is writeSettings for an explicit write to a project settings file, which never lands in the
+// user settings file: the file each edit attempt opened is checked before change runs, and the target the
+// replacement verified is checked again at the final check before every commit attempt, with the user settings
+// name looked up anew each time. The check is conservative: a target that may be the user settings file is refused
+// too, including when the project directory is the home directory and both files are absent, because the two
+// different names then share one parent directory. Either check refuses with an error naming file, and no direct
+// assignment is published; work done before the write, such as the preparatory migration, the advisory cache
+// cleanup or the creation of the parent directory, may already have happened.
+func (s Store) writeProjectSettings(file string, change func(*document) error) (bool, error) {
+	userFile, err := s.settingsPath("user")
+	if err != nil {
+		return false, err
+	}
+	refusal := fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+	veto := func(parent fs.FileInfo, _ string, current fs.FileInfo) error {
+		if mayBeUserSettings(parent, current, userFile) {
+			return refusal
+		}
+		return nil
+	}
+	return s.writeSettingsChecked(file, func(doc *document, info fs.FileInfo) error {
+		if editTargetMayBeUserSettings(file, info, userFile) {
+			return refusal
+		}
+		return change(doc)
+	}, veto)
+}
+
+// removeEnv removes the gateway's wiring from the scope's settings file and, for the project scope, then from the
+// shared project file. When the shared removal fails, the verified result of the direct target is returned with
+// the error and the direct target is not rolled back.
+func (s Store) removeEnv(scope string) ([]EditResult, error) {
 	file, err := s.settingsPath(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	forms, err := s.hookForms()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.removeFromTargetFile(scope, file, forms); err != nil {
-		return err
+	direct, err := s.removeFromTargetFile(scope, file, forms)
+	if err != nil {
+		return nil, err
 	}
+	results := []EditResult{direct}
 	if scope == "project" {
-		if err := s.removeFromSharedProjectFile(forms); err != nil {
-			return err
+		shared, listed, err := s.removeFromSharedProjectFile(forms)
+		if err != nil {
+			return results, err
+		}
+		if listed {
+			results = append(results, shared)
 		}
 	}
-	return s.recordIfProject(scope)
+	return results, nil
 }
 
 // removeFromTargetFile removes gateway-owned entries, a value-matched gateway-owned socket entry, readiness hooks
 // and any present empty env object from the explicitly targeted settings file. For project scopes it verifies on
 // the opened file identity that the target does not alias user settings before any edit and on every retry. A
-// missing file is never created.
-func (s Store) removeFromTargetFile(scope, file string, forms hookForms) error {
+// missing file is never created; it is still the target the removal inspected, so its result is unchanged. The
+// result's Changed and PreservedPins come from the attempt the settings writer committed, and it is returned only
+// after a changed file's readback verified.
+func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditResult, error) {
 	var userFile string
 	checkUser := isProjectScope(scope)
 	if checkUser {
 		var err error
 		userFile, err = s.settingsPath("user")
 		if err != nil {
-			return err
+			return EditResult{}, err
 		}
 		if filepath.Clean(file) == filepath.Clean(userFile) {
-			return fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+			return EditResult{}, fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
 		}
 	}
 	_, targetInfo, err := readDocumentSnapshot(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return EditResult{File: file}, nil
 	}
 	if err != nil {
-		return err
+		return EditResult{}, err
 	}
 	if checkUser && userAliasState(targetInfo, userFile) {
-		return fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
+		return EditResult{}, fmt.Errorf("%s: refuses to edit project settings aliasing user settings", file)
 	}
-	var final document
+	var (
+		final     document
+		preserved []string
+	)
 	changed, err := s.writeSettingsInfo(file, func(doc *document, openInfo fs.FileInfo) error {
+		// The writer may run this edit again after another writer changed the file; only the attempt it
+		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
+		preserved = nil
 		if openInfo == nil {
 			return errUnchanged
 		}
@@ -643,64 +738,89 @@ func (s Store) removeFromTargetFile(scope, file string, forms hookForms) error {
 			if s.isOwnedSocket(doc.envValue(socketKey)) {
 				extra = []string{socketKey}
 			}
-			_, err = s.removeOwned(doc, true, extra...)
+			preserved, err = s.removeOwned(doc, true, extra...)
 		}
 		final = *doc
 		return err
 	})
-	if err != nil || !changed {
-		return err
+	if err != nil {
+		return EditResult{}, err
+	}
+	result := EditResult{File: file, Changed: changed, PreservedPins: preserved}
+	if !changed {
+		return result, nil
 	}
 	verified, err := readSettingsForWrite(file)
 	if err != nil {
-		return err
+		return EditResult{}, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	want, wantOK := final.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, want, wantOK) {
-		return fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
+		return EditResult{}, fmt.Errorf("Could not verify gateway settings in %s", file) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return nil
+	return result, nil
 }
 
 // removeFromSharedProjectFile clears value-matched gateway-owned entries and owned readiness hooks from the
 // project's shared .claude/settings.json during explicit project removal, deciding on the current state of the
 // shared path (so hard-linked local/shared files are both cleaned) while leaving user settings and unrelated
 // shared files untouched.
-func (s Store) removeFromSharedProjectFile(forms hookForms) error {
+//
+// It reports whether the shared file is listed as an inspected target: a shared file that is absent, or that is
+// the user settings file, is skipped and not listed; a present shared file holding nothing the gateway owns is
+// listed unchanged and its bytes are not touched. The result's Changed and PreservedPins come from the attempt the
+// settings writer committed, and a changed file is listed only after its readback verified.
+func (s Store) removeFromSharedProjectFile(forms hookForms) (EditResult, bool, error) {
 	sharedFile, err := s.settingsPath("project-shared")
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	userFile, err := s.settingsPath("user")
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	if filepath.Clean(sharedFile) == filepath.Clean(userFile) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	_, sharedInfo, err := readDocumentSnapshot(sharedFile)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	if sharedInfo != nil && userAliasState(sharedInfo, userFile) {
-		return nil
+		return EditResult{}, false, nil
 	}
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
-	var final document
+	var (
+		final     document
+		listed    bool
+		preserved []string
+	)
 	changed, err := s.writeSettingsInfo(sharedFile, func(doc *document, openInfo fs.FileInfo) error {
+		// The writer may run this edit again after another writer changed the file; only the attempt it
+		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
+		listed, preserved = false, nil
 		if openInfo == nil {
 			return errUnchanged
 		}
 		if userAliasState(openInfo, userFile) {
 			return errUnchanged
 		}
+		listed = true
 		env, _ := doc.env()
 		hasOwnedEnv := len(s.ownedEntries(env)) > 0
 		hasOwnedSocket := s.isOwnedSocket(doc.envValue(socketKey))
 		hasOwnedHooks := forms.hasAnyOwned(doc.root)
+		if !hasOwnedEnv && !hasOwnedSocket {
+			// No env entry is removed, so every pin the file holds keeps a user's value.
+			for _, e := range s.expectedPins() {
+				if _, ok := doc.envValue(e.Key); ok {
+					preserved = append(preserved, e.Key)
+				}
+			}
+		}
 		if !hasOwnedEnv && !hasOwnedSocket && !hasOwnedHooks {
 			return errUnchanged
 		}
@@ -718,26 +838,34 @@ func (s Store) removeFromSharedProjectFile(forms hookForms) error {
 			if hasOwnedSocket {
 				extra = []string{socketKey}
 			}
-			if _, err := s.removeOwned(doc, false, extra...); err != nil {
+			var err error
+			if preserved, err = s.removeOwned(doc, false, extra...); err != nil {
 				return err
 			}
 		}
 		final = *doc
 		return nil
 	})
-	if err != nil || !changed {
-		return err
+	if err != nil {
+		return EditResult{}, false, err
+	}
+	if !listed {
+		return EditResult{}, false, nil
+	}
+	result := EditResult{File: sharedFile, Changed: changed, PreservedPins: preserved}
+	if !changed {
+		return result, true, nil
 	}
 	verified, err := readSettingsForWrite(sharedFile)
 	if err != nil {
-		return err
+		return EditResult{}, false, err
 	}
 	got, gotOK := verified.envValue(baseURLKey)
 	want, wantOK := final.envValue(baseURLKey)
 	if !strictEqual(got, gotOK, want, wantOK) {
-		return fmt.Errorf("Could not verify gateway settings in %s", sharedFile) //nolint:staticcheck // The message is the source's user-facing wording.
+		return EditResult{}, false, fmt.Errorf("Could not verify gateway settings in %s", sharedFile) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
-	return nil
+	return result, true, nil
 }
 
 func sameFile(a, b fs.FileInfo) bool {
@@ -760,10 +888,112 @@ func userAliasState(targetInfo fs.FileInfo, userFile string) bool {
 	}
 }
 
+// mayBeUserSettings reports whether a settings write that commits an entry of the directory parent may publish
+// through the user settings name userFile; current is the file now at that entry, or nil when there is none. Only
+// the kernel's lookups and the file identities it reports decide; names are never compared. An existing entry is
+// decided by userAliasState on current: the file the user settings name resolves to, or one whose identity cannot be
+// established, counts as user settings. For an entry that does not exist yet, the user settings name is followed
+// through every symbolic link (see userDestination). A terminal destination that exists is another entry, because
+// the lookup that found the writer's entry missing would otherwise have found it. A missing terminal destination
+// counts as user settings when its parent directory is parent, whatever either name is, and as another entry when
+// its parent is an established different directory. A user settings name that is not a link and whose own parent
+// directory does not exist is another entry. A destination that cannot be resolved as far as its parent, or a nil
+// parent, counts as user settings.
+func mayBeUserSettings(parent, current fs.FileInfo, userFile string) bool {
+	if current != nil {
+		return userAliasState(current, userFile)
+	}
+	if parent == nil {
+		return true
+	}
+	userParent, state := userDestination(userFile)
+	switch state {
+	case destinationExists, destinationWithoutParent:
+		return false
+	case destinationUnknown:
+		return true
+	}
+	return sameFile(parent, userParent)
+}
+
+// editTargetMayBeUserSettings is mayBeUserSettings for the file an edit attempt of the settings replacement opened
+// (info), or, when info is nil, for the entry the replacement creates in the directory part of file exactly as
+// written ("." when empty), which the kernel resolves without ".." being cleaned away, as the replacement does. A
+// directory part that cannot be looked up counts as user settings.
+func editTargetMayBeUserSettings(file string, info fs.FileInfo, userFile string) bool {
+	if info != nil {
+		return mayBeUserSettings(nil, info, userFile)
+	}
+	dir, _ := filepath.Split(file)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := os.Stat(dir)
+	if err != nil {
+		return true
+	}
+	return mayBeUserSettings(parent, nil, userFile)
+}
+
+type destinationState int
+
+const (
+	destinationMissing destinationState = iota
+	destinationExists
+	destinationWithoutParent
+	destinationUnknown
+)
+
+// userDestination follows userFile through symbolic links, at most 40 of them, to the entry it designates. A
+// relative link target is joined to the directory part of the link's own path without cleaning, so the kernel
+// resolves every "..". The result is destinationExists when that entry exists, destinationMissing with the parent
+// directory's info when only the entry is missing, destinationWithoutParent when userFile itself is
+// not a link and its parent directory does not exist either, and destinationUnknown for a link whose destination
+// cannot be resolved as far as its parent directory, any other lookup failure, or too many links. A missing path
+// component and a component that is not a directory both count as not existing.
+func userDestination(userFile string) (fs.FileInfo, destinationState) {
+	absent := func(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) }
+	name := userFile
+	for hops := range 41 {
+		info, err := os.Lstat(name)
+		switch {
+		case err == nil && info.Mode()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(name)
+			if err != nil {
+				return nil, destinationUnknown
+			}
+			if !filepath.IsAbs(target) {
+				dir, _ := filepath.Split(name)
+				target = dir + target
+			}
+			name = target
+			continue
+		case err == nil:
+			return nil, destinationExists
+		case !absent(err):
+			return nil, destinationUnknown
+		}
+		dir, _ := filepath.Split(name)
+		if dir == "" {
+			dir = "."
+		}
+		parent, err := os.Stat(dir)
+		switch {
+		case err == nil:
+			return parent, destinationMissing
+		case absent(err) && hops == 0:
+			return nil, destinationWithoutParent
+		}
+		return nil, destinationUnknown
+	}
+	return nil, destinationUnknown
+}
+
 // SyncMode migrates eligible settings and verifies a mode change against the supplied health observations.
 // The port has no remote-control compatibility listener, so it never switches a project between the gateway URL
 // and the compatibility URL (the source's lib/commands.js:1226-1253): it runs the automatic legacy migration and
-// reports the observed mode unchanged. Requiring the "compat" mode is an error.
+// reports the observed mode unchanged. Requiring the "compat" mode is an error. With a relative gateway home, a
+// migration write that would add the readiness hook returns an error and is not made.
 func (s Store) SyncMode(health *Health, required string) (ModeResult, error) {
 	var compat Health
 	if health != nil {
@@ -790,7 +1020,8 @@ func (s Store) SyncMode(health *Health, required string) (ModeResult, error) {
 // It is the automatic migration: shared settings wired to the compatibility URL are left untouched,
 // and no edit is made if moving entries would change the effective base URL or if source and destination alias.
 // Migration executes as two separate single-file atomic replacements (copy to local, then delete from shared),
-// not a two-file transaction.
+// not a two-file transaction. With a relative gateway home, a write that would add the readiness hook returns an
+// error and is not made.
 func (s Store) MigrateLegacy() (bool, error) {
 	return s.migrateLegacy(false)
 }
@@ -882,7 +1113,7 @@ func readOptionalUserDoc(userFile string, legacyInfo fs.FileInfo) (doc document,
 }
 
 func (s Store) migrateLegacy(explicit bool) (bool, error) {
-	migrated, _, err := s.migrateLegacyStatus(explicit)
+	migrated, _, err := s.migrateLegacyStatus(explicit, nil)
 	return migrated, err
 }
 
@@ -897,7 +1128,17 @@ func (s Store) migrateLegacy(explicit bool) (bool, error) {
 // file, non-aliasing current local and user files, and each copied entry's original value before dropping it.
 // declined is true when safety guards refused a migration so callers such as CleanLegacyEnv can stop without
 // making further edits in that run.
-func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err error) {
+//
+// A non-nil setupMove is setup's decision to move the winning shared default; it is nil for every other caller,
+// which then gets exactly the checks above. With it, setup authorizes each of the two publications on every edit
+// attempt and again at the final check before every commit attempt (see setupMoveCheck): the copy only while the
+// decision still holds and the local file cannot be the user settings file, the deletion only while the local file
+// is the winning default that the copy left. A failed check declines. Every read of the shared, local and user
+// files then follows setupReadKind, before either write and at all four checks: an entry that cannot be resolved to
+// a regular file declines, and a failed read or a document that cannot be parsed is returned as an error instead of
+// being taken for an absent or uncertain file; a shared file already gone when the migration first reads it lets setup decide
+// again. The alias lookups of the copy's checks return a failed lookup the same way.
+func (s Store) migrateLegacyStatus(explicit bool, setupMove *automaticDecision) (migrated, declined bool, err error) {
 	legacyFile, err := s.settingsPath("legacy-project")
 	if err != nil {
 		return false, false, err
@@ -912,6 +1153,12 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 	legacy, legacyInfo, err := readDocumentSnapshot(legacyFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, false, nil
+	}
+	if setupMove != nil && err != nil {
+		// For setup a shared entry that cannot be resolved to a regular file is no evidence to move from.
+		if kind, _ := setupReadKind(legacyFile, err); kind == setupInputUnusable {
+			return false, true, nil
+		}
 	}
 	if err != nil {
 		return false, false, err
@@ -952,7 +1199,7 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 	if len(drop) == 0 {
 		return false, false, nil
 	}
-	userDoc, userInfo, userOK, skipUser, err := readOptionalUserDoc(userFile, legacyInfo)
+	userDoc, userInfo, userOK, skipUser, err := readMigrationUserDoc(setupMove != nil, userFile, legacyInfo)
 	if err != nil {
 		return false, false, err
 	}
@@ -964,6 +1211,15 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 		return false, false, err
 	}
 	localData, localInfo, localErr := readRegularFile(localFile)
+	if setupMove != nil {
+		kind, err := setupReadKind(localFile, localErr)
+		if err != nil {
+			return false, false, err
+		}
+		if kind == setupInputUnusable {
+			return false, true, nil
+		}
+	}
 	switch {
 	case localErr == nil:
 		if sameFile(legacyInfo, localInfo) || sameFile(localInfo, userInfo) {
@@ -989,13 +1245,45 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 	if !explicit && !effectiveBaseURLPreserved(s.Lookup, docBaseURL(localDoc, localExists), plannedLocalBaseURL(localDoc, localExists, entries), docBaseURL(legacy, true), docBaseURLAfterDrop(legacy, drop), docBaseURL(userDoc, userOK)) {
 		return false, true, nil
 	}
+	setup := setupMoveCheck{active: setupMove != nil, store: s, legacyFile: legacyFile, localFile: localFile, userFile: userFile, legacy: legacy, legacyInfo: legacyInfo, entries: entries, drop: drop, origValues: origValues}
+	if setupMove != nil {
+		setup.decision = *setupMove
+	}
 	if len(entries) > 0 {
 		aborted := false
-		if _, err := s.writeSettingsInfo(localFile, func(doc *document, info fs.FileInfo) error {
+		// The local document the accepted edit attempt started from; the final check compares against it.
+		var (
+			copyFrom   document
+			copyFromOK bool
+		)
+		var copyVeto func(fs.FileInfo, string, fs.FileInfo) error
+		if setupMove != nil {
+			copyVeto = func(parent fs.FileInfo, _ string, current fs.FileInfo) error {
+				ok, err := setup.copyStillAllowed(parent, current, copyFrom, copyFromOK)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					aborted = true
+					return errUnchanged
+				}
+				return nil
+			}
+		}
+		if _, err := s.writeSettingsChecked(localFile, func(doc *document, info fs.FileInfo) error {
 			aborted = false
+			copyFrom, copyFromOK = *doc, info != nil
 			curLegacyData, curLegacyInfo, curLegacyErr := readRegularFile(legacyFile)
 			if errors.Is(curLegacyErr, errSnapshotTooLarge) {
 				return curLegacyErr
+			}
+			if setup.active {
+				if _, err := setupReadKind(legacyFile, curLegacyErr); err != nil {
+					return err
+				}
+				if err := setupChangedDocument(legacyFile, curLegacyData, curLegacyInfo, legacyInfo, legacy.data); err != nil {
+					return err
+				}
 			}
 			if curLegacyErr != nil || !sameFile(curLegacyInfo, legacyInfo) || !bytes.Equal(curLegacyData, legacy.data) {
 				aborted = true
@@ -1005,7 +1293,7 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 				aborted = true
 				return errUnchanged
 			}
-			curUserDoc, curUserInfo, curUserOK, curSkipUser, curUserErr := readOptionalUserDoc(userFile, curLegacyInfo)
+			curUserDoc, curUserInfo, curUserOK, curSkipUser, curUserErr := setup.readUser(curLegacyInfo)
 			if curUserErr != nil {
 				return curUserErr
 			}
@@ -1017,8 +1305,18 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 				aborted = true
 				return errUnchanged
 			}
+			if setupMove != nil {
+				ok, err := setup.copyAllowed(*doc, info)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					aborted = true
+					return errUnchanged
+				}
+			}
 			return copyMissing(doc, localFile, entries)
-		}); err != nil {
+		}, copyVeto); err != nil {
 			return false, false, err
 		}
 		if aborted {
@@ -1026,13 +1324,33 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 		}
 	}
 	aborted := false
-	changed, err := s.writeSettingsInfo(legacyFile, func(doc *document, info fs.FileInfo) error {
+	// The shared document and the deletion set of the accepted edit attempt; the final check compares against them.
+	var (
+		deleteFrom document
+		deleteSet  []string
+	)
+	var deleteVeto func(fs.FileInfo, string, fs.FileInfo) error
+	if setupMove != nil {
+		deleteVeto = func(_ fs.FileInfo, _ string, current fs.FileInfo) error {
+			ok, err := setup.deleteStillAllowed(current, deleteFrom, deleteSet)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				aborted = true
+				return errUnchanged
+			}
+			return nil
+		}
+	}
+	changed, err := s.writeSettingsChecked(legacyFile, func(doc *document, info fs.FileInfo) error {
 		aborted = false
+		deleteFrom, deleteSet = *doc, nil
 		if info == nil || !sameFile(info, legacyInfo) {
 			aborted = true
 			return errUnchanged
 		}
-		curUserDoc, curUserInfo, curUserOK, curSkipUser, curUserErr := readOptionalUserDoc(userFile, info)
+		curUserDoc, curUserInfo, curUserOK, curSkipUser, curUserErr := setup.readUser(info)
 		if curUserErr != nil {
 			return curUserErr
 		}
@@ -1044,11 +1362,19 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 		if errors.Is(curLocalErr, errSnapshotTooLarge) {
 			return curLocalErr
 		}
+		if setup.active {
+			if _, err := setupReadKind(localFile, curLocalErr); err != nil {
+				return err
+			}
+		}
 		if curLocalErr != nil || sameFile(info, curLocalInfo) || sameFile(curLocalInfo, curUserInfo) {
 			aborted = true
 			return errUnchanged
 		}
 		curLocalDoc, perr := parseDocument(curLocalData)
+		if perr != nil && setup.active {
+			return formatParseError(localFile, perr)
+		}
 		if perr != nil {
 			aborted = true
 			return errUnchanged
@@ -1086,8 +1412,19 @@ func (s Store) migrateLegacyStatus(explicit bool) (migrated, declined bool, err 
 			aborted = true
 			return errUnchanged
 		}
+		if setupMove != nil {
+			ok, err := setup.deleteAllowed(curLocalDoc)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				aborted = true
+				return errUnchanged
+			}
+			deleteSet = dropNow
+		}
 		return removeEnvKeys(doc, dropNow)
-	})
+	}, deleteVeto)
 	if err != nil {
 		return false, false, err
 	}
@@ -1145,9 +1482,10 @@ func removeEnvKeys(doc *document, keys []string) error {
 
 // CleanLegacyEnv migrates legacy wiring and removes the stale compact-window key from gateway settings.
 // When automatic migration declines to edit in order to preserve the effective endpoint or avoid an alias,
-// CleanLegacyEnv stops without modifying any settings file in that run.
+// CleanLegacyEnv stops without modifying any settings file in that run. With a relative gateway home, a write that
+// would add the readiness hook returns an error and is not made.
 func (s Store) CleanLegacyEnv() error {
-	_, declined, err := s.migrateLegacyStatus(false)
+	_, declined, err := s.migrateLegacyStatus(false, nil)
 	if err != nil || declined {
 		return err
 	}
@@ -1196,7 +1534,9 @@ func (s Store) RetireModeConfig() bool {
 	return err == nil && syscall.Unlink(file) == nil
 }
 
-// SyncReadinessHooks edits only the owned hook entries in the supplied settings document.
+// SyncReadinessHooks edits only the owned hook entries in the supplied settings document. An emitted hook names the
+// absolute gateway binary with the readiness-gate argument; when enabled would emit one and the gateway home is
+// relative, it returns an error and no document. Removing owned hooks does not need an absolute gateway home.
 func (s Store) SyncReadinessHooks(document []byte, enabled bool) ([]byte, error) {
 	forms, err := s.hookForms()
 	if err != nil {
@@ -1229,7 +1569,8 @@ func (s Store) ReadinessHookPresent(document []byte) bool {
 	return err == nil && forms.present(doc.root)
 }
 
-// MigrateReadinessHooks updates registered settings and existing wired user settings.
+// MigrateReadinessHooks updates registered settings and existing wired user settings. With a relative gateway home,
+// the first file that would receive the readiness hook makes it return an error before that file is written.
 func (s Store) MigrateReadinessHooks() error {
 	wirings, _, err := s.report(false)
 	if err != nil {
@@ -1281,6 +1622,28 @@ type issue struct{ file, kind, message string }
 
 // Repair removes orphaned gateway entries and records wired projects missing from the registry.
 func (s Store) Repair(report func(string)) error {
+	return s.repair(context.Background(), report, false)
+}
+
+// repair is the one repair path of Repair and RepairContext. It checks ctx on entry, before each step of every
+// settings and registry read, before each probe of a path, before each issue, immediately before a settings
+// replacement starts, at the entry of every call of its edit and inside the edit's own eligibility check, and
+// immediately before each registry replacement. A replacement or edit that has been
+// admitted is waited for, and its own result decides what is reported. committedOnly reports a registration only
+// when this call appended the project to the registry; Repair passes false and reports it whenever recording
+// succeeded, as it always has. With a context that is never done every check passes and the path is Repair's.
+func (s Store) repair(ctx context.Context, report func(string), committedOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() != nil {
+		// This copy of the store consults its environment lookup and its path resolver's callbacks only while ctx
+		// has not ended; the checks around each use return ctx's error. A context that can never end binds nothing.
+		s.Paths = s.Paths.WithContext(ctx)
+		if s.Lookup != nil {
+			s.Lookup = guardedLookup(ctx, s.Lookup)
+		}
+	}
 	if report == nil {
 		report = func(string) {}
 	}
@@ -1290,11 +1653,11 @@ func (s Store) Repair(report func(string)) error {
 	}
 	var issues []issue
 	for _, scope := range [...]string{"project", "project-shared", "user"} {
-		file, err := s.settingsPath(scope)
+		file, err := s.settingsPathContext(ctx, scope)
 		if err != nil {
 			return err
 		}
-		doc, _, err := readDocumentSnapshot(file)
+		doc, _, err := readDocumentSnapshotContext(ctx, file)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -1303,10 +1666,14 @@ func (s Store) Repair(report func(string)) error {
 		}
 		env, _ := doc.env()
 		if v, ok := member(env, baseURLKey); ok {
-			if file != local || !s.ours(v, true) {
+			owned := file == local && s.ours(v, true)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !owned {
 				continue
 			}
-			registered, err := s.registered()
+			registered, err := s.registered(ctx)
 			if err != nil {
 				return err
 			}
@@ -1315,23 +1682,39 @@ func (s Store) Repair(report func(string)) error {
 			}
 			continue
 		}
-		if message, ok := orphanMessage(s.ownedEntries(env)); ok {
+		message, ok := orphanMessage(s.ownedEntries(env))
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ok {
 			issues = append(issues, issue{file: file, kind: "orphan", message: message})
 		}
 	}
 	for _, is := range issues {
+		// A cancellation made while the previous issue's receipt was reported ends the repair here.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if is.kind == "unregistered" {
-			if err := s.RecordProject(); err != nil {
+			appended, err := s.recordProject(ctx)
+			if err != nil {
 				return err
 			}
-			report("model-gateway: registered wired project " + s.Project + " for pin sync")
+			if appended || !committedOnly {
+				report("model-gateway: registered wired project " + s.Project + " for pin sync")
+			}
 			continue
 		}
 		var preserved []string
 		var msg string
-		changed, err := s.writeSettingsInfo(is.file, func(doc *document, info fs.FileInfo) error {
+		changed, err := s.writeSettingsCheckedContext(ctx, is.file, func(doc *document, info fs.FileInfo) error {
 			preserved = nil
 			msg = ""
+			// The replacement calls this again after a conflict, so every attempt, a retry included, admits its
+			// edit only while ctx is live; the error ends the replacement without publishing.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if info == nil {
 				return errUnchanged
 			}
@@ -1341,13 +1724,16 @@ func (s Store) Repair(report func(string)) error {
 			}
 			var ok bool
 			msg, ok = orphanMessage(s.ownedEntries(env))
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !ok {
 				return errUnchanged
 			}
 			var err error
 			preserved, err = s.removeOwned(doc, false)
-			return err
-		})
+			return checked(ctx, err)
+		}, nil)
 		if err != nil {
 			return err
 		}
@@ -1355,7 +1741,8 @@ func (s Store) Repair(report func(string)) error {
 			report("model-gateway: repaired " + msg + " in " + is.file + "; preserved user pins: " + cmp.Or(strings.Join(preserved, ", "), "none"))
 		}
 	}
-	return nil
+	// A cancellation made by the last issue's receipt is still returned.
+	return ctx.Err()
 }
 
 // orphanMessage describes leftover entries that still name the discovery switch or an alias pin
@@ -1383,7 +1770,38 @@ func windowSkipReason(current jsonx.WireValue) string {
 	return "autoCompactWindow is not gateway-owned"
 }
 
-// SyncWindow updates only a missing or previously owned cap. Nil next selects the full window.
+// SyncWindow updates only a missing or previously owned cap in each of files, in input order. Nil next selects the
+// full window. Each file ends in exactly one of these ways:
+//   - Skipped at the initial read: a file that cannot be read or parsed (other than for exceeding the size bound),
+//     or that holds a cap matching neither owned nor next, is reported as a Skipped entry and the next file is
+//     processed.
+//   - Already satisfied: a file whose cap already is next, or that has none when next is nil, is left alone after its
+//     gateway keys are checked for duplicates and is reported neither as changed nor as skipped.
+//   - Refused: a file that may be the user settings file, or whose cap stopped matching owned or next before the
+//     write, is reported as a Skipped entry, left as it is, and the next file is processed.
+//   - An error: an oversized file or duplicated gateway keys at the initial read, or any failure of the replacement
+//     (including a readiness hook that cannot be written and a refusal joined with a failure to remove the staged
+//     file), ends the call with that error and the changes made so far.
+//   - Changed: the file is written and listed in Changed.
+//
+// A cap is never written to user settings as far as the kernel's lookups and file identities show. Whether a file may
+// be the user settings file is decided on every edit attempt from the file the replacement opened, and again at the
+// final check before every commit attempt, including a retry of the same staged rename, from the directory and file the
+// replacement verified there; each decision looks the user settings name up anew and follows it through every symbolic
+// link to its terminal destination. No two file names are ever compared. A file that exists is refused when it is the
+// same file (device and inode) as that destination, or when the destination's identity cannot be established (a lookup
+// failure other than not existing, or a destination that is not a regular file). A file to be created is written when
+// the destination exists, when the destination is missing in a directory established to be a different one from the
+// directory the file is created in, or when the user settings name is not a link and its own directory does not exist;
+// it is refused when the destination is missing in that same directory, or when the destination cannot be resolved as
+// far as its directory. The cost: while the user settings file, or the destination its name links to, does not exist
+// yet in some directory, SyncWindow creates no settings file in that directory and reports it as skipped, because no
+// lookup can tell which new name would become that file. The guarantee rests on the lookups and file identities the
+// kernel reports for the directories the writer holds: two mount views of one backing store that report different
+// identities, or a client whose cached lookup disagrees with its server, are outside it. It also ends at the final
+// check: a relink of the user settings name by another process after it is not detected, and no lock is taken. A file
+// left wired to the gateway also gets the readiness hook unless the document disables all hooks, so with a relative
+// gateway home such a write returns an error and leaves the file unchanged.
 func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 	var r Changes
 	for _, file := range files {
@@ -1406,9 +1824,28 @@ func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 		if !windowChanges(current, has, next) {
 			continue
 		}
+		userFile, err := s.settingsPath("user")
+		if err != nil {
+			return r, err
+		}
 		var skipped *Skipped
-		changed, err := s.writeSettings(file, func(doc *document) error {
+		refuse := func() error {
+			skipped = &Skipped{File: file, Reason: "may be the user settings file, which never receives autoCompactWindow"}
+			return errUnchanged
+		}
+		// Decided on every edit attempt from the file it opened, and again at the final check before every commit
+		// attempt from the target the replacement verified; the user settings name is looked up anew each time.
+		veto := func(parent fs.FileInfo, _ string, current fs.FileInfo) error {
+			if mayBeUserSettings(parent, current, userFile) {
+				return refuse()
+			}
+			return nil
+		}
+		changed, err := s.writeSettingsChecked(file, func(doc *document, info fs.FileInfo) error {
 			skipped = nil
+			if editTargetMayBeUserSettings(file, info, userFile) {
+				return refuse()
+			}
 			current, has := member(doc.root, "autoCompactWindow")
 			if has && !windowMatches(current, owned) && !windowMatches(current, next) {
 				skipped = &Skipped{File: file, Reason: windowSkipReason(current)}
@@ -1425,7 +1862,7 @@ func (s Store) SyncWindow(files []string, owned, next *int) (Changes, error) {
 				return err
 			}
 			return doc.edit(e)
-		})
+		}, veto)
 		if err != nil {
 			return r, err
 		}

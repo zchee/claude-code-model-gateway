@@ -1,0 +1,852 @@
+// Copyright 2026 The claude-code-model-gateway Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package ensure implements the model-gateway ensure command.
+package ensure
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+
+	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/install"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-code-model-gateway/internal/launch"
+	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-code-model-gateway/internal/pickerguard"
+	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-code-model-gateway/internal/readiness"
+	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
+	statuscore "github.com/zchee/claude-code-model-gateway/internal/status"
+	"github.com/zchee/claude-code-model-gateway/internal/wiring"
+	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+)
+
+const (
+	gatewayPluginID     = "model-gateway@claude-code-model-gateway"
+	minProxyVersion     = "0.1.14"
+	proxyProbeTimeout   = 10 * time.Second
+	proxyProbeByteLimit = 4096
+	maxSettingsBytes    = 1 << 20
+
+	disabledMsg   = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.\n"
+	stoppedMsg    = "model-gateway is intentionally stopped; run start to resume.\n"
+	legacyHomeMsg = "model-gateway: legacy installation detected; run migrate\n"
+	legacyURLMsg  = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire."
+	unwiredMsg    = "model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user's ChatGPT/Codex models in the /model picker. See the model-gateway skill."
+)
+
+var semverTriplePattern = regexp.MustCompile(`\b(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\b`)
+
+// Lifecycle supplies injectable collaborators for tests; nil fields use production implementations.
+type Lifecycle struct {
+	Start          func(ctx context.Context, call cmdctx.Call, req launch.StartRequest, notice func(string)) (launch.Outcome, error)
+	AppendCutShort func(ctx context.Context, stateDir string, pid int) error
+	ProbeVersion   func(ctx context.Context, proxyBin string, environ []string) (string, error)
+	RunPickerGuard func(ctx context.Context, call cmdctx.Call) error
+	ReadStatus     func(ctx context.Context, call cmdctx.Call) (statuscore.Snapshot, error)
+	PrintStatus    func(call cmdctx.Call, snapshot statuscore.Snapshot) error
+	LockTimeout    *time.Duration
+}
+
+type lifecycleKey struct{}
+
+// WithLifecycle attaches test lifecycle collaborators to ctx.
+func WithLifecycle(ctx context.Context, lc Lifecycle) context.Context {
+	return context.WithValue(ctx, lifecycleKey{}, lc)
+}
+
+type quietHookOutput struct {
+	HookEventName     string `json:"hookEventName"`
+	AdditionalContext string `json:"additionalContext"`
+}
+
+type quietPayload struct {
+	HookSpecificOutput *quietHookOutput `json:"hookSpecificOutput,omitempty"`
+	SystemMessage      string           `json:"systemMessage,omitempty"`
+}
+
+type quietBuffer struct {
+	mu        sync.Mutex
+	stableCmd string
+	lines     []string
+	notices   []string
+	partial   string
+}
+
+func (b *quietBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.partial += string(p)
+	for {
+		line, rest, found := strings.Cut(b.partial, "\n")
+		if !found {
+			break
+		}
+		if line != "" {
+			b.lines = append(b.lines, line)
+		}
+		b.partial = rest
+	}
+	return len(p), nil
+}
+
+func (b *quietBuffer) addLine(line string) {
+	trimmed := strings.TrimRight(line, "\n")
+	if trimmed == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lines = append(b.lines, trimmed)
+}
+
+func (b *quietBuffer) addNotice(msg string) {
+	trimmed := strings.TrimRight(msg, "\n")
+	if trimmed == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lines = append(b.lines, trimmed)
+	b.notices = append(b.notices, trimmed)
+}
+
+func (b *quietBuffer) flush(w io.Writer) {
+	b.mu.Lock()
+	if b.partial != "" {
+		b.lines = append(b.lines, b.partial)
+		b.partial = ""
+	}
+	lines := slices.Clone(b.lines)
+	notices := slices.Clone(b.notices)
+	b.mu.Unlock()
+
+	if len(lines) == 0 && len(notices) == 0 {
+		return
+	}
+	var doc quietPayload
+	if len(lines) > 0 {
+		doc.HookSpecificOutput = &quietHookOutput{
+			HookEventName:     "SessionStart",
+			AdditionalContext: strings.Join(lines, "\n"),
+		}
+	}
+	if len(notices) == 1 {
+		doc.SystemMessage = notices[0]
+	} else if len(notices) > 1 {
+		doc.SystemMessage = fmt.Sprintf("%s (+%d more: run `\"%s\" doctor`)", notices[0], len(notices)-1, b.stableCmd)
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	_, _ = w.Write(encoded)
+}
+
+// Run maintains owned state and, unless disabled or intentionally stopped, ensures the wired gateway is started.
+func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
+	if ctx == nil {
+		return 1
+	}
+	lc, _ := ctx.Value(lifecycleKey{}).(Lifecycle)
+	outStream := cmp.Or(call.Streams.Output, io.Discard)
+	errStream := cmp.Or(call.Streams.Error, io.Discard)
+	logStream := cmp.Or(call.Streams.Log, io.Discard)
+
+	project := resolveCwd(call)
+	settings := readSettingsSnapshot(call.Paths, project)
+	if isPluginDisabled(settings, gatewayPluginID) {
+		_, _ = io.WriteString(errStream, disabledMsg)
+		return 0
+	}
+
+	stateDir, err := call.Paths.StateDir()
+	if err != nil {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		return 1
+	}
+	if !filepath.IsAbs(stateDir) {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: state directory %s is not absolute\n", stateDir)
+		return 1
+	}
+	stateDir = filepath.Clean(stateDir)
+
+	lock := lifecycle.Lock{StateDir: stateDir, PID: os.Getpid(), Timeout: lc.LockTimeout}
+	exitCode := 0
+	if err := lock.With(ctx, func(lockCtx context.Context) error {
+		exitCode = runLocked(lockCtx, call, lc, project, stateDir, quiet, logStream, outStream, errStream)
+		return nil
+	}); err != nil {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		return 1
+	}
+	return exitCode
+}
+
+func runLocked(
+	ctx context.Context,
+	call cmdctx.Call,
+	lc Lifecycle,
+	project string,
+	stateDir string,
+	quiet bool,
+	logStream io.Writer,
+	outStream io.Writer,
+	errStream io.Writer,
+) int {
+	stopped, stopErr := lifecycle.Files{StateDir: stateDir}.StopMarkerPresent()
+	if stopErr != nil {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", stopErr)
+		return 1
+	}
+	if stopped {
+		_, _ = io.WriteString(errStream, stoppedMsg)
+		return 0
+	}
+
+	allowed, eligErr := selfinstall.Eligible(call.Paths)
+	if eligErr != nil {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %s\n", formatInstallError(eligErr))
+		return 1
+	}
+	if !allowed {
+		_, _ = io.WriteString(errStream, legacyHomeMsg)
+		return 1
+	}
+
+	pinData, _ := pins.ReadInputs(stateDir)
+	store := wiring.Store{
+		Paths:   call.Paths,
+		Project: project,
+		Lookup:  call.Lookup,
+		Pins:    toWiringPins(pinData),
+	}
+	effRes, effErr := store.EffectiveBaseURL()
+	if effErr == nil && effRes.Winner != nil && effRes.Winner.Value == "http://api.anthropic.com" {
+		if !quiet {
+			_, _ = io.WriteString(errStream, legacyURLMsg+"\n")
+			return 1
+		}
+		encoded, err := json.Marshal(quietPayload{
+			HookSpecificOutput: &quietHookOutput{
+				HookEventName:     "SessionStart",
+				AdditionalContext: legacyURLMsg,
+			},
+			SystemMessage: legacyURLMsg,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+			return 1
+		}
+		_, _ = outStream.Write(encoded)
+		return 0
+	}
+
+	stableCmd, err := selfinstall.StableCommandPath(call.Paths)
+	if err != nil || stableCmd == "" {
+		stableCmd = "model-gateway"
+	}
+
+	var (
+		qbuf    *quietBuffer
+		flushed bool
+	)
+	effCall := call
+	if quiet {
+		qbuf = &quietBuffer{stableCmd: stableCmd}
+		effCall.Streams.Log = qbuf
+	}
+	flushQuiet := func() {
+		if quiet && !flushed {
+			flushed = true
+			qbuf.flush(outStream)
+		}
+	}
+	defer flushQuiet()
+
+	logMsg := func(msg string) {
+		if quiet {
+			qbuf.addLine(msg)
+			return
+		}
+		_, _ = io.WriteString(logStream, strings.TrimRight(msg, "\n")+"\n")
+	}
+	emitNotice := func(msg string, plainWriter io.Writer) {
+		if quiet {
+			qbuf.addNotice(msg)
+			return
+		}
+		_, _ = io.WriteString(plainWriter, strings.TrimRight(msg, "\n")+"\n")
+	}
+	abortAfterBuffer := func(cause error) int {
+		flushQuiet()
+		writeSingleError(errStream, cause.Error())
+		return 1
+	}
+
+	if err := publishCommandLauncher(ctx, call); err != nil {
+		return abortAfterBuffer(errors.New(formatInstallError(err)))
+	}
+	if err := store.MigrateReadinessHooks(); err != nil {
+		return abortAfterBuffer(err)
+	}
+	if err := store.CleanLegacyEnv(); err != nil {
+		return abortAfterBuffer(err)
+	}
+	if cachePath, err := call.Paths.DiscoveryCachePath(); err == nil {
+		_, _ = store.CleanModelCache(cachePath, nil)
+	}
+	sweepOldProxyBackups(filepath.Join(stateDir, "bin"))
+
+	if err := store.Repair(func(msg string) {
+		emitNotice(msg, logStream)
+	}); err != nil {
+		return abortAfterBuffer(err)
+	}
+
+	wired, wiredErr := store.WiredMode()
+	effRes, effErr = store.EffectiveBaseURL()
+	isDefaultWired := wiredErr == nil && effErr == nil && wired != nil && wired.Mode == "default" && store.BypassedWiring(effRes) == nil
+
+	proxyPath := proxyBinaryPath(stateDir)
+	proxyInfo, proxyStatErr := os.Lstat(proxyPath)
+	proxyMissing := errors.Is(proxyStatErr, fs.ErrNotExist)
+
+	if !isDefaultWired {
+		if bypass := store.BypassedWiring(effRes); bypass != nil {
+			logMsg(fmt.Sprintf(
+				"Model Gateway is bypassed: process env ANTHROPIC_BASE_URL (<redacted>) shadows wired %s. A user-controlled Claude Code CLI launch can correct or unset ANTHROPIC_BASE_URL, then restart. If a host replaces it, use the supported Claude Code CLI on this wired project; Desktop routing is unsupported under forced overrides on Windows and macOS. Settings, parent, and User-scope edits cannot be promised to win.",
+				bypass.File,
+			))
+		} else if proxyMissing {
+			emitNotice(unwiredMsg, logStream)
+		} else if siblingFile := findSiblingWiring(store, project); siblingFile != "" {
+			logMsg(fmt.Sprintf(
+				"Claude Code is not wired to model-gateway, so your ChatGPT/Codex models are missing from /model. A recorded project-local wiring exists at %s; run `\"%s\" env --write-project` to wire this project's .claude/settings.local.json, then restart Claude Code.",
+				siblingFile, stableCmd,
+			))
+		} else {
+			logMsg(unwiredMsg)
+		}
+		flushQuiet()
+		return 0
+	}
+
+	if proxyMissing {
+		msg := fmt.Sprintf("Codex dispatch refused: claude-code-proxy is missing. Run `\"%s\" setup`, then retry. No Anthropic fallback was used.", stableCmd)
+		if quiet {
+			emitNotice(msg, errStream)
+			flushQuiet()
+			return 0
+		}
+		_, _ = io.WriteString(errStream, msg+"\n")
+		return 1
+	}
+	if proxyStatErr != nil {
+		return abortAfterBuffer(proxyStatErr)
+	}
+	if !proxyInfo.Mode().IsRegular() || !ownedByCaller(proxyInfo) || proxyInfo.Mode().Perm()&0o022 != 0 {
+		return abortAfterBuffer(fmt.Errorf("unsafe proxy binary %s", proxyPath))
+	}
+
+	var environ []string
+	if call.Environ != nil {
+		environ = call.Environ()
+	}
+	onDiskVer, verErr := probeProxyVersion(ctx, lc, proxyPath, environ)
+	if verErr == nil && onDiskVer != "" {
+		warnIfOldProxy(errStream, onDiskVer)
+	}
+
+	preserveRunning := true
+	if servingVer, hasMarker := readServingMarker(stateDir); hasMarker && onDiskVer != "" && servingVer != onDiskVer {
+		preserveRunning = false
+	}
+
+	req := launch.StartRequest{
+		Operation:       "ensure",
+		Quiet:           quiet,
+		ResumeIntent:    false,
+		PreserveRunning: preserveRunning,
+	}
+	staleNoticeFn := func(msg string) {
+		emitNotice(msg, errStream)
+	}
+	var outcome launch.Outcome
+	var startErr error
+	if lc.Start != nil {
+		outcome, startErr = lc.Start(ctx, effCall, req, staleNoticeFn)
+	} else {
+		startErr = errors.New("gateway start unavailable")
+	}
+	if startErr != nil {
+		return abortAfterBuffer(startErr)
+	}
+
+	if outcome.StillStarting {
+		if quiet {
+			if outcome.WaitCutShort && slices.Contains(outcome.Started, "shim") {
+				if lc.AppendCutShort != nil {
+					_ = lc.AppendCutShort(ctx, stateDir, os.Getpid())
+				} else {
+					lifecycle.Files{StateDir: stateDir}.Record("ensure-hook-wait-cut-short", map[string]any{
+						"component": "SessionStart",
+						"pid":       os.Getpid(),
+						"outcome":   "supervisor-started",
+					})
+				}
+			}
+			emitNotice("model-gateway is still starting; retry the Codex model in a few seconds", errStream)
+			flushQuiet()
+			return 0
+		}
+		_, _ = fmt.Fprintf(errStream, "model-gateway: warning: shim supervisor %s; check `\"%s\" status` in a minute.\n", outcome.Reason, stableCmd)
+		return 0
+	}
+	if !outcome.OK {
+		msg := fmt.Sprintf("model-gateway could not start: %s. Run `\"%s\" doctor` to see which part is down.", cleanReason(outcome.Reason), stableCmd)
+		if quiet {
+			emitNotice(msg, errStream)
+			flushQuiet()
+			return 0
+		}
+		_, _ = io.WriteString(errStream, msg+"\n")
+		return 1
+	}
+
+	if effRes.Winner != nil && effRes.Winner.Source == "env" && wired.File == "" {
+		logMsg(fmt.Sprintf("model-gateway wiring is shell-only: ANTHROPIC_BASE_URL comes from this terminal's environment and no settings file sets it, so sessions started anywhere else are not routed through the gateway. Run `\"%s\" env --write-project` to persist it in this project's .claude/settings.local.json.", stableCmd))
+	}
+
+	_, _ = pins.RefreshCatalogPins(stateDir)
+	if refreshedIn, err := pins.ReadInputs(stateDir); err == nil {
+		pinStore := wiring.Store{
+			Paths:   call.Paths,
+			Project: project,
+			Lookup:  call.Lookup,
+			Pins:    toWiringPins(refreshedIn),
+		}
+		_, _ = pinStore.SyncPins()
+	}
+
+	if err := runPickerGuardCheck(ctx, lc, effCall, stateDir, environ, store); err != nil {
+		emitNotice(err.Error(), logStream)
+	}
+
+	_, _ = catalog.Refresh(ctx, effCall)
+
+	snap, snapErr := readSnapshot(ctx, lc, effCall)
+	if snapErr == nil {
+		if quiet && !snap.Codex.Ready && snap.Codex.Message != "" {
+			emitNotice(snap.Codex.Message, logStream)
+		}
+		if !quiet {
+			if lc.PrintStatus != nil {
+				_ = lc.PrintStatus(effCall, snap)
+			} else {
+				_ = statuscore.Report(effCall, snap)
+			}
+		}
+	}
+
+	flushQuiet()
+	return 0
+}
+
+func findSiblingWiring(store wiring.Store, project string) string {
+	regs, _, err := store.Projects(true)
+	if err != nil {
+		return ""
+	}
+	cleanProj := ""
+	if project != "" {
+		cleanProj = filepath.Clean(project)
+	}
+	for _, r := range regs {
+		if r.File == "" {
+			continue
+		}
+		if cleanProj != "" && filepath.Clean(r.Project) == cleanProj {
+			continue
+		}
+		return r.File
+	}
+	return ""
+}
+
+func resolveCwd(call cmdctx.Call) string {
+	if call.Cwd == nil {
+		return ""
+	}
+	dir, err := call.Cwd()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Clean(dir)
+}
+
+func readSettingsSnapshot(resolver paths.Resolver, project string) []readiness.Settings {
+	var files []string
+	if project != "" && filepath.IsAbs(project) {
+		cleanProj := filepath.Clean(project)
+		files = append(files,
+			filepath.Join(cleanProj, ".claude", "settings.local.json"),
+			filepath.Join(cleanProj, ".claude", "settings.json"),
+		)
+	}
+	if userPath, err := resolver.UserSettingsPath(); err == nil && userPath != "" {
+		files = append(files, userPath)
+	}
+	out := make([]readiness.Settings, 0, len(files))
+	for _, file := range files {
+		if s, ok := readSingleSettings(file); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func readSingleSettings(file string) (readiness.Settings, bool) {
+	f, err := os.OpenFile(file, os.O_RDONLY, 0)
+	if err != nil {
+		return readiness.Settings{}, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return readiness.Settings{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSettingsBytes+1))
+	if err != nil || len(data) > maxSettingsBytes {
+		return readiness.Settings{}, false
+	}
+	doc, err := jsonx.DecodeWire(data)
+	if err != nil || doc.Kind != '{' {
+		return readiness.Settings{}, false
+	}
+	var out readiness.Settings
+	if envObj, ok := objectMember(doc, "env"); ok && envObj.Kind == '{' {
+		if baseVal, ok := objectMember(envObj, "ANTHROPIC_BASE_URL"); ok && baseVal.Kind == '"' {
+			val := string(utf16.Decode(baseVal.Text))
+			out.BaseURL = &val
+		}
+	}
+	if pluginsObj, ok := objectMember(doc, "enabledPlugins"); ok && pluginsObj.Kind == '{' {
+		m := make(map[string]any, len(pluginsObj.Members))
+		for _, mem := range pluginsObj.Members {
+			name := string(utf16.Decode(mem.Name))
+			switch mem.Value.Kind {
+			case 't':
+				m[name] = true
+			case 'f':
+				m[name] = false
+			}
+		}
+		out.EnabledPlugins = m
+	}
+	return out, true
+}
+
+func objectMember(obj jsonx.WireValue, key string) (jsonx.WireValue, bool) {
+	for _, m := range obj.Members {
+		if string(utf16.Decode(m.Name)) == key {
+			return m.Value, true
+		}
+	}
+	return jsonx.WireValue{}, false
+}
+
+func isPluginDisabled(settings []readiness.Settings, pluginID string) bool {
+	for _, s := range settings {
+		if v, ok := s.EnabledPlugins[pluginID].(bool); ok {
+			return !v
+		}
+	}
+	return false
+}
+
+func publishCommandLauncher(ctx context.Context, call cmdctx.Call) error {
+	return selfinstall.WithEligibleHome(ctx, call.Paths, func(ctx context.Context) error {
+		home, err := call.Paths.HomeDir()
+		if err != nil {
+			return err
+		}
+		var ver string
+		if call.Version != nil {
+			ver = call.Version()
+		}
+		return selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{
+			Home:    home,
+			Version: ver,
+		})
+	})
+}
+
+func proxyBinaryPath(stateDir string) string {
+	name := "claude-code-proxy"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(stateDir, "bin", name)
+}
+
+func probeProxyVersion(ctx context.Context, lc Lifecycle, proxyPath string, environ []string) (string, error) {
+	if lc.ProbeVersion != nil {
+		raw, err := lc.ProbeVersion(ctx, proxyPath, environ)
+		if err != nil {
+			return "", err
+		}
+		return extractSemverTriple(raw), nil
+	}
+	raw, err := readProxyVersionOutput(ctx, proxyPath, environ)
+	if err != nil {
+		return "", err
+	}
+	return extractSemverTriple(raw), nil
+}
+
+func readProxyVersionOutput(ctx context.Context, proxyPath string, environ []string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, proxyProbeTimeout)
+	defer cancel()
+
+	var stdoutBuf bytes.Buffer
+	outCap := &boundedWriter{limit: proxyProbeByteLimit, buf: &stdoutBuf, cancel: cancel}
+	envSlice := []string{}
+	if environ != nil {
+		envSlice = append(envSlice, environ...)
+	}
+	cmd := &exec.Cmd{
+		Path:   proxyPath,
+		Args:   []string{proxyPath, "--version"},
+		Env:    envSlice,
+		Stdout: outCap,
+		Stderr: io.Discard,
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var mu sync.Mutex
+	waited := false
+	callbackDone := make(chan struct{})
+	stop := context.AfterFunc(probeCtx, func() {
+		defer close(callbackDone)
+		mu.Lock()
+		defer mu.Unlock()
+		if !waited && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+	waitErr := cmd.Wait()
+	mu.Lock()
+	waited = true
+	mu.Unlock()
+	if !stop() {
+		<-callbackDone
+	}
+	if outCap.exceeded || probeCtx.Err() != nil || waitErr != nil {
+		return "", cmp.Or(waitErr, probeCtx.Err(), errors.New("proxy version probe failed"))
+	}
+	return stdoutBuf.String(), nil
+}
+
+type boundedWriter struct {
+	limit    int
+	buf      *bytes.Buffer
+	cancel   context.CancelFunc
+	exceeded bool
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	if w.exceeded || w.buf.Len()+len(p) > w.limit {
+		if !w.exceeded {
+			w.exceeded = true
+			w.cancel()
+		}
+		return 0, errors.New("proxy version output exceeded limit")
+	}
+	return w.buf.Write(p)
+}
+
+func extractSemverTriple(raw string) string {
+	return semverTriplePattern.FindString(raw)
+}
+
+func warnIfOldProxy(errOut io.Writer, ver string) {
+	parsed, ok := install.ParseVersion(ver)
+	minVer, minOK := install.ParseVersion(minProxyVersion)
+	if !ok || !minOK {
+		return
+	}
+	if install.Older(parsed, minVer) {
+		_, _ = fmt.Fprintf(
+			errOut,
+			"model-gateway: claude-code-proxy %s is older than %s; Codex context-overflow recovery needs the newer proxy. Run the model-gateway skill setup to update (it downloads the latest).\n",
+			ver, minProxyVersion,
+		)
+	}
+}
+
+func readServingMarker(stateDir string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(stateDir, "proxy-serving-version.txt"))
+	if err != nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "unknown" {
+		return "", false
+	}
+	return extractSemverTriple(trimmed), extractSemverTriple(trimmed) != ""
+}
+
+func sweepOldProxyBackups(binDir string) {
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isOldProxyBackupName(name) {
+			continue
+		}
+		path := filepath.Join(binDir, name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || !ownedByCaller(info) {
+			continue
+		}
+		_ = os.Remove(path)
+	}
+}
+
+func isOldProxyBackupName(name string) bool {
+	rest, ok := strings.CutPrefix(name, "claude-code-proxy.old-")
+	if !ok {
+		return false
+	}
+	ver, ts, ok := strings.CutLast(rest, "-")
+	if !ok || ts == "" {
+		return false
+	}
+	if _, err := strconv.ParseInt(ts, 10, 64); err != nil {
+		return false
+	}
+	return ver == "unknown" || semverTriplePattern.MatchString(ver)
+}
+
+func runPickerGuardCheck(ctx context.Context, lc Lifecycle, call cmdctx.Call, stateDir string, environ []string, store wiring.Store) error {
+	if lc.RunPickerGuard != nil {
+		return lc.RunPickerGuard(ctx, call)
+	}
+	pinInputs, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return nil
+	}
+	block := store.EnvBlock("default")
+	gwEnv := make([]pins.Entry, len(block))
+	for i, e := range block {
+		gwEnv[i] = pins.Entry{Key: e.Key, Value: e.Value}
+	}
+	_ = pinInputs
+	res, err := pickerguard.ForCLI(ctx, pickerguard.Options{
+		Executable: config.ClaudeBin.Get(call.Lookup),
+		Environ:    environ,
+		GatewayEnv: gwEnv,
+		Routes:     route.Snapshot{},
+		TempDir:    call.Paths.TempDir(),
+		Timeout:    8 * time.Second,
+	}, filepath.Join(stateDir, "picker-guard.json"), "")
+	if err != nil || res == nil || len(res.Failures) == 0 {
+		return nil
+	}
+	stableCmd, sErr := selfinstall.StableCommandPath(call.Paths)
+	if sErr != nil || stableCmd == "" {
+		stableCmd = "model-gateway"
+	}
+	lines := pickerguard.Lines(*res, true)
+	if len(lines) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s. Run `\"%s\" doctor` for both row lists.", strings.Join(lines, "; "), stableCmd) //nolint:staticcheck // User-facing notice retains its trailing period.
+}
+
+func readSnapshot(ctx context.Context, lc Lifecycle, call cmdctx.Call) (statuscore.Snapshot, error) {
+	if lc.ReadStatus != nil {
+		return lc.ReadStatus(ctx, call)
+	}
+	return statuscore.Read(ctx, call)
+}
+
+func toWiringPins(in pins.Inputs) wiring.Pins {
+	entries := in.PinEnv()
+	current := make([]wiring.Entry, len(entries))
+	for i, e := range entries {
+		current[i] = wiring.Entry{Key: e.Key, Value: e.Value}
+	}
+	owned := in.Owned()
+	ownedLists := make(map[string][]string, len(owned))
+	for key, values := range owned {
+		ownedLists[key] = slices.Sorted(maps.Keys(values))
+	}
+	return wiring.Pins{Current: current, Owned: ownedLists}
+}
+
+func formatInstallError(err error) string {
+	msg := err.Error()
+	if strings.HasPrefix(msg, "cannot ") || strings.HasPrefix(msg, "model-gateway") {
+		return msg
+	}
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		if pathErr.Err != nil {
+			return fmt.Sprintf("cannot verify model-gateway installation at %s: %v", pathErr.Path, pathErr.Err)
+		}
+		return fmt.Sprintf("cannot verify model-gateway installation at %s", pathErr.Path)
+	}
+	return msg
+}
+
+func cleanReason(reason string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(reason, "\n", "; "))
+	s = strings.TrimPrefix(s, "model-gateway: ")
+	s = strings.TrimRight(s, ".")
+	return cmp.Or(s, "unknown error")
+}
+
+func writeSingleError(w io.Writer, raw string) {
+	msg := strings.TrimRight(strings.ReplaceAll(raw, "\n", "; "), "\n")
+	for strings.HasPrefix(msg, "model-gateway: ") {
+		msg = strings.TrimPrefix(msg, "model-gateway: ")
+	}
+	_, _ = fmt.Fprintf(w, "model-gateway: %s\n", msg)
+}

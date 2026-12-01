@@ -14,16 +14,15 @@
 
 //go:build unix
 
-package anthropiccatalog
+package login
 
 import (
+	"io/fs"
 	"os"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
-// openForRead opens path following symlinks. O_NONBLOCK keeps the open from waiting for a writer when
-// the path names a FIFO; the caller checks the opened handle before reading it.
-func openForRead(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+func ownedByCaller(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid())
 }

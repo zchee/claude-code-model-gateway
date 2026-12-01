@@ -1,0 +1,433 @@
+// Copyright 2026 The claude-code-model-gateway Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package env implements the env command: it prints the Claude Code settings env block or applies or removes
+// gateway wiring for project or user settings.
+package env
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
+	"github.com/zchee/claude-code-model-gateway/internal/wiring"
+)
+
+const restartNotice = "new Claude Code sessions now use this wiring. Restart Claude Code, then open /model to see the Codex rows."
+
+// aliases matches the pin alias display and notice order.
+var aliases = [...]string{"opus", "sonnet", "fable"}
+
+// Run prints or changes wiring according to the exact presence flags in flags.
+func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
+	streams := call.Streams
+	fail := func(status int, cause any) int {
+		const prefix = "model-gateway: "
+		msg := strings.TrimRight(fmt.Sprint(cause), "\n")
+		msg = strings.ReplaceAll(msg, "\n", "; ")
+		for strings.HasPrefix(msg, prefix) {
+			msg = msg[len(prefix):]
+		}
+		_, _ = fmt.Fprintf(streams.Error, "%s%s\n", prefix, msg)
+		return status
+	}
+
+	if code, blocked := checkFlags(flags, fail); blocked {
+		return code
+	}
+
+	writeProject := flags["--write-project"]
+	writeUser := flags["--write-user"]
+	remove := flags["--remove"]
+	reconcile := flags["--reconcile"]
+
+	if !writeProject && !writeUser && !remove {
+		return runPrint(call, fail)
+	}
+
+	scope := "project"
+	if writeUser {
+		scope = "user"
+	}
+
+	var projDir string
+	if scope == "project" || !remove {
+		var err error
+		if projDir, err = resolveCwd(call); err != nil {
+			return fail(1, err)
+		}
+	}
+
+	hasTarget := true
+	if remove {
+		var err error
+		if hasTarget, err = hasRemovalTarget(call.Paths, scope, projDir); err != nil {
+			return fail(1, err)
+		}
+	}
+
+	// Verify installation eligibility and publish the stable launcher before any state, pin or settings mutation.
+	if err := ensureCommandPublished(ctx, call, remove && !hasTarget); err != nil {
+		return fail(1, formatInstallError(err))
+	}
+
+	stateDir, err := call.Paths.StateDir()
+	if err != nil {
+		return fail(1, err)
+	}
+
+	if remove {
+		return runRemove(call, scope, projDir, stateDir, fail)
+	}
+	return runWrite(ctx, call, scope, projDir, stateDir, reconcile, fail)
+}
+
+func checkFlags(flags map[string]bool, fail func(int, any) int) (int, bool) {
+	for _, retired := range [...]string{"--mode", "--show-mode"} {
+		if flags[retired] {
+			return fail(2, fmt.Sprintf("env %s was removed. Use env --write-project for this project, env --write-user for a shared fallback, or env --remove to unwire this project.", retired)), true
+		}
+	}
+	writeProject := flags["--write-project"]
+	writeUser := flags["--write-user"]
+	remove := flags["--remove"]
+	reconcile := flags["--reconcile"]
+	if writeProject && writeUser {
+		return fail(2, "env accepts either --write-project or --write-user, not both"), true
+	}
+	if !remove && reconcile && !writeUser {
+		return fail(2, "env --reconcile only applies to --write-user"), true
+	}
+	return 0, false
+}
+
+func runPrint(call cmdctx.Call, fail func(int, any) int) int {
+	stateDir, err := call.Paths.StateDir()
+	if err != nil {
+		return fail(1, err)
+	}
+	in, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return fail(1, err)
+	}
+	store := wiring.Store{
+		Paths:  call.Paths,
+		Lookup: call.Lookup,
+		Pins:   wiringPins(in.PinEnv(), in.Owned()),
+	}
+	encoded, err := encodeEnvBlock(store.EnvBlock("default"))
+	if err != nil {
+		return fail(1, err)
+	}
+	_, _ = fmt.Fprintf(
+		call.Streams.Log,
+		"add this to the \"env\" block of this project's .claude/settings.local.json:\n%s\nor use /model-gateway:model-gateway to run its env --write-project command\n\nProject wiring is the default: this local block keeps this project and its executor worktrees routed after restart.\nUse env --write-user only when you deliberately want the same fallback URL in every project.\n",
+		string(encoded),
+	)
+	return 0
+}
+
+func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int, any) int) int {
+	in, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return fail(1, err)
+	}
+	store := wiring.Store{
+		Paths:   call.Paths,
+		Project: projDir,
+		Lookup:  call.Lookup,
+		Pins:    wiringPins(in.PinEnv(), in.Owned()),
+	}
+	results, editErr := store.EditEnv(scope, true)
+	for _, r := range results {
+		if len(r.PreservedPins) > 0 {
+			_, _ = fmt.Fprintf(call.Streams.Log, "model-gateway: preserved user pins in %s: %s\n", r.File, strings.Join(r.PreservedPins, ", "))
+		}
+		if r.Changed {
+			_, _ = fmt.Fprintf(call.Streams.Log, "removed from %s\n", r.File)
+		}
+	}
+	if editErr != nil {
+		return fail(1, editErr)
+	}
+	if scope == "project" {
+		if err := store.RecordProject(); err != nil {
+			return fail(1, err)
+		}
+	}
+	_ = store.RetireModeConfig()
+	return 0
+}
+
+func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, reconcile bool, fail func(int, any) int) int {
+	if projDir != "" {
+		preStore := wiring.Store{
+			Paths:   call.Paths,
+			Project: projDir,
+			Lookup:  call.Lookup,
+		}
+		if err := preStore.RecordProject(); err != nil {
+			return fail(1, err)
+		}
+	}
+
+	before, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return fail(1, err)
+	}
+
+	var environ []string
+	if call.Environ != nil {
+		environ = call.Environ()
+	}
+	opts := pins.ProbeOptions{
+		Executable: config.ClaudeBin.Get(call.Lookup),
+		Environ:    environ,
+		StateDir:   stateDir,
+	}
+	if _, err := pins.RefreshDetected(ctx, opts, true); err != nil {
+		return fail(1, err)
+	}
+	if _, err := pins.RefreshCatalogPins(stateDir); err != nil {
+		return fail(1, err)
+	}
+	after, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return fail(1, err)
+	}
+
+	logPinUpdates(call.Streams.Log, before.Effective(), after.Effective())
+
+	store := wiring.Store{
+		Paths:   call.Paths,
+		Project: projDir,
+		Lookup:  call.Lookup,
+		Pins:    wiringPins(after.PinEnv(), mergeOwned(before.Owned(), after.Owned())),
+	}
+	if _, err := store.SyncPins(); err != nil {
+		return fail(1, err)
+	}
+
+	results, err := store.EditEnv(scope, false)
+	if err != nil {
+		return fail(1, err)
+	}
+	for _, r := range results {
+		_, _ = fmt.Fprintf(call.Streams.Log, "written to %s\n", r.File)
+	}
+	_, _ = fmt.Fprintln(call.Streams.Log, restartNotice)
+
+	if scope == "project" {
+		if err := store.RecordProject(); err != nil {
+			return fail(1, err)
+		}
+	}
+	_ = store.RetireModeConfig()
+
+	if scope == "user" {
+		target := store.EnvBlock("default")[0].Value
+		conflicting, reconciled, err := store.Reconcile(target, reconcile)
+		reportConflictHeader(call.Streams.Log, conflicting)
+		if reconcile {
+			reportReconciled(call.Streams.Log, len(reconciled))
+		} else if len(conflicting) > 0 && err == nil {
+			_, _ = fmt.Fprintln(call.Streams.Log, "project files were not changed. To confirm cleanup, invoke env --write-user --reconcile for the model-gateway-owned entries shown above.")
+		}
+		if err != nil {
+			return fail(1, err)
+		}
+	}
+	return 0
+}
+
+func resolveCwd(call cmdctx.Call) (string, error) {
+	if call.Cwd == nil {
+		return "", errors.New("working directory is not available")
+	}
+	dir, err := call.Cwd()
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("project directory %q is not absolute", dir)
+	}
+	return filepath.Clean(dir), nil
+}
+
+// hasRemovalTarget reports whether a removal could touch any file without creating one; a project removal sees a
+// target when local settings exist or a non-user-aliasing shared project file exists.
+func hasRemovalTarget(resolver paths.Resolver, scope, projDir string) (bool, error) {
+	userFile, err := resolver.UserSettingsPath()
+	if err != nil {
+		return false, err
+	}
+	if scope == "user" {
+		_, err := os.Lstat(userFile)
+		return !errors.Is(err, fs.ErrNotExist), nil
+	}
+	localFile := filepath.Join(filepath.Clean(projDir), ".claude", "settings.local.json")
+	if _, err := os.Lstat(localFile); !errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	sharedFile := filepath.Join(filepath.Clean(projDir), ".claude", "settings.json")
+	if filepath.Clean(sharedFile) == filepath.Clean(userFile) {
+		return false, nil
+	}
+	sharedLInfo, err := os.Lstat(sharedFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err == nil {
+		sharedInfo := sharedLInfo
+		if sharedLInfo.Mode()&fs.ModeSymlink != 0 {
+			if resolved, rerr := os.Stat(sharedFile); rerr == nil {
+				sharedInfo = resolved
+			}
+		}
+		if userInfo, userErr := os.Stat(userFile); userErr == nil && os.SameFile(sharedInfo, userInfo) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func ensureCommandPublished(ctx context.Context, call cmdctx.Call, skipPublish bool) error {
+	return selfinstall.WithEligibleHome(ctx, call.Paths, func(ctx context.Context) error {
+		if skipPublish {
+			return nil
+		}
+		home, err := call.Paths.HomeDir()
+		if err != nil {
+			return err
+		}
+		var ver string
+		if call.Version != nil {
+			ver = call.Version()
+		}
+		return selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{
+			Home:    home,
+			Version: ver,
+		})
+	})
+}
+
+func formatInstallError(err error) error {
+	if msg := err.Error(); strings.HasPrefix(msg, "cannot ") || strings.HasPrefix(msg, "model-gateway") {
+		return err
+	}
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		if pathErr.Err != nil {
+			return fmt.Errorf("cannot verify model-gateway installation at %s: %w", pathErr.Path, pathErr.Err)
+		}
+		return fmt.Errorf("cannot verify model-gateway installation at %s", pathErr.Path)
+	}
+	return err
+}
+
+func encodeEnvBlock(block []wiring.Entry) ([]byte, error) {
+	members := make([]jsonx.Member, len(block))
+	for i, e := range block {
+		members[i] = jsonx.Member{
+			Name:  utf16.Encode([]rune(e.Key)),
+			Value: jsonx.WireValue{Kind: '"', Text: utf16.Encode([]rune(e.Value))},
+		}
+	}
+	doc := jsonx.WireValue{
+		Kind: '{',
+		Members: []jsonx.Member{{
+			Name:  utf16.Encode([]rune("env")),
+			Value: jsonx.WireValue{Kind: '{', Members: members},
+		}},
+	}
+	return jsonx.EncodeState(doc)
+}
+
+func wiringPins(entries []pins.Entry, owned map[string]map[string]bool) wiring.Pins {
+	current := make([]wiring.Entry, len(entries))
+	for i, e := range entries {
+		current[i] = wiring.Entry{Key: e.Key, Value: e.Value}
+	}
+	ownedLists := make(map[string][]string, len(owned))
+	for key, values := range owned {
+		ownedLists[key] = slices.Sorted(maps.Keys(values))
+	}
+	return wiring.Pins{Current: current, Owned: ownedLists}
+}
+
+func mergeOwned(base, next map[string]map[string]bool) map[string]map[string]bool {
+	merged := make(map[string]map[string]bool, len(base)+len(next))
+	for _, m := range [...]map[string]map[string]bool{base, next} {
+		for key, values := range m {
+			dst := merged[key]
+			if dst == nil {
+				dst = make(map[string]bool, len(values))
+				merged[key] = dst
+			}
+			maps.Copy(dst, values)
+		}
+	}
+	return merged
+}
+
+func logPinUpdates(w io.Writer, before, after map[string]pins.Pin) {
+	for _, alias := range aliases {
+		prev, next := before[alias], after[alias]
+		if prev.Value != "" && next.Value != "" && prev.Value != next.Value {
+			_, _ = fmt.Fprintf(w, "model-gateway: %s pin moved %s -> %s\n", alias, prev.Value, next.Value)
+		}
+		if sign, _ := pins.Compare(next.Newest, next.Value); next.Source == "override" && sign == 1 {
+			_, _ = fmt.Fprintf(w, "%s pinned by override to %s; catalog has %s; pin --%s default follows the catalog\n", alias, next.Value, next.Newest, alias)
+		}
+	}
+}
+
+func reportConflictHeader(w io.Writer, conflicting []wiring.Registration) {
+	n := len(conflicting)
+	if n == 0 {
+		return
+	}
+	noun := "entries override"
+	if n == 1 {
+		noun = "entry overrides"
+	}
+	_, _ = fmt.Fprintf(w, "%d recorded project-local wiring %s the user-scoped URL:\n", n, noun)
+	for _, c := range conflicting {
+		_, _ = fmt.Fprintf(w, "  %s\n", c.File)
+	}
+}
+
+func reportReconciled(w io.Writer, n int) {
+	if n == 0 {
+		return
+	}
+	noun := "projects"
+	if n == 1 {
+		noun = "project"
+	}
+	_, _ = fmt.Fprintf(w, "removed model-gateway-owned wiring from %d %s\n", n, noun)
+}

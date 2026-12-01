@@ -64,6 +64,8 @@ const (
 	NativeVersion NativeRole = 'v'
 	// NativeVersionHang announces itself and then stays silent until its own alarm ends it.
 	NativeVersionHang NativeRole = 'h'
+	// NativeInstaller runs signed installer-variant binaries without basename or env behavior selectors.
+	NativeInstaller NativeRole = 'i'
 )
 
 var (
@@ -109,6 +111,8 @@ const (
 	nativeOpAnnounce
 	nativeOpPrinted
 	nativeOpReceived
+	nativeOpOutput
+	nativeOpCompleted
 )
 
 type nativeIdentity struct {
@@ -221,9 +225,20 @@ func openNativeBuildImage(env Environment, id nativeIdentity) (string, *os.File,
 	if !ok || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return "", nil, nil, fmt.Errorf("%w: no absolute clean image locator", ErrNativeImage)
 	}
+	file, data, err := openAndVerifyNativeImage(path, id)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return path, file, data, nil
+}
+
+func openAndVerifyNativeImage(path string, id nativeIdentity) (*os.File, []byte, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, nil, fmt.Errorf("%w: no absolute clean image locator", ErrNativeImage)
+	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("%w: %w", ErrNativeImage, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrNativeImage, err)
 	}
 	file := os.NewFile(uintptr(fd), path)
 	got, err := fileIdentity(file)
@@ -246,9 +261,9 @@ func openNativeBuildImage(env Environment, id nativeIdentity) (string, *os.File,
 		data, err = readVerified(file, got.size, id.digest)
 	}
 	if err != nil {
-		return "", nil, nil, errors.Join(fmt.Errorf("%w: %w", ErrNativeImage, err), file.Close())
+		return nil, nil, errors.Join(fmt.Errorf("%w: %w", ErrNativeImage, err), file.Close())
 	}
-	return path, file, data, nil
+	return file, data, nil
 }
 
 // NativeTrial is one staged fixture role with its private socket directory and one-use capabilities.
@@ -567,7 +582,7 @@ func lifetime(role NativeRole) time.Duration {
 	switch role {
 	case NativeWorker:
 		return nativeWorkerLife
-	case NativeVersion, NativeVersionHang, NativeScriptedVersion:
+	case NativeVersion, NativeVersionHang, NativeScriptedVersion, NativeInstaller:
 		return nativeLongLife
 	default:
 		return nativeShortLife

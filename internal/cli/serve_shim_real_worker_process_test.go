@@ -181,7 +181,10 @@ type cliWTResult struct {
 
 // TestGatewayFixtureHelper is this package's one gatewaytest helper entry; later helpers of the package join its map.
 func TestGatewayFixtureHelper(t *testing.T) {
-	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{cliWTRowHelper: cliWTRowProcess})
+	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
+		cliWTRowHelper:      cliWTRowProcess,
+		cliPhase4ShimHelper: cliPhase4LifecycleShimHelper,
+	})
 }
 
 // TestServeShimRunsServeWorker runs the real serve-shim command through cli.RunProcess in a row process, with the

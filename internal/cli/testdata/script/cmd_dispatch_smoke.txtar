@@ -1,0 +1,81 @@
+# Compiled CLI dispatch smoke across every in-scope command, verifying real handlers replace stubs and disabled recover/ensure act as no-ops.
+
+mock-shim healthy models-status=503
+mock-proxy
+write-proxy 1.0.0 authed
+write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
+
+model-gateway version
+stdout '^[0-9]+\.[0-9]+\.[0-9]+'
+
+model-gateway completions bash
+stdout '__start_model-gateway'
+
+model-gateway env
+stdout 'ANTHROPIC_BASE_URL'
+
+model-gateway pin
+stdout 'opus:'
+
+model-gateway context-window
+stdout 'codex:'
+
+model-gateway status
+stdout 'Codex readiness: ready'
+
+model-gateway catalog --json
+check-json stdout
+! stderr 'not implemented'
+
+mock-shim healthy models=models_list.json
+model-gateway models
+check-json stdout
+stdout 'claude-gpt-6-astra\[1m\]'
+
+mock-shim healthy models-status=503
+model-gateway doctor
+stdout 'Codex readiness: ready'
+
+model-gateway login
+stdout 'signed in;'
+
+write-template prompt_gate_expanded.json prompt_gate.json
+set-stdin prompt_gate_expanded.json
+model-gateway readiness-gate
+! stderr 'not implemented'
+
+model-gateway ensure
+stdout 'Codex readiness: ready'
+
+! model-gateway setup --preserve-wiring
+want-exit 1
+! stderr 'not implemented'
+
+# Disabled plugin causes both recover and ensure to succeed without acting.
+write-template ${PROJECT}/.claude/settings.local.json disabled_settings.json
+model-gateway recover
+stderr 'Model Gateway recovery is explicitly disabled'
+
+model-gateway ensure
+stderr 'Model Gateway recovery is explicitly disabled'
+
+# Re-enable settings on an unbound port with no guardian record; test stop and start dispatch cleanly without stub errors.
+reset-shim
+write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
+model-gateway stop
+stdout '^stopped\n$'
+exists ${STATE}/intentionally-stopped.json
+
+rm ${STATE}/bin/claude-code-proxy
+! model-gateway start
+want-exit 1
+stderr 'proxy binary missing'
+
+-- wired_settings.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+-- disabled_settings.json --
+{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false},"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+-- models_list.json --
+{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"}]}
+-- prompt_gate.json --
+{"hook_event_name":"UserPromptSubmit","cwd":"${PROJECT}"}

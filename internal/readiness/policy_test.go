@@ -15,19 +15,12 @@
 package readiness_test
 
 import (
-	"os"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/venue"
 )
-
-func TestMain(m *testing.M) {
-	venue.Require()
-	os.Exit(m.Run())
-}
 
 func TestRecoveryPolicy(t *testing.T) {
 	const id = "model-gateway@my-marketplace"

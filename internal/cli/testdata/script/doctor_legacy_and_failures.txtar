@@ -1,0 +1,122 @@
+# doctor covers all four legacy states, shadowed file/process definitions, separate remedies, zero writes, and all six failure checks.
+
+mock-shim healthy models-status=503
+mock-proxy
+write-proxy 1.0.0 authed
+
+# 1. Neither hosts block nor legacy URL with healthy default wiring exits 0 and writes nothing.
+write-template ${PROJECT}/.claude/settings.local.json default_settings.json
+write-template ${CODEX_GATEWAY_HOSTS_FILE} hosts_clean.txt
+snap clean-files ${CODEX_GATEWAY_HOSTS_FILE} ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${STATE}/wired-projects.json
+model-gateway doctor
+! stderr 'Node-managed hosts block'
+! stderr 'legacy ANTHROPIC_BASE_URL'
+snap-check clean-files
+
+# 2. Hosts block only: reports hosts remedy, omits legacy-URL remedy, exits 1, no writes.
+write-template ${CODEX_GATEWAY_HOSTS_FILE} hosts_block.txt
+snap hosts-only ${CODEX_GATEWAY_HOSTS_FILE} ${PROJECT}/.claude/settings.local.json
+! model-gateway doctor
+want-exit 1
+stderr 'Node-managed hosts block in '
+! stderr 'legacy ANTHROPIC_BASE_URL'
+snap-check hosts-only
+
+# 3. Legacy URL only: reports file remedy, omits hosts remedy, exits 1, no writes.
+write-template ${CODEX_GATEWAY_HOSTS_FILE} hosts_clean.txt
+write-template ${PROJECT}/.claude/settings.local.json legacy_settings.json
+snap legacy-only ${CODEX_GATEWAY_HOSTS_FILE} ${PROJECT}/.claude/settings.local.json
+! model-gateway doctor
+want-exit 1
+stderr 'legacy ANTHROPIC_BASE_URL in .* \[effective\]'
+! stderr 'Node-managed hosts block'
+snap-check legacy-only
+
+# 4. Both hosts block and legacy URL: reports both independent remedies in order, exits 1, no writes.
+write-template ${CODEX_GATEWAY_HOSTS_FILE} hosts_block.txt
+write-template ${HOME}/.claude/settings.json legacy_settings.json
+rm ${PROJECT}/.claude/settings.local.json
+snap both ${CODEX_GATEWAY_HOSTS_FILE} ${HOME}/.claude/settings.json
+! model-gateway doctor
+want-exit 1
+stderr 'Node-managed hosts block in '
+stderr 'legacy ANTHROPIC_BASE_URL in .*settings\.json \[effective\]'
+snap-check both
+
+# 5. Shadowed shared legacy URL plus legacy process env: reports separate shadowed & process remedies.
+write-template ${CODEX_GATEWAY_HOSTS_FILE} hosts_clean.txt
+rm ${HOME}/.claude/settings.json
+write-template ${PROJECT}/.claude/settings.local.json default_settings.json
+write-template ${PROJECT}/.claude/settings.json legacy_settings.json
+env-set ANTHROPIC_BASE_URL=http://api.anthropic.com
+! model-gateway doctor
+want-exit 1
+stderr 'legacy ANTHROPIC_BASE_URL in process env; unset or correct it in your shell'
+stderr 'legacy ANTHROPIC_BASE_URL in .*\.claude/settings\.json \[shadowed\]'
+env-unset ANTHROPIC_BASE_URL
+rm ${PROJECT}/.claude/settings.json
+
+# 6. Six source failure checks without legacy block/URL conflicts:
+# 6a. Live shim model IDs mismatch exits 1.
+mock-shim healthy models=mismatch_models.json
+write-template ${PROJECT}/.claude/settings.local.json default_settings.json
+! model-gateway doctor
+want-exit 1
+stderr 'FAIL: live shim model ids differ from policy'
+mock-shim healthy models-status=503
+write-template ${PROJECT}/.claude/settings.local.json default_settings.json
+
+# 6b. Registered project pin disagreement exits 1.
+write-template ${WORK}/reg-proj/.claude/settings.local.json pin_mismatch.json
+write-template ${STATE}/wired-projects.json registry.json
+! model-gateway doctor
+want-exit 1
+stderr 'ERROR: registered project pin disagrees in '
+rm ${STATE}/wired-projects.json
+
+# 6c. Process env bypass with secret-bearing URL redacts secret and exits 1.
+env-set ANTHROPIC_BASE_URL=https://bypass-user:bypass-pass@foreign.invalid/v1?secret=bypass-query
+! model-gateway doctor
+want-exit 1
+stderr 'ERROR: process env ANTHROPIC_BASE_URL \(<redacted>\) bypasses model-gateway'
+! stderr 'bypass-pass'
+! stdout 'bypass-pass'
+env-unset ANTHROPIC_BASE_URL
+
+# 6d. Effective default shadowed by legacy mode (mixed mode) exits 1.
+write-template ${HOME}/.claude/settings.json legacy_settings.json
+! model-gateway doctor
+want-exit 1
+stderr 'uses default mode, but shadowed user settings\.json uses legacy mode'
+rm ${HOME}/.claude/settings.json
+
+# 6e. Unwired without bypass exits 1.
+rm ${PROJECT}/.claude/settings.local.json
+! model-gateway doctor
+want-exit 1
+stderr 'ERROR: wiring is not configured'
+
+# 6f. Codex readiness not ready (auth-missing) exits 1.
+write-template ${PROJECT}/.claude/settings.local.json default_settings.json
+write-proxy 1.0.0 unauthed
+! model-gateway doctor
+want-exit 1
+stdout 'Codex readiness: auth-missing'
+
+-- hosts_clean.txt --
+127.0.0.1 localhost
+-- hosts_block.txt --
+127.0.0.1 localhost
+# >>> model-gateway RC compatibility >>>
+127.0.0.1 api.anthropic.com
+# <<< model-gateway RC compatibility <<<
+-- default_settings.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+-- legacy_settings.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"}}
+-- mismatch_models.json --
+{"object":"list","data":[{"id":"claude-codex-extra-unexpected[1m]"}]}
+-- pin_mismatch.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-opus-4-6[1m]"}}
+-- registry.json --
+{"projects":["${WORK}/reg-proj"]}

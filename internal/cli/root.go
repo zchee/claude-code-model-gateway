@@ -32,9 +32,21 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/completions"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/contextwindow"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/doctor"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/ensure"
+	envcmd "github.com/zchee/claude-code-model-gateway/internal/cli/env"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/login"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/models"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/pin"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/readinessgate"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/setup"
+	"github.com/zchee/claude-code-model-gateway/internal/cli/status"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/install"
@@ -147,6 +159,10 @@ func runProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Proc
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	if err := root.Execute(); err != nil {
+		// A command that returned its own nonzero status has already reported it; that status is the exit status.
+		if status, ok := errors.AsType[statusError](err); ok {
+			return int(status)
+		}
 		return 1
 	}
 	return 0
@@ -183,6 +199,7 @@ type sourceCommand struct {
 }
 
 type invocation struct {
+	ctx                     context.Context // The context the root was executed with.
 	name                    string
 	scan                    *commandScan // Nil for the early stdin-only dispatch.
 	streams                 argscan.Streams
@@ -204,44 +221,113 @@ type commandScan struct {
 func sourceCommands() []sourceCommand {
 	return []sourceCommand{
 		// lib/commands.js:2936.
-		{name: "setup", short: "Install the proxy binary", mode: scanPresence, flags: []string{"--preserve-wiring"}, handle: stubRun},
+		{
+			name: "setup", short: "Install the proxy binary", mode: scanPresence, flags: []string{"--preserve-wiring"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return setup.Run(setup.WithLifecycle(ctx, setup.Lifecycle{Start: startFromCall}), call, scanFlag(scan, "--preserve-wiring"))
+			}),
+		},
 		// lib/commands.js:2937-2943.
-		{name: "login", short: "Run the ChatGPT OAuth flow", mode: scanPresence, flags: []string{"--device"}, handle: stubRun},
+		{
+			name: "login", short: "Run the ChatGPT OAuth flow", mode: scanPresence, flags: []string{"--device"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return login.Run(ctx, call, scanFlag(scan, "--device"))
+			}),
+		},
 		// lib/commands.js:2944-2948.
 		{name: "start", short: "Start the proxy and shim", mode: scanNone, handle: startCommand},
 		// lib/commands.js:2951-2960.
 		{name: "stop", short: "Stop the proxy and shim", mode: scanNone, handle: stopCommand},
 		// lib/commands.js:2961-2964.
-		{name: "ensure", short: "Maintain installed wiring and start unless intentionally stopped", mode: scanPresence, flags: []string{"--quiet"}, handle: stubRun},
+		{
+			name: "ensure", short: "Maintain installed wiring and start unless intentionally stopped", mode: scanPresence, flags: []string{"--quiet"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return ensure.Run(ensure.WithLifecycle(ctx, ensure.Lifecycle{Start: startFromCall}), call, scanFlag(scan, "--quiet"))
+			}),
+		},
 		// lib/commands.js:633-638,2949.
 		{name: "recover", short: "Restore readiness without settings, pin, or cache maintenance", mode: scanNone, handle: recoverCommand},
 		// bin/model-gateway.js:4-6 and lib/readiness-gate.js:52-63.
-		{name: "readiness-gate", short: "Check readiness for a hook event", hidden: true, mode: scanStdin, handle: stubRun},
+		{
+			name: "readiness-gate", short: "Check readiness for a hook event", hidden: true, mode: scanStdin,
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, _ *commandScan) int {
+				return readinessgate.Run(readinessgate.WithLifecycle(ctx, readinessgate.Lifecycle{Recover: recoverFromCall}), call)
+			}),
+		},
 		// lib/commands.js:955-968,3027.
-		{name: "status", short: "Show what is running", mode: scanNone, handle: stubRun},
+		{
+			name: "status", short: "Show what is running", mode: scanNone,
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, _ *commandScan) int {
+				return status.Run(ctx, call)
+			}),
+		},
 		// lib/commands.js:3028-3032.
-		{name: "models", short: "Show the models advertised to Claude Code", mode: scanNone, handle: stubRun},
+		{
+			name: "models", short: "Show the models advertised to Claude Code", mode: scanNone,
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, _ *commandScan) int {
+				return models.Run(ctx, call)
+			}),
+		},
 		// lib/commands.js:2078-2080,2097-2100.
-		{name: "catalog", short: "Print the sidequest-readable model catalog", mode: scanPresence, flags: []string{"--json", "--refresh"}, handle: stubRun},
+		{
+			name: "catalog", short: "Print the sidequest-readable model catalog", mode: scanPresence, flags: []string{"--json", "--refresh"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return catalog.Run(ctx, call, scanFlag(scan, "--json"), scanFlag(scan, "--refresh"))
+			}),
+		},
 		// lib/commands.js:1075-1103.
-		{name: "pin", short: "Show or persist model pin overrides", mode: scanPairs, flags: []string{"--opus", "--sonnet", "--fable"}, handle: stubRun},
+		{
+			name: "pin", short: "Show or persist model pin overrides", mode: scanPairs, flags: []string{"--opus", "--sonnet", "--fable"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return pin.Run(ctx, call, scanPairsList(scan))
+			}),
+		},
 		// lib/commands.js:1001-1012 and lib/context-window.js:20-29.
 		{
 			name: "context-window", short: "Show or persist context windows per backend", mode: scanPairs,
-			flags: []string{"--claude", "--codex", "--grok", "--codex-compact-at", "--grok-compact-at"}, handle: stubRun,
+			flags: []string{"--claude", "--codex", "--grok", "--codex-compact-at", "--grok-compact-at"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return contextwindow.Run(ctx, call, scanPairsList(scan))
+			}),
 		},
 		// lib/commands.js:1134-1146.
 		{
 			name: "env", short: "Print the Claude Code environment block or change wiring", mode: scanPresence,
-			flags: []string{"--reconcile", "--remove", "--write-project", "--write-user", "--mode", "--show-mode"}, handle: stubRun,
+			flags: []string{"--reconcile", "--remove", "--write-project", "--write-user", "--mode", "--show-mode"},
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, scan *commandScan) int {
+				return envcmd.Run(ctx, call, scanFlagsMap(scan))
+			}),
 		},
 		// bin/model-gateway.js:7 and lib/commands.js:1397,3037.
-		{name: "doctor", short: "Run a full gateway health check", mode: scanNone, handle: stubRun},
+		{
+			name: "doctor", short: "Run a full gateway health check", mode: scanNone,
+			handle: adaptStatus(func(ctx context.Context, call cmdctx.Call, _ *commandScan) int {
+				return doctor.Run(ctx, call)
+			}),
+		},
 		// lib/commands.js:2456-2905,3039.
 		{name: "serve-shim", short: "Run the router in the foreground (internal)", mode: scanNone, handle: serveShim},
 		// lib/commands.js:3040 and lib/request-worker.js:1208 onward.
 		{name: "serve-worker", short: "Run the worker in the foreground", hidden: true, mode: scanNone, handle: serveWorker},
 	}
+}
+
+func scanFlag(scan *commandScan, flag string) bool {
+	return scan != nil && scan.present[flag]
+}
+
+func scanFlagsMap(scan *commandScan) map[string]bool {
+	if scan == nil {
+		return nil
+	}
+	return scan.present
+}
+
+func scanPairsList(scan *commandScan) []argscan.Pair {
+	if scan == nil {
+		return nil
+	}
+	return scan.pairs
 }
 
 func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
@@ -259,8 +345,13 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 			DisableFlagParsing: true,
 			SilenceUsage:       true,
 			RunE: func(cmd *cobra.Command, args []string) error {
+				ctx := cmd.Context()
+				if ctx == nil {
+					ctx = context.Background()
+				}
 				stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
 				call := invocation{
+					ctx:  ctx,
 					name: spec.name, stdin: cmd.InOrStdin(),
 					lookup: p.Lookup, environ: p.Environ, home: p.Home, cwd: p.Cwd, executable: p.Executable, exit: p.Exit,
 					observeWorkerStartFence: p.ObserveWorkerStartFence,
@@ -292,16 +383,12 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 	return root
 }
 
-func stubRun(call invocation) error {
-	return fmt.Errorf("%s: not implemented", call.name)
-}
-
 // errReported is returned by a command that already wrote its failure to stderr; it only sets the exit status.
 var errReported = errors.New("model-gateway: failure already reported")
 
-// handled passes a command's result to cobra, which prints every error except errReported.
+// handled passes a command's result to cobra, which prints every error except errReported and statusError.
 func handled(cmd *cobra.Command, err error) error {
-	if errors.Is(err, errReported) {
+	if _, ok := errors.AsType[statusError](err); ok || errors.Is(err, errReported) {
 		cmd.SilenceErrors = true
 	}
 	return err
@@ -448,11 +535,52 @@ func stopGateway(call invocation) (launch.Gateway, error) {
 	return gateway, err
 }
 
+func startFromCall(ctx context.Context, call cmdctx.Call, req launch.StartRequest, notice func(string)) (launch.Outcome, error) {
+	// setup and ensure already hold StateDir's lifecycle lock with an empty Host; omit Host here so Start joins that lock cleanly.
+	gateway, err := launchGatewayFromCall(call, notice, false)
+	if err != nil {
+		return launch.Outcome{}, err
+	}
+	return gateway.Start(ctx, req)
+}
+
+func recoverFromCall(ctx context.Context, call cmdctx.Call) (launch.Outcome, error) {
+	gateway, err := launchGatewayFromCall(call, nil, true)
+	if err != nil {
+		return launch.Outcome{}, err
+	}
+	return gateway.Start(ctx, launch.StartRequest{Operation: "recover", Quiet: true})
+}
+
+func launchGatewayFromCall(call cmdctx.Call, notice func(string), requireLockHost bool) (launch.Gateway, error) {
+	ver := version.String()
+	if call.Version != nil {
+		if v := call.Version(); v != "" {
+			ver = v
+		}
+	}
+	return launchGatewayWith(call.Lookup, call.Paths, call.Streams, call.Executable, call.Environ, ver, notice, requireLockHost)
+}
+
 func launchGateway(call invocation) (launch.Gateway, error) {
-	if call.executable == nil {
+	resolver := paths.New(call.lookup, call.home, call.cwd)
+	return launchGatewayWith(call.lookup, resolver, call.streams, call.executable, call.environ, version.String(), nil, true)
+}
+
+func launchGatewayWith(
+	lookup func(string) (string, bool),
+	resolver paths.Resolver,
+	streams argscan.Streams,
+	executableFn func() (string, error),
+	environFn func() []string,
+	ver string,
+	notice func(string),
+	requireLockHost bool,
+) (launch.Gateway, error) {
+	if executableFn == nil {
 		return launch.Gateway{}, errors.New("could not locate the gateway executable: no executable lookup")
 	}
-	exe, err := call.executable()
+	exe, err := executableFn()
 	if err != nil {
 		return launch.Gateway{}, fmt.Errorf("could not locate the gateway executable: %w", err)
 	}
@@ -460,20 +588,23 @@ func launchGateway(call invocation) (launch.Gateway, error) {
 		return launch.Gateway{}, fmt.Errorf("the gateway executable %q must be an absolute path", exe)
 	}
 	exe = filepath.Clean(exe)
-	gateway, probe, err := newGatewayBase(call)
+	gateway, probe, err := newGatewayBaseFromResolver(lookup, resolver, streams, requireLockHost)
 	if err != nil {
 		return launch.Gateway{}, err
 	}
 	var environ []string
-	if call.environ != nil {
-		environ = call.environ()
+	if environFn != nil {
+		environ = environFn()
+	}
+	if notice != nil {
+		gateway.Error = noticeWriter{fn: notice}
 	}
 	gateway.ProxyBinary = paths.ProxyBinary(gateway.StateDir)
 	gateway.Executable = exe
 	gateway.StableCommand = exe
-	gateway.Version = version.String()
+	gateway.Version = ver
 	gateway.Environ = environ
-	gateway.DrainTimeoutMS = config.DrainTimeout.Get(call.lookup)
+	gateway.DrainTimeoutMS = config.DrainTimeout.Get(lookup)
 	gateway.Readiness = launch.Readiness{
 		Files: lifecycle.Files{StateDir: gateway.StateDir},
 		Probe: func(ctx context.Context) bool {
@@ -489,7 +620,7 @@ func launchGateway(call invocation) (launch.Gateway, error) {
 		Processes:  probe,
 		PublicPort: gateway.PublicPort,
 		HealthPort: gateway.PublicPort,
-		Warn:       call.streams.Error,
+		Warn:       streams.Error,
 	}
 	execs := sweepExecutables(gateway.StateDir, exe)
 	gateway.Sweep = func(ctx context.Context, supervisor ownership.Owner) {
@@ -504,7 +635,15 @@ func launchGateway(call invocation) (launch.Gateway, error) {
 }
 
 func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
-	resolver := paths.New(call.lookup, call.home, call.cwd)
+	return newGatewayBaseFromResolver(call.lookup, paths.New(call.lookup, call.home, call.cwd), call.streams, true)
+}
+
+func newGatewayBaseFromResolver(
+	lookup func(string) (string, bool),
+	resolver paths.Resolver,
+	streams argscan.Streams,
+	requireLockHost bool,
+) (launch.Gateway, procinfo.Probe, error) {
 	state, err := resolver.StateDir()
 	if err != nil {
 		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("could not resolve the gateway state directory: %w", err)
@@ -512,11 +651,11 @@ func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
 	if !filepath.IsAbs(state) || filepath.Clean(state) != state {
 		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("the gateway state directory %q must be a clean absolute path", state)
 	}
-	port := config.PublicPort.Get(call.lookup)
+	port := config.PublicPort.Get(lookup)
 	if math.IsNaN(port) || port < 0 || port > math.MaxUint16 || port != math.Trunc(port) {
 		return launch.Gateway{}, procinfo.Probe{}, errors.New("CODEX_GATEWAY_PORT is not a valid port")
 	}
-	current, err := installationRoot(call.lookup, resolver)
+	current, err := installationRoot(lookup, resolver)
 	if err != nil {
 		return launch.Gateway{}, procinfo.Probe{}, err
 	}
@@ -528,11 +667,14 @@ func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
 	if err != nil {
 		return launch.Gateway{}, procinfo.Probe{}, fmt.Errorf("could not resolve the plugin registries: %w", err)
 	}
-	host, err := lockHost(os.Hostname)
-	if err != nil {
-		return launch.Gateway{}, procinfo.Probe{}, err
+	var host string
+	if requireLockHost {
+		host, err = lockHost(os.Hostname)
+		if err != nil {
+			return launch.Gateway{}, procinfo.Probe{}, err
+		}
 	}
-	probe := procinfo.New(call.lookup)
+	probe := procinfo.New(lookup)
 	return launch.Gateway{
 		StateDir:   state,
 		PublicPort: uint16(port),
@@ -543,8 +685,23 @@ func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
 			Legacy:    ownership.NodeGateway(current, install.RegistryDirectories(files)),
 		},
 		Lock: lifecycle.Lock{StateDir: state, PID: os.Getpid(), Host: host},
-		Log:  call.streams.Log, Output: call.streams.Output, Error: call.streams.Error,
+		Log:  streams.Log, Output: streams.Output, Error: streams.Error,
 	}, probe, nil
+}
+
+type noticeWriter struct {
+	fn func(string)
+}
+
+func (w noticeWriter) Write(p []byte) (int, error) {
+	if w.fn != nil {
+		for line := range strings.SplitSeq(strings.TrimRight(string(p), "\r\n"), "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				w.fn(trimmed)
+			}
+		}
+	}
+	return len(p), nil
 }
 
 func sweepExecutables(state, exe string) []string {

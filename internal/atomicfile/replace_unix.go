@@ -390,6 +390,9 @@ func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byt
 			if (leaf == nil) != (after.info == nil) || leaf != nil && !sameLeaf(leaf, after.info) {
 				return conflict
 			}
+			if w.settingsVeto != nil {
+				return w.settingsVeto(dir, name, after.info)
+			}
 			return nil
 		}
 		if before.info != nil && bytes.Equal(before.data, data) {

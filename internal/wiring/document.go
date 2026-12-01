@@ -16,9 +16,11 @@ package wiring
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -126,7 +128,16 @@ func (d document) envValue(key string) (jsonx.WireValue, bool) {
 // files so special files never block the readiness path. A file exceeding the size bound returns an error rather
 // than being treated as absent; any other read or parse failure means no document.
 func readDocument(file string) (document, bool, error) {
-	data, _, err := readRegularFile(file)
+	return readDocumentContext(context.Background(), file)
+}
+
+// readDocumentContext is readDocument checking ctx before each step of the read; a read that fails after ctx has
+// ended returns ctx's error instead of "no document".
+func readDocumentContext(ctx context.Context, file string) (document, bool, error) {
+	data, _, err := readRegularFileContext(ctx, file)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return document{}, false, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errSnapshotTooLarge) {
 			return document{}, false, err
@@ -140,7 +151,16 @@ func readDocument(file string) (document, bool, error) {
 // readDocumentSnapshot reads a regular settings file once, returning both its parsed view and the FileInfo of
 // the opened descriptor. Missing files return fs.ErrNotExist unwrapped so callers can distinguish them.
 func readDocumentSnapshot(file string) (document, fs.FileInfo, error) {
-	data, info, err := readRegularFile(file)
+	return readDocumentSnapshotContext(context.Background(), file)
+}
+
+// readDocumentSnapshotContext is readDocumentSnapshot checking ctx before each step of the read; a read that fails
+// after ctx has ended returns ctx's error instead of "missing" or a read error.
+func readDocumentSnapshotContext(ctx context.Context, file string) (document, fs.FileInfo, error) {
+	data, info, err := readRegularFileContext(ctx, file)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return document{}, nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errSnapshotTooLarge) {
 			return document{}, nil, err
@@ -171,6 +191,33 @@ func readSettingsForWrite(file string) (document, error) {
 	return doc, nil
 }
 
+// checked is the check made right after an observation returns, before its outcome is used: once ctx has ended it
+// returns ctx's error whatever the observation returned, and otherwise the observation's own error.
+func checked(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+// contextReader checks ctx before each Read of r and immediately after it returns, so that a bounded read of a
+// snapshot starts no further read once ctx has ended and discards what a read returned after the end.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	if ctxErr := c.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return n, err
+}
+
 // errUnchanged tells the settings replacement that a recomputed edit has nothing to write or is no longer
 // eligible, so a missing file is not created and no hooks are edited.
 var errUnchanged = errors.New("settings unchanged")
@@ -179,9 +226,18 @@ var errUnchanged = errors.New("settings unchanged")
 const missingDocument = "{}"
 
 // testSeamInfo derives existence and identity when a caller overrides Store.Replace, whose signature carries
-// only bytes. Production writes take the atomicfile.ReplaceSettingsInfo path directly with no extra lookup.
-func testSeamInfo(file string, old []byte) (fs.FileInfo, bool, error) {
+// only bytes. Production writes take the atomicfile.ReplaceSettingsInfo or atomicfile.ReplaceSettingsInfoChecked path
+// directly with no extra lookup.
+//
+// ctx is checked immediately before each stat and after each returns; once ctx has ended the result is ctx's error.
+func testSeamInfo(ctx context.Context, file string, old []byte) (fs.FileInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	info, err := os.Stat(file)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, ctxErr
+	}
 	if err == nil {
 		return info, true, nil
 	}
@@ -189,7 +245,14 @@ func testSeamInfo(file string, old []byte) (fs.FileInfo, bool, error) {
 		return nil, true, nil
 	}
 	if errors.Is(err, fs.ErrNotExist) {
-		if linfo, lerr := os.Lstat(file); lerr == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		linfo, lerr := os.Lstat(file)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		if lerr == nil {
 			return linfo, true, nil
 		}
 		return nil, false, nil
@@ -206,7 +269,16 @@ func testSeamInfo(file string, old []byte) (fs.FileInfo, bool, error) {
 // as the source writes settings, JSON.stringify(settings, null, 2) followed by one newline
 // (lib/settings-wiring.js:107-112). Production writes get existence directly from atomicfile.ReplaceSettingsInfo
 // on the same opened target that the replacement verifies before commit.
-func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) error) (bool, error) {
+//
+// A non-nil veto is passed to atomicfile.ReplaceSettingsInfoChecked, which calls it at the final check before
+// every commit attempt; it is not called when a test seam replaces the production replacement. errUnchanged, from
+// change or from veto, reports an unwritten file without error only when nothing else failed: joined with a
+// failure to remove the staged file, it is returned as an error.
+//
+// ctx is checked immediately before the replacement is started and at the entry of every call of the edit, a retry
+// after a conflict included, before any stat, parse or validation of the bytes it is handed. Once ctx has ended no
+// replacement is started and an edit returns ctx's error, which ends the replacement without publishing.
+func (s Store) replaceInfo(ctx context.Context, file string, change func(*document, fs.FileInfo) error, veto func(fs.FileInfo, string, fs.FileInfo) error) (bool, error) {
 	apply := func(old []byte, info fs.FileInfo, existed bool) ([]byte, error) {
 		doc, err := parseDocument(old)
 		if err != nil {
@@ -215,7 +287,11 @@ func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) erro
 		if doc.root.Kind != '{' {
 			return nil, fmt.Errorf("Could not read %s: settings must be a JSON object", file) //nolint:staticcheck // The message is the source's user-facing wording.
 		}
-		if err := s.checkOwnedDuplicates(doc.data); err != nil {
+		err = s.checkOwnedDuplicates(doc.data)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 		if err := change(&doc, info); err != nil {
@@ -229,25 +305,54 @@ func (s Store) replaceInfo(file string, change func(*document, fs.FileInfo) erro
 		}
 		return jsonx.EncodeState(doc.root)
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	var err error
 	if s.Replace == nil {
 		replaceFn := atomicfile.ReplaceSettingsInfo
-		if s.replaceSettingsInfo != nil {
+		switch {
+		case s.replaceSettingsInfo != nil:
 			replaceFn = s.replaceSettingsInfo
+		case veto != nil:
+			replaceFn = func(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
+				return atomicfile.ReplaceSettingsInfoChecked(path, edit, veto)
+			}
+		}
+		if s.observeSettingsWrite != nil {
+			s.observeSettingsWrite(file, beforeSettingsSnapshot)
 		}
 		err = replaceFn(file, func(old []byte, info fs.FileInfo) ([]byte, error) {
-			return apply(old, info, info != nil)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			data, err := apply(old, info, info != nil)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if err == nil && s.observeSettingsWrite != nil {
+				s.observeSettingsWrite(file, afterSettingsEdit)
+			}
+			return data, err
 		})
 	} else {
 		err = s.Replace(file, func(old []byte) ([]byte, error) {
-			info, existed, statErr := testSeamInfo(file, old)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			info, existed, statErr := testSeamInfo(ctx, file, old)
 			if statErr != nil {
 				return nil, statErr
 			}
-			return apply(old, info, existed)
+			data, err := apply(old, info, existed)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return data, err
 		})
 	}
-	if errors.Is(err, errUnchanged) {
+	var cleanup *atomicfile.StageCleanupError
+	if errors.Is(err, errUnchanged) && !errors.As(err, &cleanup) {
 		return false, nil
 	}
 	return err == nil, err
@@ -266,23 +371,41 @@ func (s Store) writeSettings(file string, change func(*document) error) (bool, e
 }
 
 func (s Store) writeSettingsInfo(file string, change func(*document, fs.FileInfo) error) (bool, error) {
-	forms, err := s.hookForms()
-	if err != nil {
+	return s.writeSettingsChecked(file, change, nil)
+}
+
+// writeSettingsChecked is writeSettingsInfo with a veto for the final check before every commit attempt (see
+// replaceInfo).
+func (s Store) writeSettingsChecked(file string, change func(*document, fs.FileInfo) error, veto func(fs.FileInfo, string, fs.FileInfo) error) (bool, error) {
+	return s.writeSettingsCheckedContext(context.Background(), file, change, veto)
+}
+
+// writeSettingsCheckedContext is writeSettingsChecked checking ctx before the hook forms are resolved and after,
+// immediately before the replacement starts, and at the entry of every call of its edit (see replaceInfo).
+func (s Store) writeSettingsCheckedContext(ctx context.Context, file string, change func(*document, fs.FileInfo) error, veto func(fs.FileInfo, string, fs.FileInfo) error) (bool, error) {
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return s.replaceInfo(file, func(doc *document, info fs.FileInfo) error {
+	forms, err := s.hookForms()
+	if err := checked(ctx, err); err != nil {
+		return false, err
+	}
+	return s.replaceInfo(ctx, file, func(doc *document, info fs.FileInfo) error {
 		if change != nil {
 			if err := change(doc, info); err != nil {
 				return err
 			}
 		}
 		enabled := s.ours(doc.envValue(baseURLKey))
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		edits, err := forms.sync(doc.root, enabled)
 		if err != nil {
 			return fmt.Errorf("%s: %w", file, err)
 		}
 		return doc.edit(edits...)
-	})
+	}, veto)
 }
 
 func decodeRawKey(raw []byte) (string, bool) {

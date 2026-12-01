@@ -1,0 +1,44 @@
+# On a legacy home without committed migration, env mutating operations refuse without writing and say "run migrate".
+
+write-template ${HOME}/.claude/plugins/installed_plugins.json legacy_registry.json
+write-template ${PROJECT}/.claude/settings.local.json initial_local.json
+write-template ${HOME}/.claude/settings.json initial_user.json
+
+snap pre ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${STATE}/wired-projects.json ${STATE}/model-gateway.js
+
+! model-gateway env --write-project
+want-exit 1
+! stdout .
+stderr '^model-gateway: legacy installation detected; run migrate$'
+snap-check pre
+
+! model-gateway env --write-user
+want-exit 1
+! stdout .
+stderr '^model-gateway: legacy installation detected; run migrate$'
+snap-check pre
+
+! model-gateway env --write-user --reconcile
+want-exit 1
+! stdout .
+stderr '^model-gateway: legacy installation detected; run migrate$'
+snap-check pre
+
+! model-gateway env --remove
+want-exit 1
+! stdout .
+stderr '^model-gateway: legacy installation detected; run migrate$'
+snap-check pre
+
+! model-gateway env --remove --write-user
+want-exit 1
+! stdout .
+stderr '^model-gateway: legacy installation detected; run migrate$'
+snap-check pre
+
+-- legacy_registry.json --
+{"plugins":{"model-gateway@eigenwise-toolshed":[{"version":"0.52.0","scope":"user","installPath":"/installs/0.52.0"}]}}
+-- initial_local.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","USER_KEEP":"yes"}}
+-- initial_user.json --
+{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"}}
