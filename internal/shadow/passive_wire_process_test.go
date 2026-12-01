@@ -118,7 +118,7 @@ func shadowTComposeOptions(t *testing.T, service context.Context, client *upstre
 	return compose.Options{
 		ServiceContext:   service,
 		Version:          "shadow-test-version",
-		ControlToken:     "shadow-test-control-token",
+		ControlToken:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		Lookup:           lookup,
 		AnthropicBaseURL: "http://127.0.0.1:9",
 		ProxyBaseURL:     "http://127.0.0.1:9",

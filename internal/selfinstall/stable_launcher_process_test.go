@@ -113,7 +113,7 @@ type slTSandbox struct {
 
 type slTRecord struct {
 	Argv       []string `json:"argv"`
-	StdinBytes []byte   `json:"stdinBytes,format:array"`
+	StdinBytes []byte   `json:"stdinBytes"`
 }
 
 type slTOutcome struct {
@@ -279,11 +279,21 @@ func slTRunRecord(t *testing.T, sb slTSandbox, script string, args []string, std
 		t.Fatalf("stat malicious log: %v", err)
 	}
 	if data, err := os.ReadFile(sb.log); err == nil {
-		var rec slTRecord
-		if err := json.Unmarshal(data, &rec); err != nil {
+		var raw struct {
+			Argv       []string `json:"argv"`
+			StdinBytes []int    `json:"stdinBytes"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
 			t.Fatalf("decode fixture record %q: %v", data, err)
 		}
-		out.Record = &rec
+		stdinBytes := make([]byte, len(raw.StdinBytes))
+		for i, b := range raw.StdinBytes {
+			if b < 0 || b > 255 {
+				t.Fatalf("fixture stdin byte[%d] = %d out of range in %q", i, b, data)
+			}
+			stdinBytes[i] = byte(b)
+		}
+		out.Record = &slTRecord{Argv: raw.Argv, StdinBytes: stdinBytes}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("read fixture log: %v", err)
 	}

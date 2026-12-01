@@ -31,6 +31,15 @@ import (
 
 const migrateUsage = "usage: model-gateway migrate (--start | --keep-stopped | --rollback) [--sessions-closed]\n"
 
+func migrateTRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	return dir
+}
+
 func TestMigrateRunUsage(t *testing.T) {
 	tests := map[string]struct {
 		args []string
@@ -56,7 +65,7 @@ func TestMigrateRunUsage(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
+			home := migrateTRoot(t)
 			projectDir := filepath.Join(home, "project")
 			stateDir := filepath.Join(home, ".claude", "model-gateway")
 			opts := engine.Options{
@@ -184,7 +193,7 @@ func TestMigrateRunDispatch(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
+			home := migrateTRoot(t)
 			projectDir := filepath.Join(home, "project")
 			if err := os.MkdirAll(projectDir, 0o700); err != nil {
 				t.Fatalf("MkdirAll(%s): %v", projectDir, err)

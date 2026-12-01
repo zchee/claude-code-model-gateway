@@ -769,7 +769,13 @@ func (c *Cache) Generation() uint64 {
 
 // HealthCatalog returns the active catalog source ("proxy", "models.json", or "fallback") and model count.
 func (c *Cache) HealthCatalog() (source string, count int) {
+	if c == nil {
+		return "", 0
+	}
 	current := c.current.Load()
+	if current == nil {
+		return "", 0
+	}
 	return current.source, current.count
 }
 

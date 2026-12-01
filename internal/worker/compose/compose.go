@@ -17,6 +17,8 @@ package compose
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"math"
@@ -184,13 +186,35 @@ func baseOptions(opts Options, c *composer) worker.Options {
 		BeginDrain:   opts.BeginDrain,
 		Diagnostics:  c.diagnostics,
 		BeforeBody:   c.beforeBody,
-		Models:       opts.ModelCache.ModelsResponse,
+		Models: func(ctx context.Context, header http.Header) (jsontext.Value, error) {
+			if opts.ModelCache == nil {
+				return nil, errors.New("compose: missing model cache")
+			}
+			return opts.ModelCache.ModelsResponse(ctx, header)
+		},
 		HealthCatalog: func() (string, int) {
-			return opts.ModelCache.HealthCatalog()
+			if opts.ModelCache != nil {
+				if source, count := opts.ModelCache.HealthCatalog(); source != "" {
+					return source, count
+				}
+			}
+			if opts.Routes != nil {
+				if snap, ok := opts.Routes.Load(); ok {
+					source, rows := snap.Catalog()
+					var elements []jsontext.Value
+					if len(rows) > 0 && json.Unmarshal(rows, &elements) == nil {
+						return source, len(elements)
+					}
+					return source, 0
+				}
+			}
+			return "", 0
 		},
 		// The cache refreshes under the worker context it was started with, never the request's.
 		RefreshAnthropic: func(_ context.Context, incoming http.Header) {
-			opts.ModelCache.TriggerAnthropicRefresh(incoming)
+			if opts.ModelCache != nil {
+				opts.ModelCache.TriggerAnthropicRefresh(incoming)
+			}
 		},
 		LogRoute:             opts.Telemetry.LogRoute,
 		SettingsLevelBaseURL: opts.SettingsLevelBaseURL,
