@@ -28,6 +28,13 @@ import (
 
 func TestMain(m *testing.M) {
 	venue.Require()
+	if os.Getenv("PHASE4_SHIM_HELPER") == "1" || slices.Equal(os.Args[1:], []string{"serve-shim"}) {
+		if !slices.Equal(os.Args[1:], []string{"serve-shim"}) || os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") == "" || os.Getenv("PHASE4_SHIM_HELPER") != "1" {
+			fmt.Fprintf(os.Stderr, "cli test binary: refusing a phase4 shim invocation with %d arguments\n", len(os.Args[1:]))
+			os.Exit(2)
+		}
+		os.Exit(cliPhase4RunShimChild())
+	}
 	// A supervisor that a test runs in a row process starts this binary as its worker, or asks it for its version.
 	// An invocation is dedicated when it carries CLI_REAL_SERVE_WORKER or is exactly one of those two command lines.
 	// A dedicated invocation reaches the production command only when it is exactly serve-worker or version and both

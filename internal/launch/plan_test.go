@@ -238,6 +238,27 @@ func TestChoose(t *testing.T) {
 			port:      18080,
 			want:      launch.Plan{Action: launch.KeepRunning, ReapOrphans: true},
 		},
+		"success: a forced restart replaces an owned supervisor serving the installed version": {
+			req:       launch.StartRequest{Operation: "ensure", ForceRestart: true},
+			s:         planTOurs(planTServing("0.4.2")),
+			installed: "0.4.2",
+			port:      18080,
+			want:      launch.Plan{Action: launch.Replace, StopFirst: true},
+		},
+		"success: a forced restart replaces an owned supervisor serving a newer version": {
+			req:       launch.StartRequest{Operation: "ensure", ForceRestart: true},
+			s:         planTOurs(planTServing("0.5.0")),
+			installed: "0.4.2",
+			port:      18080,
+			want:      launch.Plan{Action: launch.Replace, StopFirst: true},
+		},
+		"error: a forced restart still refuses a foreign gateway owner": {
+			req:       launch.StartRequest{Operation: "ensure", ForceRestart: true},
+			s:         planTForeign(ownership.Foreign, 4100, "/other/root", "/other/root/bin/model-gateway", "", planTServing("0.4.2")),
+			installed: "0.4.2",
+			port:      18080,
+			want:      launch.Plan{Action: launch.Refuse, Reason: "PID 4100 owns :18080 from a different install root (/other/root)"},
+		},
 		"success: an unnamed start keeps a current supervisor and sweeps its orphans too": {
 			req:       launch.StartRequest{},
 			s:         planTOurs(planTServing("0.4.2")),

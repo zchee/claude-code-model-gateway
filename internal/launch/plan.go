@@ -38,6 +38,8 @@ type StartRequest struct {
 	ResumeIntent bool
 	// PreserveRunning keeps a starting or current supervisor and waits for its readiness instead of replacing it.
 	PreserveRunning bool
+	// ForceRestart replaces an owned supervisor even when its serving version matches or exceeds installed.
+	ForceRestart bool
 }
 
 // Action is what a start does with the reading it settled on.
@@ -100,7 +102,7 @@ func Choose(req StartRequest, s shimstate.Shim, installed string, port int) Plan
 		}
 		return Plan{Action: Refuse, Reason: s.Owner.Reason, OwnerUnknownEvent: op + "-owner-unknown"}
 	}
-	if shimstate.ServingCurrentVersion(s, installed) {
+	if !req.ForceRestart && shimstate.ServingCurrentVersion(s, installed) {
 		// Every running reading has a holder of this state root, so its orphaned workers are always swept.
 		return Plan{Action: KeepRunning, ReapOrphans: true, AwaitReadiness: req.PreserveRunning}
 	}

@@ -160,22 +160,22 @@ func TestDoctorLocalWindowMismatch(t *testing.T) {
 	}{
 		"success: matching measured window emits no mismatch": {
 			llamaWindow:       "40960",
-			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960}]}`,
+			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
 			forbidLogSub:      "proxy local window:",
 		},
 		"success: absent local row emits no mismatch": {
 			llamaWindow:       "40960",
-			listingModelsBody: `{"object":"list","data":[]}`,
+			listingModelsBody: `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
 			forbidLogSub:      "proxy local window:",
 		},
 		"success: mismatched llama window reports gateway vs process tokens and CCP_LLAMA_PORT": {
 			llamaWindow:       "40960",
-			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":65536}]}`,
+			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":65536},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
 			wantLogSubstr:     "proxy local window: MISMATCH: the running gateway advertises 65536 tokens but this process measured 40960 tokens; CCP_LLAMA_PORT is ",
 		},
 		"success: unmeasured process reports no window when CCP_LLAMA_PORT is unset": {
 			llamaWindow:       "",
-			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960}]}`,
+			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
 			wantLogSubstr:     "proxy local window: MISMATCH: the running gateway advertises 40960 tokens but this process measured no window; CCP_LLAMA_PORT is unset or not a port here",
 		},
 	}
@@ -183,7 +183,7 @@ func TestDoctorLocalWindowMismatch(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			f := docCliTNewFixture(t, docCliTOptions{
-				proxyModelsBody:     `{"object":"list","data":[{"id":"local/gguf"}]}`,
+				proxyModelsBody:     `{"object":"list","data":[{"id":"local/gguf","display_name":"local/gguf (local)"},{"id":"gpt-6-astra","display_name":"gpt-6-astra (codex)"}]}`,
 				listingModelsStatus: http.StatusOK,
 				listingModelsBody:   tt.listingModelsBody,
 			})

@@ -13,9 +13,10 @@ want-exit 2
 want-exit 2
 ! model-gateway pin --opus
 want-exit 2
-! model-gateway pin --opus not-a-valid-model-id
+! model-gateway pin --opus 'bad;model'
 want-exit 2
-! stderr 'not-a-valid-model-id'
+stderr 'invalid opus pin: use a non-empty model id without whitespace or shell characters'
+! stderr 'bad;model'
 
 snap-check pre-pin
 

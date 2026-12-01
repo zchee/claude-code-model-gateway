@@ -410,6 +410,7 @@ func ensureMatNewWorld(t *testing.T, proxyStatus int) *ensureMatWorld {
 		shimPort,
 	)
 	setupCliTWriteFile(t, localSettings, settingsBody, 0o600)
+	setupCliTWriteFile(t, filepath.Join(stateDir, "wired-projects.json"), fmt.Sprintf(`{"projects":[%q]}`+"\n", project), 0o600)
 
 	stopMarker := filepath.Join(stateDir, "intentionally-stopped.json")
 	if _, statErr := os.Lstat(stopMarker); !errors.Is(statErr, fs.ErrNotExist) {

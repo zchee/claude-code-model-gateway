@@ -174,6 +174,7 @@ func TestEnsureWiringNoticesAndBypass(t *testing.T) {
 			setup: func(t *testing.T, f *setupCliTEnsureFixture) {
 				setupCliTWriteFile(t, f.proxyBin, "#!/bin/sh\necho 0.2.0\n", 0o700)
 				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
+				setupCliTWriteFile(t, filepath.Join(f.stateDir, "wired-projects.json"), fmt.Sprintf(`{"projects":[%q]}`+"\n", f.project), 0o600)
 				f.env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:18764"
 			},
 			codexReady:   true,
@@ -185,6 +186,7 @@ func TestEnsureWiringNoticesAndBypass(t *testing.T) {
 			setup: func(t *testing.T, f *setupCliTEnsureFixture) {
 				setupCliTWriteFile(t, f.proxyBin, "#!/bin/sh\necho 0.2.0\n", 0o700)
 				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
+				setupCliTWriteFile(t, filepath.Join(f.stateDir, "wired-projects.json"), fmt.Sprintf(`{"projects":[%q]}`+"\n", f.project), 0o600)
 			},
 			codexReady:   true,
 			wantCode:     0,

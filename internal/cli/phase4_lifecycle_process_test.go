@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -60,32 +61,38 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/upstreamstate"
 )
 
-const cliPhase4ShimHelper = "phase4-lifecycle-shim"
-
-func cliPhase4LifecycleShimHelper(t testing.TB, args []string) {
-	if len(args) < 4 {
-		t.Fatal("phase4-lifecycle-shim requires stateDir, port, upstreamURL, version")
+func cliPhase4RunShimChild() int {
+	stateDir := os.Getenv("PHASE4_SHIM_STATE_DIR")
+	wantPort := os.Getenv("PHASE4_SHIM_PORT")
+	upstreamURL := os.Getenv("PHASE4_SHIM_UPSTREAM")
+	ver := os.Getenv("PHASE4_SHIM_VERSION")
+	if stateDir == "" || wantPort == "" || ver == "" {
+		_, _ = io.WriteString(os.Stderr, "phase4 shim child requires stateDir, port, and version\n")
+		return 1
 	}
-	stateDir, wantPort, upstreamURL, ver := args[0], args[1], args[2], args[3]
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	token, err := controlauth.EnsureToken(filepath.Join(stateDir, "control-token"), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 
 	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:"+wantPort)
+	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:"+wantPort)
 	if err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	defer func() { _ = ln.Close() }()
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 
 	id, err := procinfo.New(nil).Identity(context.Background(), os.Getpid())
 	if err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	rec := procinfo.Record{
 		Role:       "supervisor",
@@ -105,13 +112,16 @@ func cliPhase4LifecycleShimHelper(t testing.TB, args []string) {
 	}
 	wire, err := json.Marshal(rec)
 	if err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	if err := os.WriteFile(filepath.Join(stateDir, "guardian.pid.json"), append(wire, '\n'), 0o600); err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	if err := os.WriteFile(filepath.Join(stateDir, "guardian.pid"), fmt.Appendf(nil, "%d\n", id.PID), 0o600); err != nil {
-		t.Fatal(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 
 	relayClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
@@ -175,30 +185,63 @@ func cliPhase4LifecycleShimHelper(t testing.TB, args []string) {
 	}
 	go func() { _ = srv.Serve(ln) }()
 
-	// DispatchHelper reserves fd 3 for cwd; fd 4 is the report pipe.
-	report := os.NewFile(4, "report")
+	// Direct RunFixtureWithin (without DispatchHelper) attaches ExtraFiles[0] at fd 3.
+	report := os.NewFile(3, "report")
 	_, _ = fmt.Fprintf(report, "%d %d\n", id.PID, actualPort)
 	_ = report.Close()
 
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	_ = srv.Shutdown(context.Background())
+	return 0
+}
+
+func cliPhase4CopySelf(t *testing.T, dst string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		_ = src.Close()
+		t.Fatal(err)
+	}
+	_, cpErr := io.Copy(out, src)
+	if err := errors.Join(cpErr, out.Close(), src.Close(), os.Chmod(dst, 0o700)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type cliPhase4ShimProc struct {
 	pid    int
 	port   string
 	stdinW *os.File
-	done   <-chan error
+	done   <-chan struct{}
 	join   func() error
 }
 
 func cliPhase4StartShimProc(t *testing.T, root, stateDir, wantPort, upstreamURL, ver string) (*cliPhase4ShimProc, func()) {
 	t.Helper()
-	env := gatewaytest.NewEnv(root, nil, nil, nil)
-	cmd, err := env.HelperCommand(t, cliPhase4ShimHelper, stateDir, wantPort, upstreamURL, ver)
+	binDir, err := os.MkdirTemp(root, "phase4-shim-*")
 	if err != nil {
 		t.Fatal(err)
 	}
+	shimExe := filepath.Join(binDir, "model-gateway")
+	cliPhase4CopySelf(t, shimExe)
+	env := gatewaytest.NewEnv(root, nil, nil, map[string]string{
+		"PHASE4_SHIM_HELPER":    "1",
+		"PHASE4_SHIM_STATE_DIR": stateDir,
+		"PHASE4_SHIM_PORT":      wantPort,
+		"PHASE4_SHIM_UPSTREAM":  upstreamURL,
+		"PHASE4_SHIM_VERSION":   ver,
+	})
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -209,17 +252,27 @@ func cliPhase4StartShimProc(t *testing.T, root, stateDir, wantPort, upstreamURL,
 		t.Fatal(err)
 	}
 	var outBuf bytes.Buffer
-	cmd.Stdin = stdinR
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
-	cmd.ExtraFiles = []*os.File{reportW}
-	done := make(chan error, 1)
+	cmd := &exec.Cmd{
+		Path:       shimExe,
+		Args:       []string{shimExe, "serve-shim"},
+		Dir:        root,
+		WaitDelay:  5 * time.Second,
+		Stdin:      stdinR,
+		Stdout:     &outBuf,
+		Stderr:     &outBuf,
+		ExtraFiles: []*os.File{reportW},
+	}
+	var runErr error
+	done := make(chan struct{})
 	go func() {
-		err := env.RunFixtureWithin(cmd, 60*time.Second)
+		defer close(done)
+		runErr = env.RunFixtureWithin(cmd, 30*time.Second)
 		_ = reportW.Close()
-		done <- err
 	}()
-	join := sync.OnceValue(func() error { return <-done })
+	join := sync.OnceValue(func() error {
+		<-done
+		return runErr
+	})
 	cleanup := sync.OnceFunc(func() {
 		_ = stdinW.Close()
 		_ = join()

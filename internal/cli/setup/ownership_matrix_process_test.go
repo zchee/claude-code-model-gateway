@@ -164,32 +164,32 @@ func setupMatTStartDecoy(t *testing.T, f *setupCliTFixture, helperName, tag stri
 		readCh <- reportMsg{pid: pid, port: uint16(port)}
 	}()
 
+	closePipes := func() {
+		_ = errors.Join(stdinR.Close(), stdoutW.Close(), reportW.Close(), stdoutR.Close(), reportR.Close())
+	}
+
 	var rep reportMsg
 	select {
 	case rep = <-readCh:
 	case runErr := <-done:
-		_ = stdoutR.Close()
-		_ = reportR.Close()
+		_ = stdinW.Close()
 		_ = stdoutW.Close()
 		_ = reportW.Close()
-		_ = stdinR.Close()
-		_ = stdinW.Close()
+		<-readCh
+		_ = errors.Join(stdinR.Close(), stdoutR.Close(), reportR.Close())
 		t.Fatalf("helper %s exited before reporting: %v", helperName, runErr)
 	}
-	_ = stdoutR.Close()
-	_ = reportR.Close()
-	_ = stdoutW.Close()
-	_ = reportW.Close()
-	_ = stdinR.Close()
 	if rep.err != nil {
 		_ = stdinW.Close()
 		<-done
+		closePipes()
 		t.Fatalf("helper %s handshake: %v", helperName, rep.err)
 	}
 
 	t.Cleanup(func() {
 		_ = stdinW.Close()
 		<-done
+		closePipes()
 	})
 
 	id, err := procinfo.New(nil).Identity(t.Context(), rep.pid)
@@ -491,7 +491,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 	}{
 		"error: identified foreign node gateway listener on gateway port refuses without signal": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				decoy := setupMatTStartDecoy(t, f, "decoy-node", "foreign-node")
 				proxyPort := setupMatTFreePort(t)
@@ -527,7 +526,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"error: second instance of same binary from other state root on gateway port refuses without signal": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				otherShim, cleanup, err := f.spawnOwnedGuardian("other-instance", "other-tok", setupCliTShimCfg{
 					BindPort: 0,
@@ -588,7 +586,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 				}
 				for name, tc := range cases {
 					t.Run(name, func(t *testing.T) {
-						t.Parallel()
 						f := setupCliTNewFixture(t)
 						decoy := setupMatTStartDecoy(t, f, "decoy-node", "opaque-gw")
 						proxyPort := setupMatTFreePort(t)
@@ -632,7 +629,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"success: healthy foreign listener on proxy port keeps listener and uses proxy": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				proxyDecoy := setupMatTStartDecoy(t, f, "decoy-proxy-healthy", "proxy-healthy")
 				gatewayPort := setupMatTFreePort(t)
@@ -666,7 +662,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"success: unhealthy identified foreign proxy starts gateway and records foreign-port-owner": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				proxyDecoy := setupMatTStartDecoy(t, f, "decoy-proxy-unhealthy", "proxy-foreign")
 				gatewayPort := setupMatTFreePort(t)
@@ -710,7 +705,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"success: unhealthy proxy without PID starts gateway and records port-owned": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				proxyDecoy := setupMatTStartDecoy(t, f, "decoy-proxy-unhealthy", "proxy-port-owned")
 				gatewayPort := setupMatTFreePort(t)
@@ -753,7 +747,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"success: unhealthy proxy probe timeout starts gateway and records owner-unknown": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				proxyDecoy := setupMatTStartDecoy(t, f, "decoy-proxy-unhealthy", "proxy-timeout")
 				gatewayPort := setupMatTFreePort(t)
@@ -797,7 +790,6 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 		},
 		"success: stale guardian record matching unrelated live decoy with different birth time retires and starts normally": {
 			run: func(t *testing.T) {
-				t.Parallel()
 				f := setupCliTNewFixture(t)
 				unrelated := setupMatTStartDecoy(t, f, "decoy-node", "unrelated-recycled-pid")
 				gatewayPort := setupMatTFreePort(t)

@@ -299,12 +299,12 @@ func ensureTAwaitProcessGone(t *testing.T, pid int, timeout time.Duration) {
 	probe := procinfo.New(nil)
 	deadline := time.Now().Add(timeout)
 	for {
-		_, err := probe.Identity(t.Context(), pid)
-		if errors.Is(err, os.ErrNotExist) {
+		alive, err := probe.Alive(t.Context(), pid)
+		if err == nil && !alive {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("process %d did not exit within %v (last err=%v)", pid, timeout, err)
+			t.Fatalf("process %d did not exit within %v (alive=%t last err=%v)", pid, timeout, alive, err)
 		}
 		if err := ensureTPauseFor(t.Context(), 50*time.Millisecond); err != nil {
 			t.Fatal(err)

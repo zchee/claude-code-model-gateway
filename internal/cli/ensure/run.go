@@ -392,8 +392,10 @@ func runLocked(
 	}
 
 	preserveRunning := true
+	forceRestart := false
 	if servingVer, hasMarker := readServingMarker(stateDir); hasMarker && onDiskVer != "" && servingVer != onDiskVer {
 		preserveRunning = false
+		forceRestart = true
 	}
 
 	req := launch.StartRequest{
@@ -401,6 +403,7 @@ func runLocked(
 		Quiet:           quiet,
 		ResumeIntent:    false,
 		PreserveRunning: preserveRunning,
+		ForceRestart:    forceRestart,
 	}
 	staleNoticeFn := func(msg string) {
 		emitNotice(msg, errStream)

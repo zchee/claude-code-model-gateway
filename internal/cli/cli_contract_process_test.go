@@ -461,6 +461,7 @@ func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) < 1 {
 		ts.Fatalf("usage: mock-shim <healthy|unhealthy|foreign> [models=<file>] [models-status=<code>] [version=<ver>]")
 	}
+	st := getState(ts)
 	mode := args[0]
 	modelsBody := `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]","display_name":"GPT-6 Astra"}]}`
 	modelsStatus := http.StatusOK
@@ -468,7 +469,7 @@ func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
 	for _, arg := range args[1:] {
 		switch {
 		case strings.HasPrefix(arg, "models="):
-			modelsBody = ts.ReadFile(strings.TrimPrefix(arg, "models="))
+			modelsBody = readWorkFile(ts, st, strings.TrimPrefix(arg, "models="))
 		case strings.HasPrefix(arg, "models-status="):
 			s, err := strconv.Atoi(strings.TrimPrefix(arg, "models-status="))
 			ts.Check(err)
@@ -509,7 +510,6 @@ func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
 	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
 	ts.Setenv("CODEX_GATEWAY_PORT", port)
 	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
-	st := getState(ts)
 	st.mu.Lock()
 	st.shimServers = append(st.shimServers, srv)
 	delete(st.unsetVars, "CODEX_GATEWAY_PORT")
@@ -622,9 +622,10 @@ func cmdMockProxy(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("mock-proxy cannot be negated")
 	}
+	st := getState(ts)
 	body := `{"object":"list","data":[]}`
 	if len(args) > 0 {
-		body = ts.ReadFile(args[0])
+		body = readWorkFile(ts, st, args[0])
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
@@ -638,7 +639,6 @@ func cmdMockProxy(ts *testscript.TestScript, neg bool, args []string) {
 
 	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
 	ts.Setenv("CODEX_GATEWAY_PROXY_PORT", port)
-	st := getState(ts)
 	st.mu.Lock()
 	delete(st.unsetVars, "CODEX_GATEWAY_PROXY_PORT")
 	delete(st.emptyVars, "CODEX_GATEWAY_PROXY_PORT")
@@ -788,12 +788,29 @@ func cmdSnapCheck(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
+func readWorkFile(ts *testscript.TestScript, st *contractState, path string) string {
+	resolved := path
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(st.workDir, resolved)
+	}
+	cleanWork := filepath.Clean(st.workDir)
+	cleanPath := filepath.Clean(resolved)
+	rel, err := filepath.Rel(cleanWork, cleanPath)
+	ts.Check(err)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		ts.Fatalf("path %q escapes work dir %q", path, st.workDir)
+	}
+	data, err := os.ReadFile(cleanPath)
+	ts.Check(err)
+	return string(data)
+}
+
 func cmdWriteTemplate(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) != 2 {
 		ts.Fatalf("usage: write-template <dst> <src>")
 	}
 	st := getState(ts)
-	raw := ts.ReadFile(args[1])
+	raw := readWorkFile(ts, st, args[1])
 	replacer := strings.NewReplacer(
 		"${WORK}", st.workDir,
 		"${HOME}", st.homeDir,

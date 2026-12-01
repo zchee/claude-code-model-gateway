@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -165,35 +166,39 @@ func TestReadinessNoLockFastPath(t *testing.T) {
 				`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+port+`"}}`+"\n", 0o600)
 
 			var lockDone chan error
-			var lockRelease chan struct{}
+			var releaseLock func()
 			if tt.holdLock {
 				lockHeld := make(chan struct{})
-				lockRelease = make(chan struct{})
+				lockRelease := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseLock = func() {
+					releaseOnce.Do(func() {
+						close(lockRelease)
+					})
+				}
 				lockDone = make(chan error, 1)
+				var lockWaited bool
 				holder := lifecycle.Lock{StateDir: stateDir, PID: os.Getpid(), Host: "fast-path-lock-holder"}
-				go func() {
+				go func(release <-chan struct{}) {
 					lockDone <- holder.With(t.Context(), func(context.Context) error {
 						close(lockHeld)
-						<-lockRelease
+						<-release
 						return nil
 					})
-				}()
+				}(lockRelease)
 				defer func() {
-					if lockRelease != nil {
-						select {
-						case <-lockRelease:
-						default:
-							close(lockRelease)
+					releaseLock()
+					if !lockWaited {
+						lockWaited = true
+						if lockErr := <-lockDone; lockErr != nil && !errors.Is(lockErr, context.Canceled) {
+							t.Errorf("holder lock error: %v", lockErr)
 						}
-					}
-					if lockErr := <-lockDone; lockErr != nil && !errors.Is(lockErr, context.Canceled) {
-						t.Errorf("holder lock error: %v", lockErr)
 					}
 				}()
 				select {
 				case <-lockHeld:
 				case holdErr := <-lockDone:
-					lockRelease = nil
+					lockWaited = true
 					t.Fatalf("failed to pre-acquire lifecycle lock: %v", holdErr)
 				case <-time.After(5 * time.Second):
 					t.Fatal("timed out waiting to pre-acquire lifecycle lock")
@@ -238,9 +243,8 @@ func TestReadinessNoLockFastPath(t *testing.T) {
 			if !ok {
 				return
 			}
-			if lockRelease != nil {
-				close(lockRelease)
-				lockRelease = nil
+			if releaseLock != nil {
+				releaseLock()
 			}
 			if diff := gocmp.Diff(0, code); diff != "" {
 				t.Errorf("exit code (-want +got):\n%s; stderr=%q", diff, stderr.String())
@@ -304,6 +308,9 @@ func TestReadinessNonGatewayBeforeResolution(t *testing.T) {
 			port := strings.TrimPrefix(base, "http://127.0.0.1:")
 
 			setupCliTWrite(t, filepath.Join(proj, ".claude", "settings.local.json"), strings.ReplaceAll(tt.settings, "PORT", port)+"\n", 0o600)
+			if tt.procURL != "" {
+				setupCliTWrite(t, filepath.Join(stateDir, "wired-projects.json"), fmt.Sprintf(`{"projects":[%q]}`+"\n", proj), 0o600)
+			}
 
 			envMap := map[string]string{
 				"HOME":               home,

@@ -70,10 +70,10 @@ func TestSetupClearsUpstreamRecordsOnSuccessOnly(t *testing.T) {
 			f.writeProxy(t, stageSrc, "claude-code-proxy 0.9.0")
 
 			upStore := upstreamstate.Store{Dir: f.stateDir, Now: time.Now}
-			if _, err := upStore.SetBlocked(http.StatusUnauthorized, "expired login", nil); err != nil {
+			if _, err := upStore.SetUnavailable(http.StatusServiceUnavailable); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := upStore.SetUnavailable(http.StatusServiceUnavailable); err != nil {
+			if _, err := upStore.SetBlocked(http.StatusUnauthorized, "expired login", nil); err != nil {
 				t.Fatal(err)
 			}
 			if upStore.ReadBlocked() == nil || upStore.ReadUnavailable() == nil {

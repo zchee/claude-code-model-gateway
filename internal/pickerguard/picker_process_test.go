@@ -400,6 +400,7 @@ func pickTStandIn(t testing.TB, args []string) {
 			fail(err)
 		}
 		lingerDone = make(chan struct{})
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: false}
 		go func() {
 			defer close(lingerDone)
 			_ = env.RunFixtureWithin(cmd, pickTRowLimit)

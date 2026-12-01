@@ -219,7 +219,13 @@ func restoreProxyBackup(state proxySwapState) error {
 	if !state.priorExisted || state.backupPath == "" {
 		return nil
 	}
-	if err := os.Rename(state.backupPath, state.proxyPath); err != nil {
+	bInfo, bErr := os.Lstat(state.backupPath)
+	pInfo, pErr := os.Lstat(state.proxyPath)
+	if bErr == nil && pErr == nil && os.SameFile(bInfo, pInfo) {
+		if err := os.Remove(state.backupPath); err != nil {
+			return err
+		}
+	} else if err := os.Rename(state.backupPath, state.proxyPath); err != nil {
 		return err
 	}
 	if state.wroteMarker {

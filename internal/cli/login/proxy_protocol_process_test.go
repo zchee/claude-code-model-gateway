@@ -430,21 +430,28 @@ func TestLoginProxyProtocol(t *testing.T) {
 			acceptCtx, cancelAccept := context.WithCancel(t.Context())
 			defer cancelAccept()
 
-			runDone := make(chan loginTResult, 1)
+			var got loginTResult
+			runDone := make(chan struct{})
 			go func() {
+				defer close(runDone)
 				r := loginTResult{code: -1}
 				defer func() {
 					r.panicked = recover()
+					got = r
 					cancelAccept()
-					runDone <- r
 				}()
 				r.code = login.Run(t.Context(), call, tt.device)
 			}()
+			t.Cleanup(func() {
+				cancelAccept()
+				_ = stdinW.Close()
+				<-runDone
+			})
 
 			peer, acceptErr := trial.Accept(acceptCtx)
 			if acceptErr != nil {
 				select {
-				case got := <-runDone:
+				case <-runDone:
 					if got.panicked != nil {
 						t.Fatalf("Run panicked before child authentication: %v", got.panicked)
 					}
@@ -521,7 +528,7 @@ func TestLoginProxyProtocol(t *testing.T) {
 				}
 				holdTimer := time.NewTimer(loginProxyTHoldWindow)
 				select {
-				case got := <-runDone:
+				case <-runDone:
 					holdTimer.Stop()
 					t.Fatalf("Run returned early during interactive hold: %+v", got)
 				case at := <-listing.arrived:
@@ -558,14 +565,13 @@ func TestLoginProxyProtocol(t *testing.T) {
 				}
 			}
 
-			var got loginTResult
 			timer := time.NewTimer(loginTWatchdog)
 			defer timer.Stop()
 			select {
-			case got = <-runDone:
+			case <-runDone:
 			case <-timer.C:
 				t.Errorf("Run did not return within %v after proxy completion; waiting", loginTWatchdog)
-				got = <-runDone
+				<-runDone
 			}
 			if tt.listingMode == "stall" {
 				if elapsed := time.Since(arrivalAt); elapsed > loginProxyTRow17Limit {

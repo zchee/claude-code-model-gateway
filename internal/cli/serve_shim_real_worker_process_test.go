@@ -182,8 +182,7 @@ type cliWTResult struct {
 // TestGatewayFixtureHelper is this package's one gatewaytest helper entry; later helpers of the package join its map.
 func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
-		cliWTRowHelper:      cliWTRowProcess,
-		cliPhase4ShimHelper: cliPhase4LifecycleShimHelper,
+		cliWTRowHelper: cliWTRowProcess,
 	})
 }
 
