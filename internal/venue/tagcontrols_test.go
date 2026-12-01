@@ -871,7 +871,7 @@ func TestTagControls(t *testing.T) {
 		},
 		"success: reader: an alias is outside the subset": {
 			// Catches a reader that reads an alias as a runner label.
-			observe: on(tagCtlTWorkflowRef().with(wf, "    runs-on: ${{ matrix.runner }}", "    runs-on: *runner"), runners),
+			observe: on(tagCtlTWorkflowRef().with(wf, "name: fixture\n", "name: &runner fixture\n").with(wf, "    runs-on: ${{ matrix.runner }}", "    runs-on: *runner"), runners),
 			wantErr: tagCtlTUnsupported,
 		},
 		"success: reader: a tab in the indentation is invalid YAML": {
@@ -1095,7 +1095,7 @@ jobs:
 		},
 		"success: reader: mapping where block sequence is expected fails with line and column": {
 			// Catches collection-kind confusion on steps.
-			observe: on(tagCtlTWorkflowRef().with(wf, "    steps:\n      - uses: actions/checkout@v7\n", "    steps:\n      first: true\n"), runners),
+			observe: on(tagCtlTWorkflowRef().withSpan(wf, "    steps:\n      - uses: actions/checkout@v7\n", "  publish:\n", "    steps:\n      first: true\n"), runners),
 			wantErr: "line 16, column 7: expected a sequence, got mapping",
 		},
 		"success: reader: sequence where mapping is expected fails with line and column": {
@@ -1269,6 +1269,29 @@ func (f tagCtlTFixture) with(name, old, repl string) tagCtlTFixture {
 		return out
 	}
 	out[name] = strings.Replace(f[name], old, repl, 1)
+	return out
+}
+
+// withSpan returns a copy of f in which the unique span in file name starting
+// with start and ending just before end is replaced by repl.
+func (f tagCtlTFixture) withSpan(name, start, end, repl string) tagCtlTFixture {
+	out := maps.Clone(f)
+	src := f[name]
+	if n := strings.Count(src, start); n != 1 {
+		out[name] = fmt.Sprintf("fixture edit: %q occurs %d times in %s", start, n, name)
+		return out
+	}
+	if n := strings.Count(src, end); n != 1 {
+		out[name] = fmt.Sprintf("fixture edit: %q occurs %d times in %s", end, n, name)
+		return out
+	}
+	from := strings.Index(src, start)
+	to := strings.Index(src[from:], end)
+	if to < 0 {
+		out[name] = fmt.Sprintf("fixture edit: %q does not follow %q in %s", end, start, name)
+		return out
+	}
+	out[name] = src[:from] + repl + src[from+to:]
 	return out
 }
 
@@ -1592,15 +1615,16 @@ func tagCtlTEquivalent(src tagCtlTFS, tags []string, want string) (string, error
 // tagCtlTUnsupported, and it never supplies keys to its neighbours.
 // tagCtlTNode represents one node of a YAML document decoded from *yaml.Node.
 type tagCtlTNode struct {
-	kind  byte // 's' scalar, 'm' mapping, 'q' block sequence, 'f' flow sequence
-	line  int
-	col   int
-	flow  bool
-	tag   string
-	text  string // scalar value, or formatted flow sequence
-	keys  []string
-	vals  map[string]*tagCtlTNode
-	items []*tagCtlTNode
+	kind   byte // 's' scalar, 'm' mapping, 'q' block sequence, 'f' flow sequence
+	line   int
+	col    int
+	flow   bool
+	tag    string
+	text   string // scalar value, or formatted flow sequence
+	keys   []string
+	keyPos map[string][2]int
+	vals   map[string]*tagCtlTNode
+	items  []*tagCtlTNode
 }
 
 func (n *tagCtlTNode) kindDesc() string {
@@ -1771,14 +1795,14 @@ func tagCtlTConvertYAML(yn *yaml.Node) (*tagCtlTNode, error) {
 			return nil, fmt.Errorf("invalid YAML at line %d, column %d: odd mapping node count", yn.Line, yn.Column)
 		}
 		n := &tagCtlTNode{
-			kind: 'm',
-			line: yn.Line,
-			col:  yn.Column,
-			flow: yn.Style&yaml.FlowStyle != 0,
-			tag:  yn.Tag,
-			vals: make(map[string]*tagCtlTNode, len(yn.Content)/2),
+			kind:   'm',
+			line:   yn.Line,
+			col:    yn.Column,
+			flow:   yn.Style&yaml.FlowStyle != 0,
+			tag:    yn.Tag,
+			keyPos: make(map[string][2]int, len(yn.Content)/2),
+			vals:   make(map[string]*tagCtlTNode, len(yn.Content)/2),
 		}
-		keyPos := make(map[string][2]int, len(yn.Content)/2)
 		for i := 0; i < len(yn.Content); i += 2 {
 			k, v := yn.Content[i], yn.Content[i+1]
 			if err := tagCtlTRejectYAMLDirectives(k, "mapping key "); err != nil {
@@ -1791,14 +1815,14 @@ func tagCtlTConvertYAML(yn *yaml.Node) (*tagCtlTNode, error) {
 				return nil, fmt.Errorf("%s YAML form at line %d, column %d: merge key <<", tagCtlTUnsupported, k.Line, k.Column)
 			}
 			key := k.Value
-			if prev, seen := keyPos[key]; seen {
+			if prev, seen := n.keyPos[key]; seen {
 				return nil, fmt.Errorf("invalid YAML at line %d, column %d: duplicate key %q (previously defined at line %d, column %d)", k.Line, k.Column, key, prev[0], prev[1])
 			}
 			val, err := tagCtlTConvertYAML(v)
 			if err != nil {
 				return nil, err
 			}
-			keyPos[key] = [2]int{k.Line, k.Column}
+			n.keyPos[key] = [2]int{k.Line, k.Column}
 			n.keys = append(n.keys, key)
 			n.vals[key] = val
 		}
@@ -2210,6 +2234,10 @@ func tagCtlTPolicy(src tagCtlTFS, rule string) ([]string, error) {
 			return nil, err
 		}
 		out = append(out, tagCtlTCheckPermissions("workflow", w.root, perms, true)...)
+		jobs, err := w.root.field("jobs")
+		if err != nil {
+			return nil, err
+		}
 		for _, name := range w.jobs {
 			job, err := w.job(name)
 			if err != nil {
@@ -2219,7 +2247,13 @@ func tagCtlTPolicy(src tagCtlTFS, rule string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, tagCtlTCheckPermissions("job "+name, job, jPerms, false)...)
+			owner := job
+			if jobs != nil {
+				if pos, ok := jobs.keyPos[name]; ok {
+					owner = &tagCtlTNode{line: pos[0], col: pos[1]}
+				}
+			}
+			out = append(out, tagCtlTCheckPermissions("job "+name, owner, jPerms, false)...)
 		}
 		return out, nil
 	}
