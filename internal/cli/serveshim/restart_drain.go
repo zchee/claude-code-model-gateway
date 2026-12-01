@@ -249,8 +249,9 @@ func (s *shim) drainRequest(authority string, ms float64) ([]byte, error) {
 // mu: it sends SIGTERM through w's signal gate and arms the SIGKILL that follows it after restartKillDelay, both
 // before anything is written, so that a stderr that blocks cannot keep the worker running; then, unless the SIGTERM
 // found the process already done, it writes one warning for another delivery error, the one timeout line
-// (lib/commands.js:2698) and the one drain-timeout record (lib/commands.js:2699-2705). The obligation is resolved
-// once the record's append was attempted, or at once when nothing is due.
+// (lib/commands.js:2698) and the one drain-timeout record (lib/commands.js:2699-2705). Each write passes the write
+// gate, which refuses it from the stop's exit deadline on: those late diagnostics are best effort. The obligation is
+// resolved once the record's append returned or the gate refused it, or at once when nothing is due.
 func (s *shim) expireRestart(w *workerProc, a *restartAction, ms float64) {
 	s.mu.Lock()
 	if s.stopped || w.exitSeen || w.restart != a || a.expired {
@@ -278,16 +279,18 @@ func (s *shim) expireRestart(w *workerProc, a *restartAction, ms float64) {
 		s.warnLine(fmt.Sprintf("could not send SIGTERM to the shim worker %d at the drain deadline", w.pid), termErr)
 	}
 	s.logf("model-gateway: shim drain timed out after %ss; force-stopping it.\n", drainSeconds(ms))
-	s.files.Record("restart-worker-stop-requested", map[string]any{
+	s.record("restart-worker-stop-requested", map[string]any{
 		"component": "supervisor", "pid": s.pid, "child": map[string]any{"component": "worker", "pid": w.pid},
 		"signal": "SIGTERM", "outcome": "drain-timeout",
 	})
 }
 
 // escalateRestart completes the end of w that a restart's expiry owns. When kill fires before w's exit was observed it
-// sends SIGKILL through w's signal gate, unless the exit was seen meanwhile, decided under mu, and then waits for the
-// exit at most exitWait. It then closes w's liveness, which the worker no longer reads, and reports the end, which a
-// stop that captured w waits for instead of escalating itself. A stop never cancels kill.
+// makes the one kill attempt of every owner, which stores w's exit deadline unless the exit was already published, and
+// then waits for the exit until that deadline, with no budget of its own. It then closes w's liveness, which the worker
+// no longer reads, and reports the end, which a stop that captured w waits for instead of escalating itself. A stop
+// never cancels kill. With no stop whose target is w, that deadline bounds only the waits for w's exit: the write gate
+// stays open.
 func (s *shim) escalateRestart(w *workerProc, kill *time.Timer) {
 	defer close(w.terminated)
 	defer s.closeLiveness(w)
@@ -300,17 +303,14 @@ func (s *shim) escalateRestart(w *workerProc, kill *time.Timer) {
 		return
 	case <-kill.C:
 	}
-	s.mu.Lock()
-	seen := w.exitSeen
-	s.mu.Unlock()
-	if !seen {
-		_ = w.signal(syscall.SIGKILL)
+	deadline := s.kill(w, false)
+	if deadline.IsZero() {
+		return
 	}
-	wait := time.NewTimer(exitWait)
+	wait := time.NewTimer(time.Until(deadline))
 	defer wait.Stop()
 	select {
 	case <-w.waited:
-	case <-w.exited:
 	case <-wait.C:
 	}
 }
@@ -318,13 +318,13 @@ func (s *shim) escalateRestart(w *workerProc, kill *time.Timer) {
 // endUnavailable ends w, a worker that was never published for relay and whose end the restart's action claimed:
 // its liveness is closed at once, and the disconnect, which escalates as the stop's does and reports the end, starts
 // right after it as one of the tasks Run awaits, so that no signal waits for the record. The drain-unavailable record
-// is appended next and its attempt resolves outcome, the action's obligation. The record never waits for the worker's
-// exit.
+// is appended next through the write gate, and its append, or the gate's refusal of it, resolves outcome, the action's
+// obligation. The record never waits for the worker's exit.
 func (s *shim) endUnavailable(w *workerProc, outcome chan struct{}) {
 	defer close(outcome)
 	s.closeLiveness(w)
 	s.tasks.Go(func() { s.terminate(w) })
-	s.files.Record("restart-worker-stop-requested", map[string]any{
+	s.record("restart-worker-stop-requested", map[string]any{
 		"component": "supervisor", "pid": s.pid, "child": map[string]any{"component": "worker", "pid": w.pid},
 		"signal": "liveness", "outcome": "drain-unavailable",
 	})

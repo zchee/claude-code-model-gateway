@@ -209,7 +209,7 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 	}()
 	if err := s.files.ClearStartupFailure(); err != nil {
 		// A stale record that cannot be removed does not stop a supervisor that serves.
-		s.logf("model-gateway: could not remove the earlier startup-failure record: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
+		s.runLogf("model-gateway: could not remove the earlier startup-failure record: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	_, _ = fmt.Fprintf(stdout, "model-gateway shim supervisor listening on 127.0.0.1:%d\n", bound)
 	if hook := hooksOf(s.lifetime).restartChooser; hook != nil {
@@ -260,7 +260,10 @@ func Run(ctx context.Context, opts Options) (runErr error) {
 // The decision is the first claim's, whichever reason Run took: a reason that lost is kept and printed once and decides
 // nothing. The listener's result is received exactly once, by the wait or here after the teardown, and a failure in it
 // that lost is printed once. A winning control stop's answer is awaited, without a timer of Run's own, before the
-// listener is torn down. Only the winner's error is returned.
+// listener is torn down; the teardown waits for the serving loop, which waits for its request handlers. Only the
+// winner's error is returned. The stop records finishStop writes and the lines conclude prints itself are Run's own
+// and pass no write gate. The gate is closed once wait returned, unless the stop's release at its exit deadline closed
+// it already; from that deadline on it refuses by its own clock check either way.
 func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) error {
 	d, won := s.claimShutdown(sel)
 	switch {
@@ -273,7 +276,7 @@ func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) er
 			s.keepLossLocked(sel.err)
 			s.mu.Unlock()
 		}
-		s.warnFatal(sel.err)
+		s.runLogf("%s", fatalLine(sel.err))
 	case !won && sel.listenerRead:
 		s.noteListener(nil, true)
 	}
@@ -300,16 +303,21 @@ func (s *shim) conclude(sel selection, served <-chan error, stopServe func()) er
 		}
 		s.noteListener(err, true)
 		if err != nil {
-			s.warnFatal(err)
+			s.runLogf("%s", fatalLine(err))
 		}
 	}
 	s.wait()
+	// Every task has ended, every exit watcher has returned or passed the deadline that bounds its join, and the stop's
+	// release is disarmed or has run: the write gate closes, if that release has not closed it already, and the writers
+	// it admitted are waited for, outside every lock. From here on only Run writes, outside the gate, and its
+	// supervisor-exit record comes last.
+	s.endTaskWrites()
 	select {
 	case err := <-s.fatal:
 		s.mu.Lock()
 		s.keepLossLocked(err)
 		s.mu.Unlock()
-		s.warnFatal(err)
+		s.runLogf("%s", fatalLine(err))
 	default:
 	}
 	return d.err
@@ -354,7 +362,7 @@ func (s *shim) recordFailure(err error) {
 		}
 	}
 	if werr := s.files.WriteStartupFailure(s.pid, &s.startupGeneration, err.Error()); werr != nil {
-		s.logf("model-gateway: could not write the startup-failure record: %s\n", strings.ReplaceAll(werr.Error(), "\n", "; "))
+		s.runLogf("model-gateway: could not write the startup-failure record: %s\n", strings.ReplaceAll(werr.Error(), "\n", "; "))
 	}
 }
 

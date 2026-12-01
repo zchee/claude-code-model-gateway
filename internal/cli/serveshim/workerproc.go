@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -129,7 +130,19 @@ type shim struct {
 	// eligible after it and no report timer is armed again, so one run reports at most one timeout.
 	timedOut     bool
 	stderrWrites sync.Mutex
-	tasks        sync.WaitGroup
+	// tasks are the supervisor's bounded work, which Run joins in full; neither a worker's exit watcher nor the stop's
+	// release at its exit deadline is one of them.
+	tasks sync.WaitGroup
+	// watchers maps each worker whose exit watcher has not returned to the channel the watcher closes when it returns;
+	// guarded by mu, and the entry is deleted in the critical section that closes that channel. Run joins a watcher
+	// until it returns, its worker's exit deadline or the stop's exit deadline, whichever comes first, and through its
+	// whole cleanup when neither deadline exists.
+	watchers map[*workerProc]chan struct{}
+	// releases counts the stop's release at its exit deadline while it is armed or running; Run disarms it or joins
+	// it on its own, after its tasks.
+	releases sync.WaitGroup
+	// writes is the gate every write of a task, a timer or an exit watcher passes; Run's own writes do not.
+	writes writeGate
 
 	// startCmd starts a prepared worker command; nil means (*exec.Cmd).Start. Only the package's tests set it, to hold
 	// a launch at a barrier of their own.
@@ -172,7 +185,8 @@ type shim struct {
 
 // restartAction is the one accepted drain of a worker generation; a later restart never renews or cancels it.
 type restartAction struct {
-	// requested is closed once the request record that claimed this action was journaled.
+	// requested is closed once the append of the request record that claimed this action returned; that append holds
+	// the write gate's admission the commit took.
 	requested chan struct{}
 	// deadline is the drain's single timer, armed at most once by the drain transaction.
 	deadline *time.Timer
@@ -208,11 +222,19 @@ type workerProc struct {
 	// exitSeen is set once the reap of the worker returned, after its Wait or after the release of a child that is no
 	// longer this process's own; guarded by the shim's mu.
 	exitSeen bool
+	// exitedAt is when the worker's Wait returned, zero when no Wait was made; it is published with exitSeen and the
+	// close of waited, in the same critical section of the shim's mu, and guarded by it.
+	exitedAt time.Time
+	// deadline is the worker's exit deadline: its kill instant, read by kill and stored before the SIGKILL is sent or
+	// refused, plus exitWait. It is zero until a kill of the worker was attempted, set at most once and guarded by the
+	// shim's mu.
+	deadline time.Time
 	// intentional records that the supervisor, before the worker's exit was seen, took an action of its own that leads
 	// to that exit: it validated the worker's drain notice, or it disconnects the worker after a public drain's bound
 	// expired or after the worker's drain notice could not be answered; guarded by the shim's mu.
 	intentional bool
-	// exited is closed once the exit watcher has finished acting on the exit.
+	// exited is closed once the exit watcher's cleanup is complete: after its writes were made or refused, the worker's
+	// ending slot was cleared and its replacement decided, and before the exitHandled hook.
 	exited chan struct{}
 	// liveOnce closes live once, for the one action that owns the worker's end.
 	liveOnce sync.Once
@@ -220,7 +242,7 @@ type workerProc struct {
 	drain drainState
 	// publicDrain is set once an authenticated public drain claimed this worker; guarded by the shim's mu.
 	publicDrain bool
-	// startRecorded is closed once the worker's start is journaled.
+	// startRecorded is closed once the worker's start record was appended or refused by the write gate.
 	startRecorded chan struct{}
 	// term is the action that ends this worker's liveness and escalates; guarded by the shim's mu.
 	term terminator
@@ -231,11 +253,9 @@ type workerProc struct {
 	waitReturned time.Time
 	// terminated is closed once the action that owns this worker's end has finished it.
 	terminated chan struct{}
-	// deadline is the instant after which nothing waits for this worker's exit: its kill instant plus exitWait. It is
-	// zero until a kill of the worker was attempted, is set at most once, and is guarded by the supervisor's mu.
-	deadline time.Time
 	// sigMu serializes every signal to the worker with the start of its reap, so that no signal is sent once the reap
-	// has begun.
+	// has begun. kill holds it across its decision under the shim's mu and its send; it is taken before that mu and
+	// never while that mu is held.
 	sigMu sync.Mutex
 	// reaping is set by the exit watcher, the worker's only reaper, before it reaps or releases the process handle;
 	// guarded by sigMu.
@@ -392,8 +412,8 @@ func (w *workerProc) signal(sig os.Signal) error {
 	return w.cmd.Process.Signal(sig)
 }
 
-// exitKnown reports whether the worker's exit is known: its Wait returned, its exit watcher finished, or its reap
-// has begun.
+// exitKnown reports whether the worker's exit is known: its Wait returned, its exit watcher's cleanup is complete, or
+// its reap has begun.
 func (w *workerProc) exitKnown() bool {
 	select {
 	case <-w.waited:
@@ -538,7 +558,7 @@ func (s *shim) journalLost(l relay.Lost) {
 	if l.WorkerPID > 0 {
 		fields["child"] = map[string]any{"component": "worker", "pid": l.WorkerPID}
 	}
-	s.files.Record("worker-request-lost", fields)
+	s.record("worker-request-lost", fields)
 }
 
 // drainRecoveryBound is how long a worker whose generation a public drain retired has to announce its drain before
@@ -617,7 +637,19 @@ func (s *shim) endDrainRecovery(w *workerProc, noticed bool) bool {
 	return true
 }
 
+// logf writes a warning of a task, a timer or an exit watcher on stderr through the write gate, and writes nothing once
+// the gate is closed.
 func (s *shim) logf(format string, args ...any) {
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return
+	}
+	defer leave()
+	s.runLogf(format, args...)
+}
+
+// runLogf writes a warning of Run itself on stderr, outside the write gate.
+func (s *shim) runLogf(format string, args ...any) {
 	s.stderrWrites.Lock()
 	defer s.stderrWrites.Unlock()
 	_, _ = fmt.Fprintf(s.stderr, format, args...)
@@ -655,15 +687,20 @@ func (s *shim) failLocked(err error) (warn func()) {
 	}
 }
 
-// warnFatal prints a fatal error that Run does not return as one line with one "model-gateway: " prefix. The error
-// Run returns is printed by its caller only.
+// warnFatal prints, for a task or an exit watcher, a fatal error that Run does not return as fatalLine forms it,
+// through the write gate. The error Run returns is printed by its caller only.
 func (s *shim) warnFatal(err error) {
+	s.logf("%s", fatalLine(err))
+}
+
+// fatalLine is a fatal error that Run does not return as one line with one "model-gateway: " prefix.
+func fatalLine(err error) string {
 	const prefix = "model-gateway: "
 	line := strings.ReplaceAll(strings.TrimRight(causeText(err, prefix), "\n"), "\n", "; ")
 	for strings.HasPrefix(line, prefix) {
 		line = line[len(prefix):]
 	}
-	s.logf("%s%s\n", prefix, line)
+	return prefix + line + "\n"
 }
 
 // causeText returns err's message with prefix dropped from the start of each wrapped cause's own message, which an
@@ -741,10 +778,14 @@ func (s *shim) publishSelf(ctx context.Context, publicPort int) error {
 	return err
 }
 
-// retireGuardian removes the supervisor's own record, if publishSelf committed one, while it still is that record.
+// retireGuardian removes the supervisor's own record, if publishSelf committed one, while it still is that record. It
+// is Run's own cleanup, so its warning is written outside the write gate.
 func (s *shim) retireGuardian() {
-	if s.guardian != nil {
-		s.warnRemoval("guardian", s.removeRecord("guardian", *s.guardian))
+	if s.guardian == nil {
+		return
+	}
+	if err := s.removeRecord("guardian", *s.guardian); err != nil {
+		s.runLogf(removalWarning, "guardian", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 }
 
@@ -757,10 +798,14 @@ func (s *shim) removeRecord(name string, rec procinfo.Record) error {
 	return err
 }
 
-// warnRemoval prints a failed removal of the record name as one warning line, and nothing for a nil err.
+// removalWarning is the warning line of a failed removal of a pid record, given the record's name and the error.
+const removalWarning = "model-gateway: could not remove the %s pid record: %s\n"
+
+// warnRemoval prints a failed removal of the record name as one warning line through the write gate, and nothing for a
+// nil err.
 func (s *shim) warnRemoval(name string, err error) {
 	if err != nil {
-		s.logf("model-gateway: could not remove the %s pid record: %s\n", name, strings.ReplaceAll(err.Error(), "\n", "; "))
+		s.logf(removalWarning, name, strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 }
 
@@ -831,7 +876,14 @@ func (s *shim) recordBirth(w *workerProc, token procinfo.StartToken) error {
 	}
 	ctx, cancel := context.WithTimeout(s.preparation(), birthWait)
 	defer cancel()
+	// The birth store's mutation takes its own admission of the write gate, right before the call and left before the
+	// birthRecorded hook; a refused one records nothing and reports nothing.
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return nil
+	}
 	published, err := (workerproc.Births{Root: s.state}).Record(ctx, b)
+	leave()
 	if published {
 		w.recordedBirth = &b
 		if hook := hooksOf(s.lifetime).birthRecorded; hook != nil {
@@ -1083,14 +1135,20 @@ func (s *shim) launch(ticket uint64, ticketed bool) {
 		if requested != nil {
 			<-requested
 		}
-		s.files.Record("worker-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "child": map[string]any{"component": "worker", "pid": w.pid}})
+		s.record("worker-started", map[string]any{"component": "supervisor", "pid": s.pid, "startedAt": s.startedAt, "child": map[string]any{"component": "worker", "pid": w.pid}})
 	}
 	if s.stopped {
 		// The start was admitted before the stop: the process exists, never becomes current or eligible, and is ended
 		// by the stop once shutdown-owned disconnects are released.
 		s.claimTerminationLocked(w, terminatorShutdown)
 		d := s.shutdown
-		s.tasks.Go(func() { s.awaitExit(w) })
+		// A stop that found no current and no ending worker takes this launch, the one admitted before it, as the
+		// target of its exit deadline, attached here at the hand-over; a target once set is never replaced.
+		if d.target == nil {
+			d.target = w
+			s.installStopDeadlineLocked(d)
+		}
+		s.watchLocked(w)
 		// Liveness first, then the report pipe, so that the worker sees its parent's end before its report could fail.
 		s.tasks.Go(func() { s.endShutdownOwned(w, d, true) })
 		s.mu.Unlock()
@@ -1104,9 +1162,30 @@ func (s *shim) launch(ticket uint64, ticketed bool) {
 	}
 	s.tasks.Go(func() { s.readReport(w) })
 	s.tasks.Go(func() { s.readDrain(w) })
-	s.tasks.Go(func() { s.awaitExit(w) })
+	s.watchLocked(w)
 	s.mu.Unlock()
 	recordStart()
+}
+
+// watchLocked starts w's exit watcher, the only caller of w's process wait, outside the tasks Run joins in full, and
+// registers it in s.watchers until it returns, so that Run's final join can bound its wait by an exit deadline. The
+// registration is deleted in the same critical section that closes the watcher's return notification. The caller
+// holds mu.
+func (s *shim) watchLocked(w *workerProc) {
+	if s.watchers == nil {
+		s.watchers = make(map[*workerProc]chan struct{})
+	}
+	returned := make(chan struct{})
+	s.watchers[w] = returned
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.watchers, w)
+			close(returned)
+			s.mu.Unlock()
+		}()
+		s.awaitExit(w)
+	}()
 }
 
 // restart commits the requested launch and journals the action accepted for the worker slot.
@@ -1125,9 +1204,11 @@ func (s *shim) restart(ctx context.Context, body []byte) error {
 	// releases; a launch under way gets a drain action unless it already has one; a current worker gets a drain action,
 	// whose drain transaction starts and waits for this request's record, unless it already has one, and the barrier
 	// as the newest request that concerns it; otherwise a pending
-	// crash-scheduled start is superseded by an immediate one, whose task waits for the barrier. Outside mu the request
-	// record is journaled, the barrier closed and the slot released, and nil is returned: a stop after the commit does
-	// not undo it.
+	// crash-scheduled start is superseded by an immediate one, whose task waits for the barrier. The commit takes the
+	// write gate's admission for its request record under mu, after the stop check and before any change, and a gate
+	// that refuses refuses the restart as a stopping supervisor. Outside mu the request record is appended with that
+	// admission, the barrier closed, the admission left and the slot released, and nil is returned: a stop after the
+	// commit does not undo it.
 	stop := s.preparation()
 	select {
 	case s.restartSlot <- struct{}{}:
@@ -1160,6 +1241,14 @@ func (s *shim) restart(ctx context.Context, body []byte) error {
 		s.mu.Unlock()
 		return supervisor.ErrRestartStopping
 	}
+	// The admission for the request record's append is taken here, before anything is committed, so that a commit
+	// always has its append: a gate that refuses refuses the restart as a stopping supervisor, with nothing committed.
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		s.mu.Unlock()
+		return supervisor.ErrRestartStopping
+	}
+	defer leave()
 	s.choice = launch
 	s.choiceEpoch++
 	requested := make(chan struct{})
@@ -1197,6 +1286,7 @@ func (s *shim) restart(ctx context.Context, body []byte) error {
 	}
 	s.mu.Unlock()
 	defer close(requested)
+	// The append uses the admission the commit took; it takes no second one.
 	s.files.Record("restart-worker-requested", fields)
 	return nil
 }
@@ -1528,8 +1618,8 @@ func (s *shim) isCurrent(w *workerProc) bool {
 type publication int
 
 const (
-	// publicationSkipped means the attempt was not admitted, or the stop ended its wait for the store's lock: nothing
-	// was written.
+	// publicationSkipped means the attempt was not admitted, the write gate refused its write, or the stop ended its
+	// wait for the store's lock: nothing was written.
 	publicationSkipped publication = iota
 	// publicationUncommitted means the authoritative JSON was not replaced.
 	publicationUncommitted
@@ -1554,6 +1644,11 @@ func (s *shim) publish(w *workerProc, port int, eligible bool) error {
 // commitment, records w's birth record under publishMu through recordBirth; the eligible one never does. A failure of
 // the birth store is printed as one warning line once publishMu is released, and changes neither the outcome nor the
 // error returned.
+//
+// The record store's write and the birth store's mutation each take their own admission of the write gate right before
+// the call: a write the gate refuses, once it was closed or the stop's exit deadline passed, is skipped and is no
+// failure, and a birth it refuses is not recorded and reports nothing; a write already admitted finishes, and its
+// commit is kept as the store reported it.
 //
 // An admitted publication calls the record store once, with a wait for the store's lock bounded by birthWait. The stop
 // ends that wait but does not veto the publication: when the stop has not come yet the wait also ends with the stop,
@@ -1594,7 +1689,15 @@ func (s *shim) publishResult(w *workerProc, port int, eligible bool) (publicatio
 	}
 	storeCtx, cancel := context.WithTimeout(parent, birthWait)
 	defer cancel()
+	// The record store's write takes its own admission of the write gate, right before the call and left right after
+	// it, never across a hook or the birth's own admission. A refused write wrote nothing: the attempt is skipped, which
+	// is no failure, and w.record stays as it was.
+	leave, ok := s.beginTaskWrite()
+	if !ok {
+		return publicationSkipped, nil
+	}
 	rec, published, err := s.writeRecord(storeCtx, "shim", "worker", w.pid, w.launch.Image().Path+" serve-worker", w.generation, port, image, w.launch.Version(), birth, token)
+	leave()
 	if published {
 		w.record = &rec
 	}
@@ -1708,19 +1811,29 @@ func (s *shim) reportExpired(epoch uint64) {
 // pid and no exit code or signal, and it has no exit status and no measured uptime, so the crash schedule is not asked
 // and no replacement is armed. The loss was handed to Run as a fatal failure, or kept and printed when a stop or another
 // failure came first; the stop decides the rest.
+//
+// Every write of the cleanup, the exit record, the removal of the pid record, the retirement of the birth record and
+// each warning, takes its own admission of the write gate: a watcher that reaches one once the gate refuses, from the
+// stop's exit deadline or after Run's final join, still reaps the process and ends its generation, and writes nothing.
+// exited is closed once the slot stopped ending and the replacement was decided; the exitHandled hook runs after it,
+// last, on every way out of the watcher.
 func (s *shim) awaitExit(w *workerProc) {
+	if hook := hooksOf(s.lifetime).exitHandled; hook != nil {
+		defer hook(w.pid)
+	}
 	if hook := hooksOf(s.lifetime).exitAwaiting; hook != nil {
 		hook(w.pid)
 	}
 	err := s.reap(w)
 	lost := errors.Is(err, errNotOwnChild)
-	exitedAt := w.waitReturned
 	// The exit evidence is published in one section under mu, right after the reap and before any hook or action on
-	// the exit, so that a drain claim, which decides under mu, refuses this worker from here on, and so that a claim of
-	// the exit as the supervisor's own, which also decides under mu, either came before and is read here or changes
-	// nothing. Only the evidence is published here for now; the disarm, the detach and every cleanup wait below stay
-	// outside this section.
+	// the exit: the time of the Wait, the exit-seen mark, the snapshot of whether the supervisor caused the exit and the
+	// close of waited. A drain claim, which decides under mu, refuses this worker from here on; a claim of the exit as
+	// the supervisor's own, which also decides under mu, either came before and is read here or changes nothing; and an
+	// escalation that decides its exit deadline under mu either finds the exit seen and arms none or armed it before.
+	// The disarm, the detach and every cleanup wait below stay outside this section.
 	s.mu.Lock()
+	w.exitedAt = w.waitReturned
 	w.ending.Store(true)
 	w.exitSeen = true
 	intentional := w.intentional
@@ -1780,19 +1893,27 @@ func (s *shim) awaitExit(w *workerProc) {
 	if outcome != nil {
 		<-outcome
 	}
-	s.files.Record("worker-exit", fields)
+	s.record("worker-exit", fields)
 	// The record the worker's publications last committed is removed after its exit is journaled and before any
 	// replacement is scheduled, under publishMu, so that a publication admitted before the exit has finished and none
 	// can write it again after the removal. The birth record kept for the worker is read and retired in the same
 	// section, after that removal whatever its outcome: exactly the birth the provisional publication committed, and
-	// none when it committed none.
+	// none when it committed none. Each takes its own admission of the write gate, entered once publishMu is held and
+	// right before its call, so that an admission never waits behind a publication and its hooks, and a removal admitted
+	// before the cutoff does not carry a retirement that was not.
 	var removeErr, retireErr error
 	s.publishMu.Lock()
 	if w.record != nil {
-		removeErr = s.removeRecord("shim", *w.record)
+		if leave, ok := s.beginTaskWrite(); ok {
+			removeErr = s.removeRecord("shim", *w.record)
+			leave()
+		}
 	}
 	if w.recordedBirth != nil {
-		retireErr = s.retireBirth(*w.recordedBirth)
+		if leave, ok := s.beginTaskWrite(); ok {
+			retireErr = s.retireBirth(*w.recordedBirth)
+			leave()
+		}
 	}
 	s.publishMu.Unlock()
 	s.warnRemoval("shim", removeErr)
@@ -1801,10 +1922,12 @@ func (s *shim) awaitExit(w *workerProc) {
 		s.closeLiveness(w)
 		close(w.terminated)
 	}
-	close(w.exited)
+	// The cleanup is complete once the slot stopped ending and the replacement was decided; exited is closed then, and
+	// before the exitHandled hook.
+	defer close(w.exited)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The cleanup has finished: the slot stops ending and exactly one start is released.
+	// The slot stops ending and exactly one start is released.
 	if s.ending == w {
 		s.ending = nil
 	}
@@ -1813,7 +1936,7 @@ func (s *shim) awaitExit(w *workerProc) {
 	if s.stopped || lost {
 		return
 	}
-	pause := s.crash.Exit(exitedAt.Sub(w.started), intentional)
+	pause := s.crash.Exit(w.exitedAt.Sub(w.started), intentional)
 	switch {
 	case s.pendingStart != 0 && s.pendingImmediate:
 		// A restart accepted while the slot was ending: its start runs now, without the crash pause.
@@ -1896,31 +2019,145 @@ func (s *shim) readDrain(w *workerProc) {
 }
 
 // disconnect stops one worker: it closes the worker's liveness pipe and waits for its exit, signalling it only if it
-// does not exit (lib/commands.js:2537-2575). Each wait ends once the exit was observed. An escalation is neither
-// announced nor sent once the exit is known, checked before the escalating hook and again, under the worker's signal
-// gate, before the signal, which the gate refuses once the exit watcher began to reap. Only the action that owns the
-// worker's end calls it, through terminate.
+// does not exit (lib/commands.js:2537-2575). Each wait ends once the exit was observed, which closes waited; it never
+// waits for the cleanup that follows. SIGTERM is neither announced nor sent once the exit is known, checked before the
+// escalating hook and again, under the worker's signal gate, before the signal, which the gate refuses once the exit
+// watcher began to reap. SIGKILL is kill's, the one kill attempt of every owner of a worker's end; its wait ends at the
+// exit deadline kill stored, with no budget of its own, and after it nothing here waits for the worker again. Only the
+// action that owns the worker's end calls it, through terminate.
 func (s *shim) disconnect(w *workerProc) {
 	s.closeLiveness(w)
 	for _, sig := range []os.Signal{nil, syscall.SIGTERM, syscall.SIGKILL} {
-		// The wait may have timed out just as the exit became known; then no escalation follows, and the bounded wait
-		// below ends once the exit is observed.
-		if sig != nil && !w.exitKnown() {
-			if hook := hooksOf(s.lifetime).escalating; hook != nil {
-				hook(w.pid)
+		wait := exitWait
+		switch sig {
+		case syscall.SIGTERM:
+			// The wait may have timed out just as the exit became known; then no escalation follows, and the bounded
+			// wait below ends once the exit is observed.
+			if !w.exitKnown() {
+				if hook := hooksOf(s.lifetime).escalating; hook != nil {
+					hook(w.pid)
+				}
+				_ = w.signal(sig)
 			}
-			_ = w.signal(sig)
+		case syscall.SIGKILL:
+			deadline := s.kill(w, true)
+			if deadline.IsZero() {
+				// The exit was published, and waited was closed with it.
+				return
+			}
+			wait = time.Until(deadline)
 		}
-		timer := time.NewTimer(exitWait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-w.waited:
 			timer.Stop()
 			return
-		case <-w.exited:
-			timer.Stop()
-			return
 		case <-timer.C:
 		}
+	}
+}
+
+// kill is the one SIGKILL attempt of every owner of a worker's end: the stop's disconnect, a restart's escalation, a
+// public drain's recovery, the end of a worker whose drain was unavailable and the end of one whose drain notice could
+// not be answered all reach it. It returns w's exit deadline, or the zero Time when w's exit was already published,
+// which leaves no kill and no deadline.
+//
+// With announce, the escalating hook runs first, unless the exit is known by then; no lock is held while it runs. Then,
+// with w's signal gate held and under mu, the exit is checked once more, authoritatively: once it was published nothing
+// is sent and nothing is stored. Otherwise the kill instant is read and w's exit deadline, that instant plus exitWait,
+// is stored in that same critical section, before the signal is sent. When w is the target of the stop in force, the
+// write gate's mutex is taken before the instant is read, the deadline is installed in the gate in that same
+// transition, and the stop's release at it is armed. mu and the gate's mutex are released before the signal, which is
+// sent under the signal gate still held, without taking it again. A signal that the gate refuses because the reap
+// began, or that finds the process already done, counts as the attempt: the deadline stands. The deadline is set at
+// most once and is never read again from a later clock.
+func (s *shim) kill(w *workerProc, announce bool) time.Time {
+	if announce && !w.exitKnown() {
+		if hook := hooksOf(s.lifetime).escalating; hook != nil {
+			hook(w.pid)
+		}
+	}
+	w.sigMu.Lock()
+	defer w.sigMu.Unlock()
+	s.mu.Lock()
+	if w.exitSeen {
+		s.mu.Unlock()
+		return time.Time{}
+	}
+	d := s.shutdown
+	timed := d != nil && d.target == w
+	if timed {
+		s.writes.mu.Lock()
+	}
+	if w.deadline.IsZero() {
+		w.deadline = time.Now().Add(exitWait)
+	}
+	deadline := w.deadline
+	if timed {
+		s.writes.cutLocked(deadline)
+		s.writes.mu.Unlock()
+		s.armReleaseLocked(d)
+	}
+	s.mu.Unlock()
+	if !w.reaping {
+		_ = w.cmd.Process.Signal(syscall.SIGKILL)
+	}
+	return deadline
+}
+
+// installStopDeadlineLocked installs, for a stop whose target's kill instant is already stored, the target's exit
+// deadline in the write gate and arms the stop's release at it; it does nothing while the stop has no target or the
+// target no deadline. The claim and a late launch's hand-over call it in the critical section that makes the target
+// known, before that section ends and before the stop notice is signalled. The caller holds mu.
+func (s *shim) installStopDeadlineLocked(d *shutdownDecision) {
+	w := d.target
+	if w == nil || w.deadline.IsZero() {
+		return
+	}
+	s.writes.mu.Lock()
+	s.writes.cutLocked(w.deadline)
+	s.writes.mu.Unlock()
+	s.armReleaseLocked(d)
+}
+
+// armReleaseLocked arms the stop's one release at its exit deadline, the deadline of d's target, unless it is armed
+// already. The timer is counted in s.releases, not in Run's tasks: wait disarms it or joins its callback after the
+// tasks. The caller holds mu, and d's target has its deadline.
+func (s *shim) armReleaseLocked(d *shutdownDecision) {
+	if d.release != nil {
+		return
+	}
+	w := d.target
+	s.releases.Add(1)
+	d.release = time.AfterFunc(time.Until(w.deadline), func() {
+		defer s.releases.Done()
+		s.releaseAtDeadline(w)
+	})
+}
+
+// releaseAtDeadline is the stop's release at its exit deadline, run by the one timer armed for it. The write gate
+// already refuses by its own clock check from that deadline, whether or not this runs; here it is also marked closed,
+// under mu and then the gate's mutex. Then, outside every lock and only while w's exit watcher has not returned, w's
+// report descriptor is closed and w's reservation ended, which closes the drain channel's parent end, so that w's
+// report and drain readers return. It is no disconnect: w's liveness is not touched. Both releases are safe to repeat:
+// a second Close of an *os.File returns os.ErrClosed without touching any descriptor, and a repeated End waits for the
+// first and returns its result, so the exit watcher's own End of the same reservation neither ends it twice nor uses
+// it after this release.
+func (s *shim) releaseAtDeadline(w *workerProc) {
+	s.mu.Lock()
+	s.writes.mu.Lock()
+	s.writes.closed = true
+	s.writes.mu.Unlock()
+	_, watching := s.watchers[w]
+	s.mu.Unlock()
+	if !watching {
+		return
+	}
+	if w.report != nil {
+		_ = w.report.Close()
+	}
+	if w.res != nil {
+		_ = w.res.End()
 	}
 }
 
@@ -2089,6 +2326,14 @@ type shutdownDecision struct {
 	worker *workerProc
 	// ownsWorker reports that the claim moved the captured worker's termination from none to shutdown.
 	ownsWorker bool
+	// target is the worker whose exit deadline is the stop's: the current worker at the claim, else the worker whose
+	// exit was seen and whose ending slot is not yet cleared, else the one launch admitted before the claim that
+	// succeeds after it, attached at its hand-over; nil while there is none. Once set it never changes. It is distinct
+	// from worker, whose stop records and termination it does not touch. Guarded by mu.
+	target *workerProc
+	// release is the one timer of the stop's release at its target's exit deadline, armed once that deadline is
+	// installed in the write gate, and nil until then; guarded by mu.
+	release *time.Timer
 	// journaled is closed once the stop records were written or found unnecessary.
 	journaled chan struct{}
 	// released is closed once shutdown-owned disconnects may close a worker's liveness.
@@ -2147,6 +2392,15 @@ func (s *shim) claimShutdown(sel selection) (*shutdownDecision, bool) {
 	if d.worker != nil {
 		d.ownsWorker = s.claimTerminationLocked(d.worker, terminatorShutdown)
 	}
+	// The stop's exit-deadline target is chosen here, once: the current worker, else the worker still ending. A kill
+	// of it already attempted installs its deadline in the write gate now, before the stop notice is signalled below.
+	switch {
+	case s.current != nil:
+		d.target = s.current
+	case s.ending != nil:
+		d.target = s.ending
+	}
+	s.installStopDeadlineLocked(d)
 	if sel.listenerRead {
 		d.listenerRead, d.listenerErr = true, sel.err
 	}
@@ -2267,7 +2521,10 @@ func (s *shim) endShutdownOwned(w *workerProc, d *shutdownDecision, closeReport 
 	s.terminate(w)
 }
 
-// awaitTermination waits for w's observed exit or for the end its owning action reports, without acting on w.
+// awaitTermination waits for w's observed exit or for the end its owning action reports, without acting on w. Every
+// owner's last wait for the exit ends once the exit was observed or at w's exit deadline, which kill stored, so this
+// wait gets no budget of its own. The end of that wait and the owner's report are different moments: an owning restart
+// may still close w's liveness after its wait ended, and only then closes terminated.
 func (s *shim) awaitTermination(w *workerProc) {
 	select {
 	case <-w.waited:
@@ -2335,7 +2592,22 @@ func (s *shim) acknowledgeStop() {
 	})
 }
 
-// wait returns once every report reader and exit watcher has finished.
+// wait returns once every task has finished, every exit watcher has returned or reached the deadline that bounds its
+// join, and the stop's release at its exit deadline is disarmed or has run.
+//
+// The tasks are joined first, in full: each is bounded, the report and drain readers by the close of the report
+// descriptor and the end of the reservation, which the exit watcher's cleanup or the stop's release at its exit
+// deadline does. Every kill is made by a task or by the stop's completion, which has returned before wait is called,
+// so once the tasks ended every deadline is final. A watcher is then joined until the earliest of its return, its
+// worker's exit deadline when a kill of it was attempted, and the stop's exit deadline when one is installed in the
+// write gate; with neither deadline it is joined through its whole cleanup. A watcher whose join ended at a deadline
+// is left to reap its process alone. Only the stop's deadline, by the gate's clock check, or the final closing of the
+// gate, which conclude does next, refuses the writes it still makes: the expiry of a worker's own exit deadline ends
+// this join and revokes nothing.
+//
+// The stop's release is not one of the tasks: once the watchers were joined it is disarmed while its deadline is still
+// ahead, and otherwise, or when its callback already runs, its callback is joined. No lock is held while anything is
+// joined.
 func (s *shim) wait() {
 	s.mu.Lock()
 	w := s.current
@@ -2344,6 +2616,38 @@ func (s *shim) wait() {
 		_ = w.report.Close()
 	}
 	s.tasks.Wait()
+	s.mu.Lock()
+	watching := maps.Clone(s.watchers)
+	var release *time.Timer
+	if d := s.shutdown; d != nil {
+		release = d.release
+	}
+	s.mu.Unlock()
+	stopAt := s.stopDeadline()
+	for watched, returned := range watching {
+		s.mu.Lock()
+		bound := watched.deadline
+		s.mu.Unlock()
+		if !stopAt.IsZero() && (bound.IsZero() || stopAt.Before(bound)) {
+			bound = stopAt
+		}
+		if bound.IsZero() {
+			<-returned
+			continue
+		}
+		timer := time.NewTimer(time.Until(bound))
+		select {
+		case <-returned:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	// A Stop that prevents the callback settles its count; a deadline already reached leaves the timer to fire, and
+	// its callback is joined.
+	if release != nil && time.Now().Before(stopAt) && release.Stop() {
+		s.releases.Done()
+	}
+	s.releases.Wait()
 }
 
 func (e environment) startupGeneration() *string {
