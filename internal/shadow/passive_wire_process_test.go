@@ -511,7 +511,7 @@ func TestPassiveWireAndCommands(t *testing.T) {
 							runtime.Gosched()
 						}
 					}
-					wantReadyHealth := `{"ok":true,"version":"shadow-test-version","models":1,"catalog":"proxy","served":{"models":0,"codex":0,"grok":0,"anthropic":0},"draining":false,"activeRequests":0,"compaction":{"streamGuard":true,"retries":2,"maxBufferedBytes":16777216},"usage":{"enabled":false,"endpoint":null,"maxResponseBytes":4194304,"settingsLevelBaseUrl":false},"codexReadiness":{"ready":true,"state":"ready","message":"Proxy /v1/models is answering; authentication was not checked.","checks":{"proxyModels":true,"codexAuth":"unknown"}}}`
+					wantReadyHealth := `{"ok":true,"version":"shadow-test-version","models":1,"catalog":"proxy","served":{"models":0,"codex":0,"grok":0,"anthropic":1},"draining":false,"activeRequests":0,"compaction":{"streamGuard":true,"retries":2,"maxBufferedBytes":16777216},"usage":{"enabled":false,"endpoint":null,"maxResponseBytes":4194304,"settingsLevelBaseUrl":false},"codexReadiness":{"ready":true,"state":"ready","message":"Proxy /v1/models is answering; authentication was not checked.","checks":{"proxyModels":true,"codexAuth":"unknown"}}}`
 					if diff := gocmp.Diff(wantReadyHealth, healthBody); diff != "" {
 						t.Errorf("ready /healthz body mismatch (-want +got):\n%s", diff)
 					}
