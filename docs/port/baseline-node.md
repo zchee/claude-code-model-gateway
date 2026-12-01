@@ -340,3 +340,149 @@ filled the harness's stderr pipe and verified containment without reading it. Th
 latest control's venue completion time and run identifier to the immediate
 status check: attestation present, no gateway state, no standard listeners,
 and lock free. The real CLI pin probe was not run.
+
+## macOS (`xcode-27`)
+
+The [macOS full raw JSON Lines file](baseline-node-samples/darwin/measurements.jsonl)
+and [macOS half-close raw JSON Lines file](baseline-node-samples/darwin/half-close.jsonl)
+capture the same pinned runtime contract on a hosted `xcode-27` GitHub Actions
+runner (`node-baseline-darwin` job of `.github/workflows/test.yaml`, ephemeral VM
+disposed after the job).
+
+### Machine, run metadata, and digests
+
+| Field | Observed value |
+| --- | --- |
+| Workflow run | `46725915367`, attempt `1` (`node-baseline-darwin`) |
+| Gateway commit | `5c7c9f40a0de47b6705c4fa7930b575833c7e1ca` (`refs/heads/port/phase-3`) |
+| Runner | `GitHub Actions 1000043416 macOS ARM64` (`xcode-27`) |
+| Runner image | `macos27` `20261123.0387.2` |
+| macOS / build / model | `27.0.1` / `26A434` / `VirtualMac2,1` |
+| Source commit | `a8501f25175572071a0d085d34346dcf67e49b23` |
+| Root tree | `22be5dae8859c7307906f938fa364b7ffadf006c` |
+| Plugin tree | `aaf4f26b527c2ff08dbc47707a5f69e6ec2cf40a` |
+| Plugin | `0.56.3` |
+| CPU | `Apple M1 (Virtual)` |
+| Physical / logical / available CPUs | `3` / `3` / `3` |
+| Memory (bytes) | `7,516,192,768` |
+| Kernel | `Darwin 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:00:07 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_VMAPPLE arm64` |
+| Node | `v24.11.1` |
+| npm | `11.6.2` |
+| Ajv | `8.20.0` |
+| Full run started / ended (UTC) | `2026-12-01T19:24:56.743725Z` / `2026-12-01T19:29:01.158391Z` |
+| Full run cleanup checked (UTC) | `2026-12-01T19:29:01.659423Z` |
+| Full compressed frame SHA-256 (recorded at capture) | `c9ce9473bc95d6b6ae9ba3b6aba6f1a95e808e228dfde09dea2b9d17f70a25c1` |
+| Full raw JSON Lines SHA-256 (verifiable) | `74b3559563c7609003695f429b2a8b0713d96e3166f9d979d888970b593644cc` |
+| Half-close started / ended (UTC) | `2026-12-01T19:29:09.230743Z` / `2026-12-01T19:29:57.532858Z` |
+| Half-close cleanup checked (UTC) | `2026-12-01T19:29:58.067070Z` |
+| Half-close compressed frame SHA-256 (recorded at capture) | `e6d044d6de2f003042cdef72a2b0cdd0d10dd21f6a82e9dd24d43a6674ce821b` |
+| Half-close raw JSON Lines SHA-256 (verifiable) | `391ffa170daf22a64909e23e3287ce3f37920cdfbe130d3312cc7c53b92206ba` |
+
+The macOS harness invokes `make -- bench` (and `make -- bench BENCH_PROBE=half-close`)
+after `./hack/venue-attest-ci` and `./hack/venue-check`, using `perl` (`Time::HiRes`)
+for microsecond UTC timestamps, `sysctl -n hw.physicalcpu` for CPU count,
+`sw_vers` and `sysctl -n hw.model` for OS metadata, `/usr/sbin/lsof` for port checks,
+`ps -o ppid= -p $PID` / `ps -o stat= -p $PID` + `kill -0 $PID` for process inspection,
+and `ps -o rss= -p $PID` (`darwin-ps-rss-kib`, macOS resident set size in KiB, not
+Linux `VmRSS`). Launch environments are isolated to the supplied allowlists (`5` base
+launch keys, `14` gateway/supervisor keys, and `15` readiness keys) with `CODEX_GATEWAY_CLAUDE_BIN`
+pointing to a nonexistent path. The fake usage collector received `603` POSTs during the
+full run (`0` during disconnect probes) and `30` POSTs during the half-close run.
+
+### Performance (macOS)
+
+| Series | Metric | Samples | Min (ms) | Median (ms) | p95 or p99 (ms) | Max (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Readiness | 50 | 101.275 | 176.686 | 238.542 | 264.156 |
+| 1 | TTFB | 200 | 10.700 | 16.596 | 32.299 | 39.544 |
+| 2 | Readiness | 50 | 97.789 | 135.430 | 170.408 | 175.662 |
+| 2 | TTFB | 200 | 10.000 | 16.613 | 28.346 | 31.328 |
+| 3 | Readiness | 50 | 102.076 | 134.173 | 161.731 | 175.585 |
+| 3 | TTFB | 200 | 10.103 | 17.476 | 49.662 | 67.898 |
+
+| Series | Idle (s) | Supervisor ps RSS (KiB) | Worker ps RSS (KiB) | Sum (KiB) |
+| --- | --- | --- | --- | --- |
+| 1 | 60.002 | 88112 | 150784 | 238896 |
+| 2 | 60.045 | 87712 | 156032 | 243744 |
+| 3 | 60.003 | 81712 | 144096 | 225808 |
+
+| Statistic | Across-series median | Across-series min–max |
+| --- | --- | --- |
+| Readiness p95 (ms) | 170.408 | 161.731–238.542 |
+| TTFB p99 (ms) | 32.299 | 28.346–49.662 |
+| Idle ps RSS sum (KiB) | 238896 | 225808–243744 |
+
+#### Load at measurement boundaries (macOS)
+
+| Series | Metric | Start UTC | Start load | End UTC | End load |
+| --- | --- | --- | --- | --- | --- |
+| 1 | readiness | 2026-12-01T19:24:57.290262Z | 109.80/68.83/29.29 | 2026-12-01T19:25:06.407744Z | 93.91/66.78/29.03 |
+| 1 | ttfb | 2026-12-01T19:25:06.436789Z | 93.91/66.78/29.03 | 2026-12-01T19:25:10.623021Z | 86.71/65.74/28.88 |
+| 1 | rss | 2026-12-01T19:25:10.638196Z | 86.71/65.74/28.88 | 2026-12-01T19:26:10.773894Z | 38.66/55.67/27.62 |
+| 2 | readiness | 2026-12-01T19:26:11.197361Z | 38.66/55.67/27.62 | 2026-12-01T19:26:18.115813Z | 36.60/54.96/27.53 |
+| 2 | ttfb | 2026-12-01T19:26:18.138473Z | 36.60/54.96/27.53 | 2026-12-01T19:26:22.198487Z | 34.47/54.22/27.43 |
+| 2 | rss | 2026-12-01T19:26:22.222288Z | 34.47/54.22/27.43 | 2026-12-01T19:27:22.396416Z | 15.11/45.11/25.85 |
+| 3 | readiness | 2026-12-01T19:27:23.034261Z | 15.11/45.11/25.85 | 2026-12-01T19:27:29.871819Z | 13.98/44.38/25.70 |
+| 3 | ttfb | 2026-12-01T19:27:29.892953Z | 13.98/44.38/25.70 | 2026-12-01T19:27:34.327103Z | 13.18/43.71/25.57 |
+| 3 | rss | 2026-12-01T19:27:34.357203Z | 13.18/43.71/25.57 | 2026-12-01T19:28:34.527476Z | 23.06/40.88/25.74 |
+
+### Client disconnects (macOS)
+
+| Path | Model | Disconnect stage | Provider requests | Provider request bytes | Provider response bytes offered | Provider headers (ms) | Provider finish (ms) | Provider TCP close (ms) | Pending write age (ms) | Observed (ms) | Client status / wire bytes | Client close (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct | `claude-sonnet-4-6` | before-upload-end | 0 | 0 | 0 | — | — | — | — | 1503.013 | — / 0 | +0.710 |
+| direct | `claude-sonnet-4-6` | awaiting-headers | 1 | 118 | 851968 | +102.935 | — | — | 1395.067 | 1501.078 | — / 0 | +0.258 |
+| direct | `claude-sonnet-4-6` | headers-only | 1 | 118 | 851968 | -102.977 | — | — | 1497.353 | 1502.727 | — / 0 | +0.573 |
+| direct | `claude-sonnet-4-6` | mid-stream | 1 | 118 | 16777216 | -3.934 | +78.580 | — | — | 1502.316 | 200 / 417 | +0.252 |
+| direct | `claude-gpt-5.6-sol` | before-upload-end | 0 | 0 | 0 | — | — | — | — | 1503.563 | — / 0 | +0.193 |
+| direct | `claude-gpt-5.6-sol` | awaiting-headers | 1 | 112 | 16777216 | +102.894 | +191.259 | — | — | 1499.897 | — / 0 | +0.315 |
+| direct | `claude-gpt-5.6-sol` | headers-only | 1 | 112 | 16777216 | -101.927 | +57.233 | — | — | 1501.198 | — / 0 | +0.432 |
+| direct | `claude-gpt-5.6-sol` | mid-stream | 1 | 112 | 16777216 | -1.205 | +50.145 | — | — | 1502.259 | 200 / 417 | +0.158 |
+| relayed | `claude-sonnet-4-6` | before-upload-end | 0 | 0 | 0 | — | — | — | — | 1501.820 | — / 0 | +0.253 |
+| relayed | `claude-sonnet-4-6` | awaiting-headers | 1 | 118 | 1703936 | +102.978 | — | — | 1392.432 | 1501.508 | — / 0 | +0.318 |
+| relayed | `claude-sonnet-4-6` | headers-only | 1 | 118 | 1703936 | -101.436 | — | — | 1485.468 | 1500.568 | — / 0 | +0.270 |
+| relayed | `claude-sonnet-4-6` | mid-stream | 1 | 118 | 2490614 | -2.877 | — | — | 1489.467 | 1501.161 | 200 / 388 | +0.088 |
+| relayed | `claude-gpt-5.6-sol` | before-upload-end | 0 | 0 | 0 | — | — | — | — | 1502.139 | — / 0 | +0.351 |
+| relayed | `claude-gpt-5.6-sol` | awaiting-headers | 1 | 112 | 16777216 | +102.157 | +238.483 | — | — | 1501.208 | — / 0 | +0.191 |
+| relayed | `claude-gpt-5.6-sol` | headers-only | 1 | 112 | 16777216 | -102.337 | +76.232 | — | — | 1501.902 | — / 0 | +0.319 |
+| relayed | `claude-gpt-5.6-sol` | mid-stream | 1 | 112 | 16777216 | -0.924 | +58.400 | — | — | 1500.709 | 200 / 388 | +0.061 |
+
+Across all 16 cases, incomplete-upload cases saw zero provider requests and complete-upload
+cases saw zero provider TCP closes within the 1,500 ms window. All six post-upload Codex
+cases wrote all `16,777,216` response bytes before the window ended. For Anthropic
+(`claude-sonnet-4-6`), `direct` `awaiting-headers`, `direct` `headers-only`, and all three
+post-upload `relayed` stages stalled under back-pressure, while `direct` `mid-stream` wrote
+all `16,777,216` response bytes and finished at `+78.580` ms inside the window.
+
+### Upgrade request (macOS)
+
+| Path | Status line | Upgrade header | Wire bytes | Connect to close (ms) |
+| --- | --- | --- | --- | --- |
+| direct | `HTTP/1.1 200 OK` | — | 1161 | 17.449 |
+| relayed | `HTTP/1.1 200 OK` | — | 1232 | 6.539 |
+
+### Half-close after a complete request (macOS)
+
+Five runs per client on the relayed path (`claude-sonnet-4-6`); in `Stream in progress`,
+`client-first-event` occurred `0.055` to `0.366` ms before time zero across the ten runs.
+
+| Case | Client | Status line | Wire bytes | Body | Client end | Zero to end of input (ms) | Zero to close (ms) | Provider response |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Answer pending | half-close | — | 0 | none | orderly | +0.708 to +0.817 | +0.759 to +1.021 | completed at +103.199 to +107.278 |
+| Answer pending | control | `HTTP/1.1 200 OK` | 258171–258172 | complete | orderly | +108.879 to +144.931 | — (left open) | completed at +103.483 to +106.442 |
+| Headers after FIN | half-close | — | 0 | none | orderly | +0.522 to +4.855 | +0.596 to +5.115 | completed at +305.742 to +316.832 |
+| Headers after FIN | control | `HTTP/1.1 200 OK` | 258165–258173 | complete | orderly | +310.086 to +322.503 | — (left open) | completed at +306.341 to +312.910 |
+| Stream in progress | half-close | `HTTP/1.1 200 OK` | 388 | first event only (246 bytes), no final chunk | orderly | +0.193 to +0.954 | +0.223 to +0.985 | completed at +102.967 to +108.036 |
+| Stream in progress | control | `HTTP/1.1 200 OK` | 258171 | complete | orderly | +107.578 to +147.776 | — (left open) | completed at +102.411 to +107.738 |
+
+All 30 probes completed on the provider side without provider socket close, produced 30
+usage POSTs, and had zero framing errors, excess bytes, or client socket errors.
+
+### Containment and cleanup (macOS)
+
+Both runs exited with `ownedProcessesAndListenersGone: true` and recorded the macOS
+containment contract verbatim:
+
+- Containment statement: `containment by runner teardown and marker sweep; absence of unmarked detached descendants not proven`
+- Sweep: `marked, grouped and descendant processes of the job: none observed`
+- Empty scans: `consecutiveEmptyScans: 3`, `scanIntervalMs: 100`, `observedDuringCleanup: 0`, `signaled: 0` (`preRunProcesses`: `301` full, `372` half-close)
