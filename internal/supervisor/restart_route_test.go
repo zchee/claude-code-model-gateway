@@ -336,13 +336,12 @@ func rstTWire(err error) error {
 	return &net.OpError{Op: "read", Net: "tcp", Err: err}
 }
 
-// TestRestartRoute decides the restart route of the dispatcher with a fake Restart callback: every answer with its
-// exact status, body and, where the contract names it, content type; the order of the decisions (the head's
-// authentication, then the entity's size and read, then the callback's own result); that the callback is called once
-// for every accepted request and never for a refused one; that a refused head or an announced oversize entity is
-// answered before any body byte is read, which is what keeps an interim 100 Continue from being sent; the read
-// deadline of the entity; and, without a callback, the answer of the lease handler that the dispatcher wraps in
-// production.
+// TestRestartRoute checks the dispatcher's restart route with a fake Restart callback: exact status, body and
+// specified content type; head authentication before entity size and reading, then the callback's result; one call
+// for a complete admitted entity and none for a refusal before dispatch; and the entity's read deadline. A refused
+// head or an announced oversized entity is answered before the body is read, so no interim 100 Continue is sent.
+// The no-callback case checks the fallback response when the dispatcher wraps a lease handler without a Restart
+// callback. The public serve-shim listener installs a Restart callback and does not use this fallback.
 func TestRestartRoute(t *testing.T) {
 	t.Run("answers", rstTTestAnswers)
 	t.Run("repeated restarts", rstTTestRepeated)
@@ -942,10 +941,10 @@ func (s *rstTSource) Acquire(context.Context, workerlink.Generation) (workerlink
 	return nil, errors.New("no worker is reachable from this test")
 }
 
-// rstTTestNoCallback decides that without a Restart callback the restart route keeps the answers it has in
-// production, where the dispatcher wraps the lease handler: an empty 501 for an authenticated restart, an empty 403
-// otherwise, both decided from the head without a body read, and no worker reached. Whether the dispatcher answers
-// the 501 itself or leaves it to the lease handler is not decided.
+// rstTTestNoCallback checks the restart fallback when the dispatcher wraps a lease handler without a Restart
+// callback. It answers an authenticated restart with an empty 501 and a refused restart with an empty 403, both
+// from the head without reading the body or reaching a worker. The test does not require either layer to own the
+// 501. The public serve-shim listener installs a Restart callback and does not use this fallback.
 func rstTTestNoCallback(t *testing.T) {
 	tests := map[string]struct {
 		c    rstTCase
