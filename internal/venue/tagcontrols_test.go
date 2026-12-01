@@ -37,6 +37,7 @@ import (
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
+	yaml "go.yaml.in/yaml/v3"
 )
 
 // tagCtlTProcessCondition is the run condition the process suite's step must
@@ -560,9 +561,24 @@ func TestTagControls(t *testing.T) {
 			observe: policy("actions"),
 			want:    []string{},
 		},
+		"success: every external action of the workflow is on the allowed major-pin list": {
+			// Catches unapproved third-party actions or bumped major versions.
+			observe: policy("pinned-actions"),
+			want:    []string{},
+		},
 		"success: every sequence of the workflow is in block style": {
 			// Catches a flow-style sequence.
 			observe: policy("sequences"),
+			want:    []string{},
+		},
+		"success: every non-empty collection of the workflow is in block style": {
+			// Catches flow sequences and non-empty flow mappings while allowing {}.
+			observe: policy("collections"),
+			want:    []string{},
+		},
+		"success: workflow and job permissions are restricted to read-only contents": {
+			// Catches broadened workflow or job token scopes.
+			observe: policy("permissions"),
 			want:    []string{},
 		},
 		"success: the hosted lint keeps the untagged run on both runners": {
@@ -848,20 +864,21 @@ func TestTagControls(t *testing.T) {
 			observe: on(tagCtlTWorkflowRef().with(wf, "permissions: {}\n", "permissions: {contents: read}\n"), runners),
 			want:    []string{"ubuntu-26.04", "xcode-27"},
 		},
-		"success: reader: a flow mapping the row reads is outside the subset": {
+		"success: reader: a flow mapping the row reads supplies its keys": {
 			// Catches a reader that reads a flow mapping as empty.
 			observe: on(tagCtlTWorkflowRef().with(wf, "        with:\n          args: --build-tags process\n", "        with: {args: --build-tags process}\n"), lint("tags=process")),
-			wantErr: tagCtlTUnsupported,
+			want:    []string{"ubuntu-26.04", "xcode-27"},
 		},
 		"success: reader: an alias is outside the subset": {
 			// Catches a reader that reads an alias as a runner label.
 			observe: on(tagCtlTWorkflowRef().with(wf, "    runs-on: ${{ matrix.runner }}", "    runs-on: *runner"), runners),
 			wantErr: tagCtlTUnsupported,
 		},
-		"success: reader: a tab in the indentation is outside the subset": {
-			// Catches a reader that counts a tab as indentation.
-			observe: on(tagCtlTWorkflowRef().with(wf, "      - uses: actions/checkout@v7\n", "\t- uses: actions/checkout@v7\n"), runners),
-			wantErr: tagCtlTUnsupported,
+		"success: reader: a tab in the indentation is invalid YAML": {
+			// Catches a reader that accepts tab indentation.
+			observe:    on(tagCtlTWorkflowRef().with(wf, "      - uses: actions/checkout@v7\n", "\t- uses: actions/checkout@v7\n"), runners),
+			wantErr:    "invalid YAML at line ",
+			wantErrHas: []string{"line 16"},
 		},
 		"success: reader: a function the evaluator does not model is outside the subset": {
 			// Catches an evaluator that guesses the value of a function.
@@ -1013,10 +1030,15 @@ func TestTagControls(t *testing.T) {
 			observe: on(tagCtlTWorkflowRef().with(wf, "    runs-on: ${{ matrix.runner }}\n", "    if: false\n    runs-on: ${{ matrix.runner }}\n"), lint("tags=process,rehearsal")),
 			want:    []string{},
 		},
-		"success: reader: a flow mapping that may hold a flow sequence fails the sequence policy closed": {
-			// Catches a policy that reports block style over a node it did not inspect.
+		"success: reader: a flow mapping that holds a flow sequence fails the sequence policy closed": {
+			// Catches a policy that skips nested flow sequences inside a flow mapping.
 			observe: on(tagCtlTWorkflowRef().with(wf, "permissions: {}\n", "permissions: {contents: [read]}\n"), policy("sequences")),
-			wantErr: tagCtlTUnsupported,
+			want:    []string{"a flow sequence [read]"},
+		},
+		"success: reader: a non-empty flow mapping fails the collections policy with line and column": {
+			// Catches a flow-style mapping even when it has no nested sequence.
+			observe: on(tagCtlTWorkflowRef().with(wf, "permissions: {}\n", "permissions: {contents: read}\n"), policy("collections")),
+			want:    []string{"flow mapping at line 6, column 14"},
 		},
 		"success: reader: a docker reference is outside the action policy": {
 			// Catches a policy that exempts every docker reference, mutable tags included.
@@ -1029,6 +1051,87 @@ func TestTagControls(t *testing.T) {
 			observe:    on(tagCtlTWorkflowRef().with(wf, "        id: process_provision\n"+tagCtlTProvisionIf, "        id: process_provision\n        if: ${{ (steps.attest.outcome || 'skipped') == 'success' }}\n"), gate("everything succeeds")),
 			wantErr:    tagCtlTUnsupported,
 			wantErrHas: []string{"the value of && or || compared with ==", ".github/workflows/test.yaml line 32, step process_provision"},
+		},
+		"success: reader: workflow-level permissions beyond empty fail with line and column": {
+			// Catches workflow permissions granting tokens at the workflow root.
+			observe: on(tagCtlTWorkflowRef().with(wf, "permissions: {}\n", "permissions:\n  contents: write\n"), policy("permissions")),
+			want: []string{
+				"workflow permissions at line 7, column 13 grants contents=write",
+				"job checks at line 9, column 3 is missing permissions",
+				"job publish at line 46, column 3 is missing permissions",
+			},
+		},
+		"success: reader: job-level write permissions fail with line and column": {
+			// Catches overly broad job permissions when job permissions are checked.
+			observe: on(tagCtlTFixture{wf: `name: perms
+on:
+  push:
+permissions: {}
+jobs:
+  checks:
+    permissions:
+      contents: write
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+`}, policy("permissions")),
+			want: []string{"job checks permissions at line 8, column 17 grants contents=write"},
+		},
+		"success: reader: job-level scalar read-only permissions are accepted": {
+			// Anchors valid per-job read-only permissions against the fixture shape.
+			observe: on(tagCtlTFixture{wf: `name: perms
+on:
+  push:
+permissions: {}
+jobs:
+  checks:
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+`}, policy("permissions")),
+			want: []string{},
+		},
+		"success: reader: mapping where block sequence is expected fails with line and column": {
+			// Catches collection-kind confusion on steps.
+			observe: on(tagCtlTWorkflowRef().with(wf, "    steps:\n      - uses: actions/checkout@v7\n", "    steps:\n      first: true\n"), runners),
+			wantErr: "line 16, column 7: expected a sequence, got mapping",
+		},
+		"success: reader: sequence where mapping is expected fails with line and column": {
+			// Catches collection-kind confusion on jobs.
+			observe: on(tagCtlTFixture{wf: "name: bad\njobs:\n  - checks\n"}, runners),
+			wantErr: "the workflow has no jobs mapping",
+		},
+		"success: reader: duplicate key in flow mapping is invalid YAML with position": {
+			// Catches duplicate keys inside nested flow mappings as well as block mappings.
+			observe: on(tagCtlTWorkflowRef().with(wf, "permissions: {}\n", "permissions: {contents: read, contents: write}\n"), runners),
+			wantErr: "invalid YAML at line 6, column 31: duplicate key \"contents\"",
+		},
+		"success: reader: anchor is rejected with line and column": {
+			// Catches YAML anchors even when no alias dereferences them.
+			observe: on(tagCtlTWorkflowRef().with(wf, "    runs-on: ubuntu-26.04\n", "    runs-on: &pub ubuntu-26.04\n"), runners),
+			wantErr: tagCtlTUnsupported + " YAML form at line 48, column 14: anchor &pub",
+		},
+		"success: reader: explicit YAML tag is rejected with line and column": {
+			// Catches explicit custom or local tags instead of interpreting them silently.
+			observe: on(tagCtlTWorkflowRef().with(wf, "    runs-on: ubuntu-26.04\n", "    runs-on: !custom ubuntu-26.04\n"), runners),
+			wantErr: tagCtlTUnsupported + " YAML form at line 48, column 14: explicit tag \"!custom\"",
+		},
+		"success: reader: merge key is rejected with line and column": {
+			// Catches YAML merge keys instead of silently keeping "<<" as an ordinary key.
+			observe: on(tagCtlTWorkflowRef().with(wf, "        env:\n", "        env:\n          <<: {}\n"), runners),
+			wantErr: tagCtlTUnsupported + " YAML form at line 42, column 11: merge key <<",
+		},
+		"success: reader: multi-document stream is rejected with line and column": {
+			// Catches trailing YAML documents appended after the workflow.
+			observe: on(tagCtlTFixture{wf: tagCtlTWorkflowFixture + "\n---\nname: second\n"}, runners),
+			wantErr: tagCtlTUnsupported + " YAML form at line 53, column 1: multiple YAML documents",
+		},
+		"success: reader: empty YAML document fails": {
+			// Catches an empty or comment-only workflow file.
+			observe: on(tagCtlTFixture{wf: "# comment only\n"}, runners),
+			wantErr: "the YAML document is empty",
 		},
 	}
 	for name, tc := range tests {
@@ -1487,18 +1590,35 @@ func tagCtlTEquivalent(src tagCtlTFS, tags []string, want string) (string, error
 // is kept as its own kind, because the repository's workflow rule forbids it.
 // Any other form becomes an unsupported node: reading it fails the row with
 // tagCtlTUnsupported, and it never supplies keys to its neighbours.
+// tagCtlTNode represents one node of a YAML document decoded from *yaml.Node.
 type tagCtlTNode struct {
-	kind  byte // 's' scalar, 'm' mapping, 'q' block sequence, 'f' flow sequence, 'u' unsupported
+	kind  byte // 's' scalar, 'm' mapping, 'q' block sequence, 'f' flow sequence
 	line  int
-	text  string // the scalar value, or what makes the node unsupported
+	col   int
+	flow  bool
+	tag   string
+	text  string // scalar value, or formatted flow sequence
 	keys  []string
 	vals  map[string]*tagCtlTNode
-	dups  map[string]int
 	items []*tagCtlTNode
 }
 
-func (n *tagCtlTNode) unsupported() error {
-	return fmt.Errorf("%s YAML form at line %d: %s", tagCtlTUnsupported, n.line, n.text)
+func (n *tagCtlTNode) kindDesc() string {
+	switch n.kind {
+	case 's':
+		return "scalar"
+	case 'm':
+		if n.flow {
+			return "flow mapping"
+		}
+		return "mapping"
+	case 'q':
+		return "sequence"
+	case 'f':
+		return "flow sequence"
+	default:
+		return "unknown"
+	}
 }
 
 // field returns the value of key in a mapping, or nil when the key is absent.
@@ -1506,15 +1626,10 @@ func (n *tagCtlTNode) field(key string) (*tagCtlTNode, error) {
 	switch {
 	case n == nil:
 		return nil, nil
-	case n.kind == 'u':
-		return nil, n.unsupported()
 	case n.kind == 's' && n.text == "":
 		return nil, nil
 	case n.kind != 'm':
-		return nil, fmt.Errorf("line %d: expected a mapping holding %q", n.line, key)
-	}
-	if line, ok := n.dups[key]; ok {
-		return nil, fmt.Errorf("invalid YAML at line %d: duplicate key %q", line, key)
+		return nil, fmt.Errorf("line %d, column %d: expected a mapping holding %q, got %s", n.line, n.col, key, n.kindDesc())
 	}
 	return n.vals[key], nil
 }
@@ -1524,10 +1639,8 @@ func (n *tagCtlTNode) scalar() (value string, ok bool, err error) {
 	switch {
 	case n == nil:
 		return "", false, nil
-	case n.kind == 'u':
-		return "", false, n.unsupported()
 	case n.kind != 's':
-		return "", false, fmt.Errorf("line %d: expected a scalar", n.line)
+		return "", false, fmt.Errorf("line %d, column %d: expected a scalar, got %s", n.line, n.col, n.kindDesc())
 	}
 	return n.text, true, nil
 }
@@ -1537,12 +1650,10 @@ func (n *tagCtlTNode) sequence() ([]*tagCtlTNode, error) {
 	switch {
 	case n == nil:
 		return nil, nil
-	case n.kind == 'u':
-		return nil, n.unsupported()
 	case n.kind == 'f':
-		return nil, fmt.Errorf("%s YAML form at line %d: the contents of a flow sequence", tagCtlTUnsupported, n.line)
+		return nil, fmt.Errorf("%s YAML form at line %d, column %d: the contents of a flow sequence", tagCtlTUnsupported, n.line, n.col)
 	case n.kind != 'q':
-		return nil, fmt.Errorf("line %d: expected a sequence", n.line)
+		return nil, fmt.Errorf("line %d, column %d: expected a sequence, got %s", n.line, n.col, n.kindDesc())
 	}
 	return n.items, nil
 }
@@ -1559,412 +1670,155 @@ func (n *tagCtlTNode) path(keys ...string) (*tagCtlTNode, error) {
 	return n, nil
 }
 
-// tagCtlTYAML parses the declared subset line by line.
-type tagCtlTYAML struct {
-	lines []string
-	i     int
-}
-
-// tagCtlTParseYAML parses one YAML document of the declared subset.
+// tagCtlTParseYAML decodes one YAML document into a *yaml.Node tree and validates
+// that it uses supported single-document YAML forms without anchors, aliases,
+// explicit tags, merge keys, non-scalar keys, or duplicate mapping keys.
 func tagCtlTParseYAML(data string) (*tagCtlTNode, error) {
-	p := &tagCtlTYAML{lines: strings.Split(data, "\n")}
-	p.skip()
-	if p.i < len(p.lines) && strings.TrimRight(p.lines[p.i], " ") == "---" {
-		p.i++
-	}
-	for n, line := range p.lines {
-		if line == "---" || line == "..." || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "%") {
-			if n >= p.i {
-				return nil, fmt.Errorf("%s YAML form at line %d: a document marker or directive", tagCtlTUnsupported, n+1)
-			}
+	dec := yaml.NewDecoder(strings.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("the YAML document is empty")
 		}
+		return nil, tagCtlTWrapYAMLError(err)
 	}
-	p.skip()
-	if p.i == len(p.lines) {
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, tagCtlTWrapYAMLError(err)
+		}
+		line, col := extra.Line, extra.Column
+		if len(extra.Content) > 0 {
+			line, col = extra.Content[0].Line, extra.Content[0].Column
+		}
+		return nil, fmt.Errorf("%s YAML form at line %d, column %d: multiple YAML documents", tagCtlTUnsupported, line, col)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
 		return nil, errors.New("the YAML document is empty")
 	}
-	root, err := p.block(0)
+	root, err := tagCtlTConvertYAML(doc.Content[0])
 	if err != nil {
 		return nil, err
 	}
-	p.skip()
-	if p.i < len(p.lines) {
-		return nil, fmt.Errorf("invalid YAML at line %d: unexpected indentation", p.i+1)
+	if root.kind == 's' && root.text == "" && root.tag == "!!null" {
+		return nil, errors.New("the YAML document is empty")
 	}
 	return root, nil
 }
 
-// tagCtlTBlankLine reports whether a line holds nothing but spaces or a comment.
-func tagCtlTBlankLine(line string) bool {
-	trimmed := strings.TrimLeft(line, " \t")
-	return trimmed == "" || trimmed[0] == '#'
-}
-
-func (p *tagCtlTYAML) skip() {
-	for p.i < len(p.lines) && tagCtlTBlankLine(p.lines[p.i]) {
-		p.i++
+func tagCtlTWrapYAMLError(err error) error {
+	var te *yaml.TypeError
+	if errors.As(err, &te) && len(te.Errors) > 0 {
+		msg := te.Errors[0]
+		if strings.HasPrefix(msg, "line ") {
+			return fmt.Errorf("invalid YAML at %s", msg)
+		}
+		return fmt.Errorf("invalid YAML: %s", msg)
 	}
-}
-
-// indent returns the indentation of the current line, which must not use a tab.
-func (p *tagCtlTYAML) indent() (int, error) {
-	line := p.lines[p.i]
-	n := len(line) - len(strings.TrimLeft(line, " "))
-	if n < len(line) && line[n] == '\t' {
-		return 0, fmt.Errorf("%s YAML form at line %d: a tab in the indentation", tagCtlTUnsupported, p.i+1)
+	msg := strings.TrimPrefix(err.Error(), "yaml: ")
+	if strings.HasPrefix(msg, "line ") {
+		return fmt.Errorf("invalid YAML at %s", msg)
 	}
-	return n, nil
+	return fmt.Errorf("invalid YAML: %s", msg)
 }
 
-// tagCtlTSeqItem reports whether content starts a block sequence item.
-func tagCtlTSeqItem(content string) bool {
-	return content == "-" || strings.HasPrefix(content, "- ")
+func tagCtlTRejectYAMLDirectives(yn *yaml.Node, role string) error {
+	if yn.Anchor != "" {
+		return fmt.Errorf("%s YAML form at line %d, column %d: %sanchor &%s", tagCtlTUnsupported, yn.Line, yn.Column, role, yn.Anchor)
+	}
+	if yn.Kind == yaml.AliasNode {
+		return fmt.Errorf("%s YAML form at line %d, column %d: %salias *%s", tagCtlTUnsupported, yn.Line, yn.Column, role, yn.Value)
+	}
+	if yn.Style&yaml.TaggedStyle != 0 || (yn.Tag != "" && !strings.HasPrefix(yn.Tag, "!!")) {
+		return fmt.Errorf("%s YAML form at line %d, column %d: %sexplicit tag %q", tagCtlTUnsupported, yn.Line, yn.Column, role, yn.Tag)
+	}
+	return nil
 }
 
-// block parses the node that starts on the next non-blank line.
-func (p *tagCtlTYAML) block(minIndent int) (*tagCtlTNode, error) {
-	p.skip()
-	ind, err := p.indent()
-	if err != nil {
+func tagCtlTConvertYAML(yn *yaml.Node) (*tagCtlTNode, error) {
+	if yn == nil {
+		return nil, errors.New("the YAML document is empty")
+	}
+	if err := tagCtlTRejectYAMLDirectives(yn, ""); err != nil {
 		return nil, err
 	}
-	if ind < minIndent {
-		return &tagCtlTNode{kind: 's', line: p.i + 1}, nil
-	}
-	if tagCtlTSeqItem(p.lines[p.i][ind:]) {
-		return p.seq(ind)
-	}
-	return p.mapping(ind)
-}
-
-func (p *tagCtlTYAML) mapping(ind int) (*tagCtlTNode, error) {
-	n := &tagCtlTNode{kind: 'm', line: p.i + 1, vals: map[string]*tagCtlTNode{}, dups: map[string]int{}}
-	for {
-		p.skip()
-		if p.i == len(p.lines) {
-			return n, nil
+	switch yn.Kind {
+	case yaml.ScalarNode:
+		text := yn.Value
+		if yn.Tag == "!!null" && yn.Style == 0 {
+			text = ""
 		}
-		li, err := p.indent()
-		if err != nil {
-			return nil, err
-		}
-		if li < ind {
-			return n, nil
-		}
-		if li > ind {
-			return nil, fmt.Errorf("invalid YAML at line %d: unexpected indentation", p.i+1)
-		}
-		content := p.lines[p.i][ind:]
-		if tagCtlTSeqItem(content) {
-			return n, nil
-		}
-		lineNo := p.i + 1
-		key, rest, ok, err := tagCtlTSplitKey(content, lineNo)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("invalid YAML at line %d: expected a key", lineNo)
-		}
-		p.i++
-		val, err := p.value(ind, rest, lineNo, false)
-		if err != nil {
-			return nil, err
-		}
-		if _, seen := n.vals[key]; seen {
-			n.dups[key] = lineNo
-			continue
-		}
-		n.keys = append(n.keys, key)
-		n.vals[key] = val
-	}
-}
-
-func (p *tagCtlTYAML) seq(ind int) (*tagCtlTNode, error) {
-	n := &tagCtlTNode{kind: 'q', line: p.i + 1}
-	for {
-		p.skip()
-		if p.i == len(p.lines) {
-			return n, nil
-		}
-		li, err := p.indent()
-		if err != nil {
-			return nil, err
-		}
-		if li < ind {
-			return n, nil
-		}
-		if li > ind {
-			return nil, fmt.Errorf("invalid YAML at line %d: unexpected indentation", p.i+1)
-		}
-		content := p.lines[p.i][ind:]
-		if !tagCtlTSeqItem(content) {
-			return n, nil
-		}
-		lineNo := p.i + 1
-		after := content[1:]
-		rest := strings.TrimLeft(after, " ")
-		col := ind + 1 + len(after) - len(rest)
-		var item *tagCtlTNode
-		switch _, _, isKey, keyErr := tagCtlTSplitKey(rest, lineNo); {
-		case rest == "" || rest[0] == '#':
-			p.i++
-			item, err = p.value(ind, "", lineNo, true)
-		case tagCtlTSeqItem(rest):
-			p.i++
-			item = &tagCtlTNode{kind: 'u', line: lineNo, text: "a sequence nested on one line"}
-			p.skipDeeper(ind)
-		case keyErr != nil:
-			return nil, keyErr
-		case isKey:
-			p.lines[p.i] = strings.Repeat(" ", col) + rest
-			item, err = p.mapping(col)
-		default:
-			p.i++
-			item, err = p.value(ind, rest, lineNo, true)
-		}
-		if err != nil {
-			return nil, err
-		}
-		n.items = append(n.items, item)
-	}
-}
-
-// skipDeeper consumes the lines indented deeper than ind, and blank lines.
-func (p *tagCtlTYAML) skipDeeper(ind int) {
-	for p.i < len(p.lines) {
-		line := p.lines[p.i]
-		if strings.TrimLeft(line, " \t") != "" && len(line)-len(strings.TrimLeft(line, " ")) <= ind {
-			return
-		}
-		p.i++
-	}
-}
-
-// value parses what follows "key:" or "- " on line lineNo, whose key or dash
-// sits at indentation ind.
-func (p *tagCtlTYAML) value(ind int, rest string, lineNo int, inSeq bool) (*tagCtlTNode, error) {
-	rest = strings.TrimLeft(rest, " ")
-	if rest == "" || rest[0] == '#' {
-		p.skip()
-		if p.i < len(p.lines) {
-			li, err := p.indent()
+		return &tagCtlTNode{kind: 's', line: yn.Line, col: yn.Column, tag: yn.Tag, text: text}, nil
+	case yaml.SequenceNode:
+		items := make([]*tagCtlTNode, 0, len(yn.Content))
+		for _, elem := range yn.Content {
+			item, err := tagCtlTConvertYAML(elem)
 			if err != nil {
 				return nil, err
 			}
-			if li > ind {
-				return p.block(ind + 1)
+			items = append(items, item)
+		}
+		flow := yn.Style&yaml.FlowStyle != 0
+		kind := byte('q')
+		text := ""
+		if flow {
+			kind = 'f'
+			text = tagCtlTFormatFlowSeq(items)
+		}
+		return &tagCtlTNode{kind: kind, line: yn.Line, col: yn.Column, flow: flow, tag: yn.Tag, text: text, items: items}, nil
+	case yaml.MappingNode:
+		if len(yn.Content)%2 != 0 {
+			return nil, fmt.Errorf("invalid YAML at line %d, column %d: odd mapping node count", yn.Line, yn.Column)
+		}
+		n := &tagCtlTNode{
+			kind: 'm',
+			line: yn.Line,
+			col:  yn.Column,
+			flow: yn.Style&yaml.FlowStyle != 0,
+			tag:  yn.Tag,
+			vals: make(map[string]*tagCtlTNode, len(yn.Content)/2),
+		}
+		keyPos := make(map[string][2]int, len(yn.Content)/2)
+		for i := 0; i < len(yn.Content); i += 2 {
+			k, v := yn.Content[i], yn.Content[i+1]
+			if err := tagCtlTRejectYAMLDirectives(k, "mapping key "); err != nil {
+				return nil, err
 			}
-			if li == ind && !inSeq && tagCtlTSeqItem(p.lines[p.i][li:]) {
-				return p.seq(ind)
+			if k.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("%s YAML form at line %d, column %d: non-scalar mapping key", tagCtlTUnsupported, k.Line, k.Column)
 			}
-		}
-		return &tagCtlTNode{kind: 's', line: lineNo}, nil
-	}
-	opaque := func(kind byte, text string) (*tagCtlTNode, error) {
-		p.skipDeeper(ind)
-		return &tagCtlTNode{kind: kind, line: lineNo, text: text}, nil
-	}
-	switch rest[0] {
-	case '|', '>':
-		return p.blockScalar(ind, rest, lineNo)
-	case '\'', '"':
-		v, tail, err := tagCtlTQuoted(rest)
-		if err != nil {
-			return opaque('u', err.Error())
-		}
-		if tail = strings.TrimLeft(tail, " "); tail != "" && tail[0] != '#' {
-			return nil, fmt.Errorf("invalid YAML at line %d: text after a quoted scalar", lineNo)
-		}
-		return &tagCtlTNode{kind: 's', line: lineNo, text: v}, nil
-	case '{':
-		if tagCtlTStripComment(rest) == "{}" {
-			return &tagCtlTNode{kind: 'm', line: lineNo, vals: map[string]*tagCtlTNode{}, dups: map[string]int{}}, nil
-		}
-		return opaque('u', "a flow mapping")
-	case '[':
-		return opaque('f', tagCtlTStripComment(rest))
-	case '&', '*', '!', '%', '@', '`', '?':
-		return opaque('u', "an anchor, alias, tag or reserved indicator")
-	}
-	text := tagCtlTStripComment(rest)
-	for p.i < len(p.lines) {
-		line := p.lines[p.i]
-		trimmed := strings.TrimLeft(line, " ")
-		if trimmed == "" || trimmed[0] == '#' || len(line)-len(trimmed) <= ind {
-			break
-		}
-		if _, _, isKey, _ := tagCtlTSplitKey(trimmed, p.i+1); isKey || tagCtlTSeqItem(trimmed) {
-			return nil, fmt.Errorf("invalid YAML at line %d: a mapping or sequence inside a plain scalar", p.i+1)
-		}
-		text += " " + tagCtlTStripComment(trimmed)
-		p.i++
-	}
-	return &tagCtlTNode{kind: 's', line: lineNo, text: text}, nil
-}
-
-// blockScalar reads a literal (|) or folded (>) block scalar with clip, strip
-// (-) or keep (+) chomping. An explicit indentation indicator, and a folded
-// scalar with more-indented lines, are outside the subset.
-func (p *tagCtlTYAML) blockScalar(ind int, header string, lineNo int) (*tagCtlTNode, error) {
-	header = tagCtlTStripComment(header)
-	style, chomp := header[0], header[1:]
-	if chomp != "" && chomp != "-" && chomp != "+" {
-		p.skipDeeper(ind)
-		return &tagCtlTNode{kind: 'u', line: lineNo, text: "a block scalar header " + strconv.Quote(header)}, nil
-	}
-	var body []string
-	content := -1
-	for p.i < len(p.lines) {
-		line := p.lines[p.i]
-		if strings.TrimLeft(line, " ") == "" {
-			if content >= 0 && len(line) > content {
-				body = append(body, line[content:])
-			} else {
-				body = append(body, "")
+			if k.Value == "<<" && k.Style == 0 {
+				return nil, fmt.Errorf("%s YAML form at line %d, column %d: merge key <<", tagCtlTUnsupported, k.Line, k.Column)
 			}
-			p.i++
-			continue
-		}
-		li := len(line) - len(strings.TrimLeft(line, " "))
-		if content < 0 {
-			if li <= ind {
-				break
+			key := k.Value
+			if prev, seen := keyPos[key]; seen {
+				return nil, fmt.Errorf("invalid YAML at line %d, column %d: duplicate key %q (previously defined at line %d, column %d)", k.Line, k.Column, key, prev[0], prev[1])
 			}
-			content = li
-		}
-		if li < content {
-			break
-		}
-		body = append(body, line[content:])
-		p.i++
-	}
-	if style == '>' {
-		folded := ""
-		breaks := -1
-		for _, line := range body {
-			if line == "" {
-				if breaks >= 0 {
-					breaks++
-				}
-				continue
+			val, err := tagCtlTConvertYAML(v)
+			if err != nil {
+				return nil, err
 			}
-			if line[0] == ' ' {
-				return &tagCtlTNode{kind: 'u', line: lineNo, text: "a folded block scalar with more-indented lines"}, nil
-			}
-			switch {
-			case breaks == 0:
-				folded += " "
-			case breaks > 0:
-				folded += strings.Repeat("\n", breaks)
-			}
-			folded += line
-			breaks = 0
+			keyPos[key] = [2]int{k.Line, k.Column}
+			n.keys = append(n.keys, key)
+			n.vals[key] = val
 		}
-		trailing := max(breaks, 0)
-		body = strings.Split(folded+strings.Repeat("\n", trailing), "\n")
-	}
-	text := strings.Join(body, "\n")
-	switch chomp {
-	case "-":
-		text = strings.TrimRight(text, "\n")
-	case "+":
-		text += "\n"
+		return n, nil
 	default:
-		if text = strings.TrimRight(text, "\n"); text != "" {
-			text += "\n"
-		}
+		return nil, fmt.Errorf("%s YAML form at line %d, column %d: unexpected node kind %d", tagCtlTUnsupported, yn.Line, yn.Column, yn.Kind)
 	}
-	return &tagCtlTNode{kind: 's', line: lineNo, text: text}, nil
 }
 
-// tagCtlTStripComment removes a trailing comment from a plain value: a #
-// that starts the value or follows a space.
-func tagCtlTStripComment(s string) string {
-	if strings.HasPrefix(s, "#") {
-		return ""
-	}
-	if i := strings.Index(s, " #"); i >= 0 {
-		s = s[:i]
-	}
-	return strings.TrimRight(s, " ")
-}
-
-// tagCtlTQuoted reads a single- or double-quoted scalar that ends on its line.
-func tagCtlTQuoted(s string) (value, tail string, err error) {
-	var b strings.Builder
-	if s[0] == '\'' {
-		for i := 1; i < len(s); i++ {
-			if s[i] != '\'' {
-				b.WriteByte(s[i])
-				continue
-			}
-			if i+1 < len(s) && s[i+1] == '\'' {
-				b.WriteByte('\'')
-				i++
-				continue
-			}
-			return b.String(), s[i+1:], nil
-		}
-		return "", "", errors.New("a single-quoted scalar continued on the next line")
-	}
-	for i := 1; i < len(s); i++ {
-		switch s[i] {
-		case '"':
-			return b.String(), s[i+1:], nil
-		case '\\':
-			if i+1 == len(s) {
-				return "", "", errors.New("a double-quoted scalar continued on the next line")
-			}
-			i++
-			switch s[i] {
-			case '\\', '"', '/', ' ':
-				b.WriteByte(s[i])
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			default:
-				return "", "", fmt.Errorf("the double-quoted escape \\%c", s[i])
-			}
+func tagCtlTFormatFlowSeq(items []*tagCtlTNode) string {
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		switch item.kind {
+		case 's', 'f':
+			parts = append(parts, item.text)
 		default:
-			b.WriteByte(s[i])
+			parts = append(parts, "<"+item.kindDesc()+">")
 		}
 	}
-	return "", "", errors.New("a double-quoted scalar continued on the next line")
-}
-
-// tagCtlTSplitKey splits "key: value" or "key:"; ok is false when content
-// is not a mapping entry. A complex key, an anchored or tagged key are outside
-// the subset.
-func tagCtlTSplitKey(content string, lineNo int) (key, rest string, ok bool, err error) {
-	if content == "" {
-		return "", "", false, nil
-	}
-	switch content[0] {
-	case '\'', '"':
-		k, tail, qerr := tagCtlTQuoted(content)
-		if qerr != nil || !strings.HasPrefix(tail, ":") || (len(tail) > 1 && tail[1] != ' ') {
-			return "", "", false, nil
-		}
-		return k, tail[1:], true, nil
-	case '?', '&', '!', '*':
-		if len(content) == 1 || content[1] == ' ' || content[0] != '?' {
-			return "", "", false, fmt.Errorf("%s YAML form at line %d: a complex, anchored or tagged key", tagCtlTUnsupported, lineNo)
-		}
-	case '{', '[', '|', '>', '#', '-', '%', '@', '`':
-		return "", "", false, nil
-	}
-	plain := content
-	if i := strings.Index(plain, " #"); i >= 0 {
-		plain = plain[:i]
-	}
-	for i := 0; i < len(plain); i++ {
-		if plain[i] == ':' && (i+1 == len(plain) || plain[i+1] == ' ') {
-			return strings.TrimRight(plain[:i], " "), content[i+1:], true, nil
-		}
-	}
-	return "", "", false, nil
+	return "[" + strings.Join(parts, ", ") + "]"
 }
 
 // tagCtlTWorkflowFile is the hosted workflow, relative to the module root.
@@ -1989,17 +1843,15 @@ func tagCtlTLoadWorkflow(src tagCtlTFS) (*tagCtlTWorkflow, error) {
 	if err != nil {
 		return nil, err
 	}
+	if root.kind != 'm' {
+		return nil, fmt.Errorf("line %d, column %d: expected workflow root mapping, got %s", root.line, root.col, root.kindDesc())
+	}
 	jobs, err := root.field("jobs")
 	if err != nil {
 		return nil, err
 	}
 	if jobs == nil || jobs.kind != 'm' {
 		return nil, errors.New("the workflow has no jobs mapping")
-	}
-	if len(jobs.dups) > 0 {
-		for key, line := range jobs.dups {
-			return nil, fmt.Errorf("invalid YAML at line %d: duplicate job %q", line, key)
-		}
 	}
 	return &tagCtlTWorkflow{root: root, jobs: jobs.keys}, nil
 }
@@ -2310,31 +2162,64 @@ func tagCtlTWalk(n *tagCtlTNode, visit func(*tagCtlTNode)) {
 	}
 }
 
+// tagCtlTAllowedActions lists the exact external action pins permitted in
+// the hosted workflow.
+var tagCtlTAllowedActions = map[string]bool{
+	"actions/checkout@v7":              true,
+	"actions/download-artifact@v8":     true,
+	"actions/setup-go@v7":              true,
+	"actions/setup-node@v7":            true,
+	"actions/upload-artifact@v7":       true,
+	"golangci/golangci-lint-action@v9": true,
+}
+
 // tagCtlTPolicy lists what breaks one workflow rule of the repository:
 // "runners" (every leg of every job on an allowed runner), "actions" (every
 // action of another repository, owner/repo[/path]@vN, at a major version
-// only; an action of this repository, ./path, has no version) or "sequences"
-// (block style). A docker:// reference is outside the action rule, and a node
-// the reader cannot inspect may hide a flow sequence: both fail the rule with
-// tagCtlTUnsupported and their line.
+// only; an action of this repository, ./path, has no version), "pinned-actions"
+// (external actions also match the allowed pin list), "sequences" (block
+// style), "collections" (no flow sequence and no non-empty flow mapping), or
+// "permissions" (empty workflow permissions and read-only job permissions).
 func tagCtlTPolicy(src tagCtlTFS, rule string) ([]string, error) {
 	w, err := tagCtlTLoadWorkflow(src)
 	if err != nil {
 		return nil, err
 	}
 	out := []string{}
-	if rule == "sequences" {
-		var opaque *tagCtlTNode
+	switch rule {
+	case "sequences":
+		tagCtlTWalk(w.root, func(n *tagCtlTNode) {
+			if n.kind == 'f' {
+				out = append(out, "a flow sequence "+n.text)
+			}
+		})
+		return out, nil
+	case "collections":
 		tagCtlTWalk(w.root, func(n *tagCtlTNode) {
 			switch {
 			case n.kind == 'f':
-				out = append(out, "a flow sequence "+n.text)
-			case n.kind == 'u' && opaque == nil:
-				opaque = n
+				out = append(out, fmt.Sprintf("flow sequence %s at line %d, column %d", n.text, n.line, n.col))
+			case n.kind == 'm' && n.flow && len(n.keys) > 0:
+				out = append(out, fmt.Sprintf("flow mapping at line %d, column %d", n.line, n.col))
 			}
 		})
-		if opaque != nil {
-			return nil, fmt.Errorf("%s YAML form at line %d: %s, which may hold a flow sequence", tagCtlTUnsupported, opaque.line, opaque.text)
+		return out, nil
+	case "permissions":
+		perms, err := w.root.field("permissions")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tagCtlTCheckPermissions("workflow", w.root, perms, true)...)
+		for _, name := range w.jobs {
+			job, err := w.job(name)
+			if err != nil {
+				return nil, err
+			}
+			jPerms, err := job.field("permissions")
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, tagCtlTCheckPermissions("job "+name, job, jPerms, false)...)
 		}
 		return out, nil
 	}
@@ -2357,7 +2242,7 @@ func tagCtlTPolicy(src tagCtlTFS, rule string) ([]string, error) {
 					}
 				}
 			}
-		case "actions":
+		case "actions", "pinned-actions":
 			refs := []*tagCtlTNode{}
 			if uses, err := job.field("uses"); err != nil {
 				return nil, err
@@ -2381,16 +2266,45 @@ func tagCtlTPolicy(src tagCtlTFS, rule string) ([]string, error) {
 					return nil, err
 				}
 				if strings.HasPrefix(value, "docker://") {
-					return nil, fmt.Errorf("%s action reference at line %d: %s", tagCtlTUnsupported, ref.line, value)
+					return nil, fmt.Errorf("%s action reference at line %d, column %d: %s", tagCtlTUnsupported, ref.line, ref.col, value)
 				}
-				if strings.HasPrefix(value, "./") || major.MatchString(value) {
+				if strings.HasPrefix(value, "./") {
 					continue
 				}
-				out = append(out, value+" is not pinned at a major version only")
+				if !major.MatchString(value) {
+					out = append(out, value+" is not pinned at a major version only")
+					continue
+				}
+				if rule == "pinned-actions" && !tagCtlTAllowedActions[value] {
+					out = append(out, fmt.Sprintf("%s at line %d, column %d is not in allowed actions", value, ref.line, ref.col))
+				}
 			}
 		}
 	}
 	return out, nil
+}
+
+// tagCtlTCheckPermissions validates workflow-level empty permissions or
+// job-level read-only permissions, recording violations with line and column.
+func tagCtlTCheckPermissions(scope string, owner, perms *tagCtlTNode, mustBeEmpty bool) []string {
+	if perms == nil {
+		return []string{fmt.Sprintf("%s at line %d, column %d is missing permissions", scope, owner.line, owner.col)}
+	}
+	if perms.kind != 'm' {
+		return []string{fmt.Sprintf("%s permissions at line %d, column %d: expected a mapping, got %s", scope, perms.line, perms.col, perms.kindDesc())}
+	}
+	var bad []string
+	for _, key := range perms.keys {
+		val := perms.vals[key]
+		text := val.kindDesc()
+		if val.kind == 's' {
+			text = val.text
+		}
+		if mustBeEmpty || key != "contents" || val.kind != 's' || val.text != "read" {
+			bad = append(bad, fmt.Sprintf("%s permissions at line %d, column %d grants %s=%s", scope, val.line, val.col, key, text))
+		}
+	}
+	return bad
 }
 
 // tagCtlTLintTags returns the build tags a golangci-lint action step passes
