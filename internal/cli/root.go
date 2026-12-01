@@ -119,13 +119,18 @@ func runProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Proc
 	if p.Cwd == nil {
 		p.Cwd = func() (string, error) { return "", errNoCwd }
 	}
+	var args []string
+	if len(argv) > 1 {
+		args = argv[1:]
+	}
+	if handled, status := runShadowGate(args, stdin, stdout, stderr, p); handled {
+		return status
+	}
 	lookup, home := p.Lookup, p.Home
 	name := commandName(argv)
 	root := newRoot(name, commands, p)
-	var args []string
 	var command string
-	if len(argv) > 1 {
-		args = argv[1:]
+	if len(args) > 0 {
 		command = args[0]
 	}
 	// The first token is the command even when it looks like a flag. Cobra's

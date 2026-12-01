@@ -63,11 +63,16 @@ type Options struct {
 	// StartupGeneration is the supervisor's startup ID. An empty ID omits supervisorGeneration
 	// from the health document, even when the worker supplied that member.
 	StartupGeneration string
+	// Shadow marks a shadow-mode supervisor relay, which emits proxyRecovery:false on /healthz.
+	Shadow bool
 }
 
 // New returns the handler that relays requests to the worker generations of o.Workers. It refuses options without a
 // worker source or without Wait, since neither has a default; a nil Lost drops the reports.
 func New(o Options) (http.Handler, error) {
+	if o.Shadow {
+		panic("not implemented")
+	}
 	if o.Workers == nil {
 		return nil, errors.New("relay: the options name no worker source")
 	}
