@@ -448,9 +448,7 @@ func (a RealAdapter) validateExecutableAndVector(req RealRequest) (exeRole RealR
 			return "", nil, fmt.Errorf("%w: invalid Node lifecycle entrypoint", ErrRealAdapterVector)
 		}
 		rest := args[1:]
-		if !slices.Equal(rest, []string{"start"}) &&
-			!slices.Equal(rest, []string{"stop"}) &&
-			!slices.Equal(rest, []string{"remote-control", "disable", "--confirm"}) {
+		if !isAdmittedNodeLifecycleVector(rest) {
 			return "", nil, fmt.Errorf("%w: unallowlisted Node lifecycle vector", ErrRealAdapterVector)
 		}
 		assetRoles = []RealRole{RealRoleOldCLI}
@@ -622,4 +620,16 @@ func (a RealAdapter) checkSuppression(req RealRequest) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func isAdmittedNodeLifecycleVector(rest []string) bool {
+	return slices.Equal(rest, []string{"start"}) ||
+		slices.Equal(rest, []string{"stop"}) ||
+		slices.Equal(rest, []string{"remote-control", "disable", "--confirm"}) ||
+		slices.Equal(rest, []string{"env", "--remove"}) ||
+		slices.Equal(rest, []string{"env", "--write-user"}) ||
+		slices.Equal(rest, []string{"env", "--remove", "--write-user"}) ||
+		slices.Equal(rest, []string{"env", "--write-project"}) ||
+		slices.Equal(rest, []string{"env", "--remove", "--write-project"}) ||
+		slices.Equal(rest, []string{"env", "--write-user", "--reconcile"})
 }
