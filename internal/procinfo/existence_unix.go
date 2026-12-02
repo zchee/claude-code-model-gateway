@@ -22,4 +22,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func nativeExistence(_ context.Context, pid int) error { return unix.Kill(pid, 0) }
+func nativeExistence(ctx context.Context, pid int) error {
+	if err := unix.Kill(pid, 0); err != nil {
+		return err
+	}
+	zombie, err := nativeZombie(ctx, pid)
+	if err != nil {
+		return unix.Kill(pid, 0)
+	}
+	if zombie {
+		return unix.ESRCH
+	}
+	return nil
+}

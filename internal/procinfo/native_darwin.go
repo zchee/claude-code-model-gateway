@@ -150,6 +150,17 @@ func nativeTable(ctx context.Context) ([]Identity, error) {
 	return rows, nil
 }
 
+func nativeZombie(ctx context.Context, pid int) (bool, error) {
+	info, err := kernelRecord(ctx, pid)
+	if err != nil {
+		return false, err
+	}
+	if int(info.Proc.P_pid) != pid {
+		return false, ErrUnknown
+	}
+	return info.Proc.P_stat == 5, nil // SZOMB, sys/proc.h.
+}
+
 func nativeBirth(ctx context.Context, pid int) (time.Time, error) {
 	info, err := kernelRecord(ctx, pid)
 	if err != nil {

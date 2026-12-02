@@ -165,6 +165,26 @@ func nativeStartToken(ctx context.Context, pid int) (StartToken, error) {
 	return linuxStartToken(bootID, start), nil
 }
 
+func nativeZombie(ctx context.Context, pid int) (bool, error) {
+	stat, err := os.ReadFile(filepath.Join(procRoot(ctx), strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false, err
+	}
+	rest, ok := strings.CutPrefix(string(stat), strconv.Itoa(pid)+" (")
+	if !ok {
+		return false, ErrUnknown
+	}
+	_, fields, ok := strings.CutLast(rest, ") ")
+	if !ok {
+		return false, ErrUnknown
+	}
+	cols := strings.Fields(fields)
+	if len(cols) == 0 {
+		return false, ErrUnknown
+	}
+	return cols[0] == "Z" || cols[0] == "X" || cols[0] == "x", nil
+}
+
 func nativeBirth(ctx context.Context, pid int) (time.Time, error) {
 	root := procRoot(ctx)
 	clock, err := readClock(root)

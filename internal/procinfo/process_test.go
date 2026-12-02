@@ -118,6 +118,32 @@ func TestProcessAlive(t *testing.T) {
 			}
 		})
 	}
+	t.Run("zombie", func(t *testing.T) {
+		zombieCmd := exec.CommandContext(t.Context(), "/bin/cat")
+		zombieCmd.Stdin = strings.NewReader("")
+		if err := zombieCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = zombieCmd.Wait() })
+		pid := zombieCmd.Process.Pid
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if z, err := nativeZombie(t.Context(), pid); err == nil && z {
+				break
+			}
+			if time.Until(deadline) <= 0 {
+				t.Fatalf("child pid %d did not reach zombie state before deadline", pid)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		alive, err := (Probe{}).Alive(t.Context(), pid)
+		if err != nil || alive {
+			t.Errorf("Alive(%d) for unreaped zombie = %t, %v; want false, nil", pid, alive, err)
+		}
+		if _, err := (Probe{}).Identity(t.Context(), pid); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrUnknown) {
+			t.Errorf("Identity(%d) for unreaped zombie = %v; want os.ErrNotExist (not ErrUnknown)", pid, err)
+		}
+	})
 }
 
 func TestLocalListener(t *testing.T) {

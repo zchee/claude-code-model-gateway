@@ -34,6 +34,7 @@ import (
 
 	"github.com/zchee/claude-code-model-gateway/internal/cli"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-code-model-gateway/internal/migrate"
 )
 
 type hookMigrateTWorld struct {
@@ -549,8 +550,19 @@ func TestMigrateCLI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(eventsRaw), `"committed"`) {
-			t.Errorf("journal missing committed event:\n%s", string(eventsRaw))
+		manifestRaw, err := os.ReadFile(filepath.Join(filepath.Dir(journalMatches[0]), "manifest.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		journalState, err := migrate.InspectJournal(manifestRaw, eventsRaw)
+		if err != nil {
+			t.Fatalf("InspectJournal: %v\nevents:\n%s", err, string(eventsRaw))
+		}
+		if journalState.Torn || journalState.Phase != "committed" || journalState.EndState != "keep-stopped" {
+			t.Errorf("journal state = %+v, want committed keep-stopped without torn tail:\n%s", journalState, string(eventsRaw))
+		}
+		if !strings.Contains(string(eventsRaw), `"action":"done","op":"commit"`) {
+			t.Errorf("journal missing done commit event:\n%s", string(eventsRaw))
 		}
 
 		rbCode, rbStdout, rbStderr := w.run("model-gateway", "migrate", "--rollback")
