@@ -241,15 +241,20 @@ Keep the two recovery paths apart:
 
 `login` is the ChatGPT sign-in for Codex; it runs the installed proxy's Codex sign-in. Other providers differ:
 
-- **Interactive proxy sign-in** (for example `kimi`, `cursor` or `grok`): run the proxy binary that `setup`
-  installed, naming the provider, for example:
+- **Interactive proxy sign-in** (for example `google-ai`, `kimi`, `cursor`, `muse` or `grok`): run the proxy binary
+  that `setup` installed, naming the provider, for example:
 
   ```sh
+  "$HOME/.claude/model-gateway/bin/claude-code-proxy" google-ai auth login
   "$HOME/.claude/model-gateway/bin/claude-code-proxy" kimi auth login
   ```
 
   If `MODEL_GATEWAY_STATE_DIR` is set, the proxy lives in the `bin` directory under that state directory
-  instead; the stable binary and the Claude settings do not move.
+  instead; the stable binary and the Claude settings do not move. For `google-ai` (`Google AI Ultra plan`),
+  `google-ai auth status` exits `2` (`config-invalid`) when a stored sign-in was issued to another OAuth client
+  than the one in use or comes from an older proxy version without DPoP binding, or when `googleAi` in
+  `config.json` or `CCP_GOOGLE_AI_CLIENT_ID`, `CCP_GOOGLE_AI_CLIENT_SECRET`, `CCP_GOOGLE_AI_BASE_URL` or
+  `CCP_GOOGLE_AI_USER_AGENT` is invalid; sign in again with `google-ai auth login` or fix those settings.
 - **OpenCode Go** has no sign-in: it needs an API key from `CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY` or
   `opencode.apiKey` in the proxy's `config.json`.
 - **Vertex AI** has no proxy sign-in: it needs Google credentials and a Google Cloud project, set in the
@@ -369,8 +374,26 @@ Clearing: this removes the Codex compaction maximum set above:
 - **Codex**, through the ChatGPT subscription that `login` signs in.
 - **Grok**, through the gateway's own Grok backend, which uses the Grok CLI's sign-in, and through any Grok rows
   the proxy lists.
-- **Providers the installed proxy lists**, for example Kimi, Cursor, OpenCode Go, Vertex AI, a local
-  llama-server and LM Studio. Muse rows exist only if the installed proxy actually lists them.
+- **Providers the installed proxy lists**, for example Google AI Ultra plan (`google-ai`), Kimi, Cursor, Muse,
+  OpenCode Go, Vertex AI, a local llama-server and LM Studio. Muse rows exist only if the installed proxy
+  actually lists them.
+- **Google AI Ultra plan** (`google-ai`, labeled `Google AI Ultra plan`): serves five `google-ai/*` rows, each
+  advertised with a `[1m]` picker alias (for example `claude-google-ai/gemini-4-carbon[1m]`) and guarded by the
+  `synthetic-413` compaction sentry. `google-ai/gemini-4-hydrogen`, `google-ai/gemini-4-carbon` and
+  `google-ai/gemini-pro-orchestrator-carbon` have a `1,048,576` backend window (`1,000,000` advertised);
+  `google-ai/gemini-4-neon` and `google-ai/gemini-pro-orchestrator-neon` have a `512,000` backend and advertised
+  window (the picker spelling still carries `[1m]`). Sign in with
+  `"$HOME/.claude/model-gateway/bin/claude-code-proxy" google-ai auth login`; `google-ai auth status` exits `2`
+  (`config-invalid`) when the stored sign-in cannot be used (different OAuth client or older proxy without DPoP)
+  or when `googleAi` / `CCP_GOOGLE_AI_*` settings are invalid.
+- **Gemini 4 `-fast` Priority PayGo and `-ultrafast` tiers**:
+  - `claude-gemini-4-*-fast[1m]` and `claude-vertex/gemini-4-*-fast[1m]` (for `argon`, `carbon`, `hydrogen` and
+    `neon`) keep their base row's `1,048,576` (`1M`) backend window (`1,000,000` advertised) and share
+    `synthetic-413` compaction sentry state with their matching base model within the same spelling (bare
+    `gemini-4-*` shares with `gemini-4-*-fast`; `vertex/gemini-4-*` shares with `vertex/gemini-4-*-fast`). Select
+    the `-fast` model id directly; `service_tier` does not select `-fast`.
+  - `gpt-6.2-astra-ultrafast` and `gpt-6.2-sol-ultrafast` strip `-ultrafast` to unmeasured base ids
+    (`gpt-6.2-astra` and `gpt-6.2-sol`), so they resolve to the unmeasured `920,000` (`920k`) Codex default.
 - **Anthropic** models pass through to api.anthropic.com.
 
 Which rows exist depends on what the installed proxy's live `/v1/models` lists and on the gateway's routing
@@ -450,6 +473,9 @@ reboots, and for `ensure` and the readiness gate) until `start`:
   `first_turn` (shrink the first prompt or use a larger-window model), `continuation` (compact and retry),
   `compaction` (the summary request itself is too big) or `UNVERIFIED`; `refused_by` is `gateway_sentry` or
   `upstream`.
+- Upstream Gemini HTTP 400 errors matching
+  `"The input token count (N) exceeds the maximum number of tokens allowed (M)"` are normalized into the same
+  HTTP 413 `request_too_large` token overflow response with `N` as the upstream token count and `M` as the limit.
 - An upload above 64 MiB is a different 413: it is refused at once with an empty body, before any model sees it.
 - Codex turn with no output: claude-code-proxy answers a Codex turn that completed with no text, tool
   call, or thinking as a 503 "Codex completed without producing output". The shim answers it as an empty `end_turn`

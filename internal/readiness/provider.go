@@ -89,7 +89,7 @@ func ProviderAuthState(ctx context.Context, provider string, opts ProviderAuthOp
 		return "ready"
 	case code == 1:
 		return "auth-missing"
-	case provider == "vertex" && code == 2:
+	case (provider == "vertex" || provider == "google-ai") && code == 2:
 		return "config-invalid"
 	default:
 		return "auth-unknown"
@@ -239,6 +239,8 @@ func credentialCheck(provider string) string {
 		return "LM Studio server reachability"
 	case "vertex":
 		return "Google credentials and Vertex settings"
+	case "google-ai":
+		return "a stored sign-in for the OAuth client in use"
 	}
 	return "authentication"
 }
@@ -319,7 +321,14 @@ func (o ProviderMessageOptions) proxyReason(state, provider, label string) strin
 	case "auth-unknown":
 		return "claude-code-proxy could not report " + label + " sign-in status."
 	case "config-invalid":
-		return "claude-code-proxy reports a missing or invalid " + label + " setting, most often an unset Google Cloud project: set vertex.project in " + o.configFile() + ", or CCP_VERTEX_PROJECT or GOOGLE_CLOUD_PROJECT where the gateway starts. Run `\"" + o.ProxyBinary + "\" " + provider + " auth status` to see which setting."
+		switch provider {
+		case "vertex":
+			return "claude-code-proxy reports a missing or invalid " + label + " setting, most often an unset Google Cloud project: set vertex.project in " + o.configFile() + ", or CCP_VERTEX_PROJECT or GOOGLE_CLOUD_PROJECT where the gateway starts. Run `\"" + o.ProxyBinary + "\" vertex auth status` to see which setting."
+		case "google-ai":
+			return "claude-code-proxy reports a stored " + label + " sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" google-ai auth status` to see which: sign in again with `\"" + o.ProxyBinary + "\" google-ai auth login`, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of " + o.configFile() + "."
+		default:
+			return "claude-code-proxy reports a missing or invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" " + provider + " auth status` to see which setting."
+		}
 	}
 	return ""
 }
