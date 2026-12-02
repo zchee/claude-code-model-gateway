@@ -1261,10 +1261,14 @@ func seedInitialSlotState(t *testing.T, s *rehSlot, caseName string) {
 
 func writeSettingsWithURL(t *testing.T, path, baseURL string, includeDisable bool) {
 	t.Helper()
+	envMap := map[string]any{
+		"ANTHROPIC_BASE_URL": baseURL,
+	}
+	for _, e := range (pins.Inputs{}).PinEnv() {
+		envMap[e.Key] = e.Value
+	}
 	doc := map[string]any{
-		"env": map[string]any{
-			"ANTHROPIC_BASE_URL": baseURL,
-		},
+		"env": envMap,
 	}
 	if includeDisable {
 		doc["enabledPlugins"] = map[string]any{
@@ -1619,7 +1623,7 @@ func (s *rehSlot) recordFileChanges(collector *rehEvidenceCollector, seq uint64,
 		b := before[role]
 		a := after[role]
 		result := classifyFileResult(b, a)
-		if slices.Contains(preservedRoles, role) && b != a && b.Kind != "absent" && a.Kind != "absent" {
+		if slices.Contains(preservedRoles, role) && !rehImageEqual(b, a) && b.Kind != "absent" && a.Kind != "absent" {
 			result = "preserved"
 		}
 		collector.files = append(collector.files, rehFileRow{
@@ -1636,9 +1640,23 @@ func (s *rehSlot) recordFileChanges(collector *rehEvidenceCollector, seq uint64,
 	}
 }
 
+func rehStringPtrEqual(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func rehImageEqual(a, b rehImage) bool {
+	return a.Kind == b.Kind &&
+		a.Mode == b.Mode &&
+		rehStringPtrEqual(a.SHA256, b.SHA256) &&
+		rehStringPtrEqual(a.Link, b.Link)
+}
+
 func classifyFileResult(before, after rehImage) string {
 	switch {
-	case before == after:
+	case rehImageEqual(before, after):
 		return "unchanged"
 	case before.Kind == "absent" && after.Kind != "absent":
 		return "created"
@@ -2120,7 +2138,7 @@ func (s *rehSlot) runGoMigrateStep(
 	after := s.snapshotImages(t, roles)
 	if immutable {
 		for _, r := range immutableCheckRoles {
-			if before[r] != after[r] {
+			if !rehImageEqual(before[r], after[r]) {
 				t.Fatalf("%s modified immutable role %q", step, r)
 			}
 		}
