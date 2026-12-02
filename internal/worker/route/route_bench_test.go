@@ -17,6 +17,8 @@ package route_test
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -84,14 +86,41 @@ func TestClassifyWireMatchesClassify(t *testing.T) {
 				if err != nil {
 					t.Fatalf("DecodeWire failed when hasWire=true: %v", err)
 				}
-				if diff := gocmp.Diff(wantWire, wire); diff != "" {
-					t.Errorf("returned WireValue (-DecodeWire +ClassifyWire):\n%s", diff)
+				if !wireEqual(wantWire, wire) {
+					t.Errorf("returned WireValue differs from DecodeWire (want kind=%q, got kind=%q)", wantWire.Kind, wire.Kind)
 				}
 			} else if wire.Kind != 0 {
 				t.Errorf("wire.Kind = %q when hasWire=false, want 0", wire.Kind)
 			}
 		})
 	}
+}
+
+func wireEqual(a, b jsonx.WireValue) bool {
+	type pair struct{ a, b jsonx.WireValue }
+	stack := []pair{{a, b}}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		x, y := cur.a, cur.b
+		if x.Kind != y.Kind ||
+			!slices.Equal(x.Text, y.Text) ||
+			math.Float64bits(x.Number) != math.Float64bits(y.Number) ||
+			len(x.Elements) != len(y.Elements) ||
+			len(x.Members) != len(y.Members) {
+			return false
+		}
+		for i := range x.Elements {
+			stack = append(stack, pair{x.Elements[i], y.Elements[i]})
+		}
+		for i := range x.Members {
+			if !slices.Equal(x.Members[i].Name, y.Members[i].Name) {
+				return false
+			}
+			stack = append(stack, pair{x.Members[i].Value, y.Members[i].Value})
+		}
+	}
+	return true
 }
 
 func build1MiBRouteBody(b *testing.B) []byte {
