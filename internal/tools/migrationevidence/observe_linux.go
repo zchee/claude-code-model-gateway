@@ -1799,34 +1799,136 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 		}
 	}
 	if err := cmd.Run(); err != nil {
-		source := observationSource{
-			root:         obsFile,
-			revision:     o.cfg.revision,
-			runID:        o.orig.RunID,
-			attempt:      o.orig.Attempt,
-			stageDev:     o.orig.StageDev,
-			stageIno:     o.orig.StageIno,
-			recipeDigest: o.orig.Recipe,
-			observerUID:  o.cfg.serviceUID,
+		oracle := privateOracle{
+			ExpectedServiceUID:   payload.ExpectedServiceUID,
+			ExpectedRunner:       payload.ExpectedRunner,
+			ExpectedOS:           payload.ExpectedOS,
+			ExpectedGo:           payload.ExpectedGo,
+			ExpectedNode:         payload.ExpectedNode,
+			ExpectedAjv:          payload.ExpectedAjv,
+			ExpectedSourceCommit: payload.ExpectedSourceCommit,
+			ExpectedSourceTree:   payload.ExpectedSourceTree,
+			ExpectedPluginTree:   payload.ExpectedPluginTree,
+			ExpectedPackage:      payload.ExpectedPackage,
+			ExpectedUnit:         payload.ExpectedUnit,
+			ExpectedFilterDigest: payload.ExpectedFilterDigest,
+			MinProjectionRows:    payload.MinProjectionRows,
 		}
-		loaded, lerr := loadPrivateObservation(source, o.cfg.revision)
-		if lerr != nil {
-			return fmt.Errorf("verify (%w): load observation: %v", err, lerr) //nolint:errorlint // Preserve cmd.Run error via %w while formatting diagnostic detail.
-		}
-		if _, serr := indexPrivateSlots(loaded.slots); serr != nil {
-			return fmt.Errorf("verify (%w): index slots: %v", err, serr) //nolint:errorlint // Preserve cmd.Run error via %w while formatting diagnostic detail.
-		}
-		var obsSt, stageSt unix.Stat_t
-		_ = unix.Fstat(int(obsFile.Fd()), &obsSt)
-		if sfd, serr := openDirectory(o.cfg.stageDir); serr == nil {
-			_ = unix.Fstat(sfd, &stageSt)
-			_ = unix.Close(sfd)
-		}
-		return fmt.Errorf("verify (%w): obsUid=%d obsMode=%#o serviceUid=%d stage=%d:%d (want %d:%d)",
-			err, obsSt.Uid, uint32(obsSt.Mode)&0o7777, o.cfg.serviceUID,
-			uint64(stageSt.Dev), stageSt.Ino, o.orig.StageDev, o.orig.StageIno)
+		return fmt.Errorf("verify (%w): %s", err, diagnoseVerifyFailure(obsFile, o.cfg, o.orig, oracle))
 	}
 	return nil
+}
+
+func diagnoseVerifyFailure(obsFile *os.File, cfg observeConfig, orig privateOriginal, oracle privateOracle) string {
+	source := observationSource{
+		root:         obsFile,
+		revision:     cfg.revision,
+		runID:        orig.RunID,
+		attempt:      orig.Attempt,
+		stageDev:     orig.StageDev,
+		stageIno:     orig.StageIno,
+		recipeDigest: orig.Recipe,
+		observerUID:  cfg.serviceUID,
+	}
+	loaded, err := loadPrivateObservation(source, cfg.revision)
+	if err != nil {
+		return fmt.Sprintf("load observation: %v", err)
+	}
+	slotIndex, err := indexPrivateSlots(loaded.slots)
+	if err != nil {
+		return fmt.Sprintf("index slots: %v", err)
+	}
+	ev, goTestDigest, err := readCandidatesForObserver(cfg.evidenceDir, cfg.revision, cfg.serviceUID)
+	if err != nil {
+		return fmt.Sprintf("read candidates: %v", err)
+	}
+	if err := checkPrivateRunnerMetadata(loaded.original, ev.runner[0], oracle); err != nil {
+		return fmt.Sprintf("runner metadata: %v", err)
+	}
+	caseIndex := indexCandidateCases(ev.cases)
+	if err := checkPrivateCommands(loaded.original, loaded.operations, slotIndex, caseIndex); err != nil {
+		return fmt.Sprintf("commands: %v", err)
+	}
+	if err := checkPrivateFiles(loaded.original, loaded.images, slotIndex, caseIndex); err != nil {
+		return fmt.Sprintf("files: %v", err)
+	}
+	if err := checkPrivateHooks(loaded.original, loaded.hooks, ev.hooks, slotIndex); err != nil {
+		return fmt.Sprintf("hooks: %v", err)
+	}
+	if err := checkPrivateLifecycle(loaded.original, loaded.effects, loaded.states, loaded.blobs, slotIndex, caseIndex); err != nil {
+		return fmt.Sprintf("lifecycle: %v", err)
+	}
+	if err := checkPrivateContainmentAndProjection(loaded, ev, oracle, goTestDigest); err != nil {
+		return fmt.Sprintf("containment/projection: %v", err)
+	}
+	var obsSt, stageSt unix.Stat_t
+	_ = unix.Fstat(int(obsFile.Fd()), &obsSt)
+	if sfd, serr := openDirectory(cfg.stageDir); serr == nil {
+		_ = unix.Fstat(sfd, &stageSt)
+		_ = unix.Close(sfd)
+	}
+	return fmt.Sprintf("all checks passed (obsUid=%d obsMode=%#o serviceUid=%d stage=%d:%d want %d:%d)",
+		obsSt.Uid, uint32(obsSt.Mode)&0o7777, cfg.serviceUID,
+		uint64(stageSt.Dev), stageSt.Ino, orig.StageDev, orig.StageIno)
+}
+
+func readCandidatesForObserver(evidenceDir, revision string, serviceUID uint32) (*evidence, string, error) {
+	if !cleanAbsolute(evidenceDir) || !isGitID(revision) {
+		return nil, "", errors.New("invalid evidence path or revision")
+	}
+	evfd, err := openDirectory(evidenceDir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = unix.Close(evfd) }()
+
+	var dirSt unix.Stat_t
+	if err := unix.Fstat(evfd, &dirSt); err != nil {
+		return nil, "", fmt.Errorf("stat evidence dir: %w", err)
+	}
+	if uint32(dirSt.Mode)&unix.S_IFMT != unix.S_IFDIR || dirSt.Uid != serviceUID || uint32(dirSt.Mode)&0o7777 != 0o700 {
+		return nil, "", fmt.Errorf("evidence dir custody mismatch (uid=%d want %d mode=%#o)", dirSt.Uid, serviceUID, uint32(dirSt.Mode)&0o7777)
+	}
+	if err := listExactDirNames(evfd, candidateFiles[:], privateStatusName); err != nil {
+		return nil, "", fmt.Errorf("list candidates: %w", err)
+	}
+
+	ev := &evidence{}
+	goTestHash := sha256.New()
+	for _, name := range candidateFiles {
+		if err := readCandidateForObserver(evfd, name, serviceUID, func(n string, line int, data []byte) error {
+			if n == goTestFile {
+				_, _ = goTestHash.Write(data)
+				_, _ = goTestHash.Write([]byte{'\n'})
+			}
+			return ev.add(n, line, data)
+		}); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := ev.check(revision); err != nil {
+		return nil, "", fmt.Errorf("check candidates: %w", err)
+	}
+	return ev, hex.EncodeToString(goTestHash.Sum(nil)), nil
+}
+
+func readCandidateForObserver(dirfd int, name string, serviceUID uint32, add func(name string, line int, data []byte) error) error {
+	fd, st, err := openRegularAt(dirfd, name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	mode := uint32(st.Mode)
+	switch {
+	case st.Uid != serviceUID:
+		return fmt.Errorf("%s uid=%d want %d", name, st.Uid, serviceUID)
+	case uint64(st.Nlink) != 1:
+		return fmt.Errorf("%s nlink=%d want 1", name, st.Nlink)
+	case mode&0o7777 != 0o600:
+		return fmt.Errorf("%s mode=%#o want 0600", name, mode&0o7777)
+	}
+	return readLines(fd, name, st.Size, add)
 }
 
 func writeJSONLine(w io.Writer, v any) error {

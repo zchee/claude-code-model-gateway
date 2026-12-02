@@ -603,3 +603,24 @@ func TestObserverStreamsLoadableByPrivateVerifier(t *testing.T) {
 		}
 	})
 }
+
+func TestReadCandidatesForObserver(t *testing.T) {
+	fx := rehEvTNewFixture(t, rehEvTSpecimen(t))
+	uid := uint32(os.Geteuid())
+
+	t.Run("success: reads valid synthetic candidate set", func(t *testing.T) {
+		ev, digest, err := readCandidatesForObserver(fx.evidence, rehEvTRevision, uid)
+		if err != nil {
+			t.Fatalf("readCandidatesForObserver failed: %v", err)
+		}
+		if len(ev.runner) != 1 || len(ev.cases) == 0 || !isDigest(digest) {
+			t.Fatalf("unexpected parsed candidate set: runner=%d cases=%d digest=%q", len(ev.runner), len(ev.cases), digest)
+		}
+	})
+
+	t.Run("error: reports UID mismatch on candidate directory", func(t *testing.T) {
+		if _, _, err := readCandidatesForObserver(fx.evidence, rehEvTRevision, uid+1); err == nil {
+			t.Fatal("expected custody mismatch error for mismatched UID")
+		}
+	})
+}
