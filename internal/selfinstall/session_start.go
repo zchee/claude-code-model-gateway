@@ -16,9 +16,13 @@ package selfinstall
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 )
+
+const breadcrumbFutureReason = "future-schema"
 
 // SessionStartResult describes the breadcrumb outcome of one SessionStart publication pass.
 type SessionStartResult struct {
@@ -30,5 +34,36 @@ type SessionStartResult struct {
 // PublishSessionStart publishes the command and updater launchers and, when a plugin root and manifest are supplied,
 // atomically writes or preserves the toolshed registry breadcrumb while the home publication lock is held.
 func PublishSessionStart(ctx context.Context, resolver paths.Resolver, p Publication) (SessionStartResult, error) {
-	panic("unimplemented: PublishSessionStart")
+	lock, gatewayHome, err := validatePublicationLock(ctx, resolver, p)
+	if err != nil {
+		return SessionStartResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return SessionStartResult{}, err
+	}
+	cmdTarget := filepath.Join(gatewayHome, commandLauncherName)
+	updTarget := filepath.Join(gatewayHome, updateLauncherName)
+	images, err := PublisherFiles(p)
+	if err != nil {
+		return SessionStartResult{}, publishFailure(cmdTarget, err)
+	}
+	if len(images) < 2 || images[0].Path != cmdTarget || images[1].Path != updTarget {
+		return SessionStartResult{}, publishFailure(cmdTarget, errors.New("unexpected launcher images"))
+	}
+	if err := publishImagesAt(lock, gatewayHome, images[:2]); err != nil {
+		return SessionStartResult{}, err
+	}
+	if len(images) < 3 {
+		return SessionStartResult{}, nil
+	}
+	breadcrumb := images[2]
+	written, reason, err := publishBreadcrumbAt(lock, breadcrumb)
+	if err != nil {
+		return SessionStartResult{}, err
+	}
+	return SessionStartResult{
+		BreadcrumbPath:    breadcrumb.Path,
+		BreadcrumbWritten: written,
+		BreadcrumbReason:  reason,
+	}, nil
 }

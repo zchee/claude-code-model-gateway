@@ -160,49 +160,56 @@ func revalidateHomeLock(lock *homeLock, home, gatewayHome string) bool {
 	return checkOwned(&diskSt, home, "home directory", unix.S_IFDIR) == nil
 }
 
-// publishCommandAt verifies or atomically writes the command launcher at target and syncs its parent directory
-// while the home publication lock remains held.
-func publishCommandAt(lock *homeLock, target string, data []byte, mode fs.FileMode) error {
-	gatewayHome := filepath.Dir(target)
-	base := filepath.Base(target)
-
+// publishImagesAt verifies or atomically writes each launcher image inside gatewayHome and syncs gatewayHome once
+// when any file is written, while the home publication lock remains held.
+func publishImagesAt(lock *homeLock, gatewayHome string, images []Image) error {
+	if len(images) == 0 {
+		return nil
+	}
 	dir, err := atomicfile.OpenDirCreate(gatewayHome, 0o700)
 	if err != nil {
 		if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
 			return errPublicationLockNotHeld
 		}
-		return publishFailure(target, err)
+		return publishFailure(images[0].Path, err)
 	}
 	defer func() { _ = dir.Close() }()
 
 	dirInfo, err := dir.Stat()
 	if err != nil {
-		return publishFailure(target, err)
+		return publishFailure(images[0].Path, err)
 	}
 	dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
 	if !ok || !dirInfo.IsDir() || dirStat.Uid != uint32(os.Geteuid()) || dirStat.Mode&0o022 != 0 {
-		return publishFailure(target, fs.ErrPermission)
+		return publishFailure(images[0].Path, fs.ErrPermission)
 	}
 
-	unchanged, err := commandLauncherMatches(dir, target, base, data, mode)
-	if err != nil {
-		return publishFailure(target, err)
-	}
-	if unchanged {
-		if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
-			return errPublicationLockNotHeld
+	var pending []Image
+	for _, img := range images {
+		if filepath.Dir(img.Path) != gatewayHome {
+			return publishFailure(img.Path, errors.New("unexpected launcher directory"))
 		}
-		return nil
+		unchanged, err := commandLauncherMatches(dir, img.Path, filepath.Base(img.Path), img.Data, img.Mode)
+		if err != nil {
+			return publishFailure(img.Path, err)
+		}
+		if !unchanged {
+			pending = append(pending, img)
+		}
 	}
-
 	if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
 		return errPublicationLockNotHeld
 	}
-	if err := dir.WriteFile(base, data, mode); err != nil {
-		return publishFailure(target, err)
+	if len(pending) == 0 {
+		return nil
+	}
+	for _, img := range pending {
+		if err := dir.WriteFile(filepath.Base(img.Path), img.Data, img.Mode); err != nil {
+			return publishFailure(img.Path, err)
+		}
 	}
 	if err := syncDirectory(gatewayHome, dirInfo); err != nil {
-		return publishFailure(target, err)
+		return publishFailure(pending[len(pending)-1].Path, err)
 	}
 	return nil
 }

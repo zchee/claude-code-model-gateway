@@ -42,7 +42,11 @@ func releaseHomeLock(*homeLock) {}
 // revalidateHomeLock always reports false on non-Unix platforms.
 func revalidateHomeLock(*homeLock, string, string) bool { return false }
 
-// publishCommandAt returns errors.ErrUnsupported on non-Unix platforms.
-func publishCommandAt(_ *homeLock, target string, _ []byte, _ fs.FileMode) error {
+// publishImagesAt returns errors.ErrUnsupported on non-Unix platforms.
+func publishImagesAt(_ *homeLock, gatewayHome string, images []Image) error {
+	target := gatewayHome
+	if len(images) > 0 {
+		target = images[0].Path
+	}
 	return publishFailure(target, errors.ErrUnsupported)
 }

@@ -52,9 +52,17 @@ const (
 	diagPublishPrefix = "cannot publish model-gateway command launcher at "
 )
 
+type legacyInstallationError struct{}
+
+func (legacyInstallationError) Error() string {
+	return "model-gateway: legacy installation detected; run migrate"
+}
+
+func (legacyInstallationError) Unwrap() error { return migrate.ErrLegacy }
+
 var (
-	errLegacyInstallation     = errors.New("model-gateway: legacy installation detected; run migrate")
-	errPublicationLockNotHeld = errors.New("model-gateway publication lock is not held")
+	errLegacyInstallation     error = legacyInstallationError{}
+	errPublicationLockNotHeld       = errors.New("model-gateway publication lock is not held")
 )
 
 type homeLockKey struct{}
@@ -148,25 +156,34 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	return operation(context.WithValue(ctx, homeLockKey{}, lock))
 }
 
-// PublishCommand publishes only the shared renderer's command image while the matching home lock is held.
-func PublishCommand(ctx context.Context, resolver paths.Resolver, p Publication) error {
+// validatePublicationLock confirms ctx holds an active home publication lock for the resolved home and gateway home.
+func validatePublicationLock(ctx context.Context, resolver paths.Resolver, p Publication) (*homeLock, string, error) {
 	lock, ok := ctx.Value(homeLockKey{}).(*homeLock)
 	if !ok || lock == nil {
-		return errPublicationLockNotHeld
+		return nil, "", errPublicationLockNotHeld
 	}
 	home, err := resolver.HomeDir()
 	if err != nil {
-		return errPublicationLockNotHeld
+		return nil, "", errPublicationLockNotHeld
 	}
 	gatewayHome, err := resolver.GatewayHome()
 	if err != nil {
-		return errPublicationLockNotHeld
+		return nil, "", errPublicationLockNotHeld
 	}
 	if p.Home != home || gatewayHome != filepath.Join(home, ".claude", "model-gateway") {
-		return errPublicationLockNotHeld
+		return nil, "", errPublicationLockNotHeld
 	}
 	if !revalidateHomeLock(lock, home, gatewayHome) {
-		return errPublicationLockNotHeld
+		return nil, "", errPublicationLockNotHeld
+	}
+	return lock, gatewayHome, nil
+}
+
+// PublishCommand publishes only the shared renderer's command image while the matching home lock is held.
+func PublishCommand(ctx context.Context, resolver paths.Resolver, p Publication) error {
+	lock, gatewayHome, err := validatePublicationLock(ctx, resolver, p)
+	if err != nil {
+		return err
 	}
 	target := filepath.Join(gatewayHome, commandLauncherName)
 	images, err := PublisherFiles(p)
@@ -176,7 +193,7 @@ func PublishCommand(ctx context.Context, resolver paths.Resolver, p Publication)
 	if len(images) == 0 || images[0].Path != target {
 		return publishFailure(target, errors.New("unexpected command launcher image"))
 	}
-	return publishCommandAt(lock, target, images[0].Data, images[0].Mode)
+	return publishImagesAt(lock, gatewayHome, images[:1])
 }
 
 // detectLegacyInstallation inspects every configured plugin registry and both launcher paths at gatewayHome after
