@@ -824,12 +824,12 @@ func loadRehearsalStageAssets(t *testing.T) *rehStageAssets {
 		t.Fatal("REHEARSAL_NODE is required")
 	}
 	goSrc := filepath.Join(stageRoot, "claude-code-model-gateway")
-	legacyRoot := filepath.Join(stageRoot, "legacy")
 
 	pinnedDir := filepath.Join(stageRoot, "pinned")
 	shPath := filepath.Join(pinnedDir, "bin", "sh")
 	nodePath := filepath.Join(pinnedDir, "bin", "node")
 	goCLIPath := filepath.Join(pinnedDir, "bin", "model-gateway")
+	legacyRoot := filepath.Join(pinnedDir, "model-gateway", "0.56.3")
 	newPluginRoot := filepath.Join(pinnedDir, "new-plugin")
 
 	psSrc, err := exec.LookPath("ps")
@@ -846,6 +846,7 @@ func loadRehearsalStageAssets(t *testing.T) *rehStageAssets {
 	rehCopyFile(t, goSrc, goCLIPath, 0o755)
 	rehCopyFile(t, psSrc, filepath.Join(pinnedDir, "bin", "ps"), 0o755)
 	rehCopyFile(t, lsofSrc, filepath.Join(pinnedDir, "bin", "lsof"), 0o755)
+	rehCopyTree(t, filepath.Join(stageRoot, "legacy"), legacyRoot)
 
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -1075,6 +1076,7 @@ process.exit(0);
 case "$1" in
   --version) printf '%%s\n' %s; exit 0 ;;
 esac
+while IFS= read -r line || [ -n "$line" ]; do :; done
 if [ -n "$ANTHROPIC_BASE_URL" ]; then
   printf '%%s\n' %s
 else
@@ -2627,6 +2629,9 @@ func rehCopyTree(t *testing.T, src, dst string) {
 			}
 			_ = os.Remove(target)
 			return os.Symlink(link, target)
+		}
+		if !d.Type().IsRegular() {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
