@@ -1486,12 +1486,13 @@ func (s *rehSlot) observeListener(ctx context.Context) string {
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	var doc struct {
-		SupervisorVersion string `json:"supervisorVersion"`
-		Generation        string `json:"generation"`
-		Version           string `json:"version"`
+		SupervisorVersion    string `json:"supervisorVersion"`
+		SupervisorGeneration string `json:"supervisorGeneration"`
+		Generation           string `json:"generation"`
+		Version              string `json:"version"`
 	}
 	if json.Unmarshal(body, &doc) == nil {
-		if doc.Generation != "" {
+		if doc.Generation != "" || doc.SupervisorGeneration != "" || (doc.SupervisorVersion != "" && doc.SupervisorVersion != "0.56.3") {
 			return "go"
 		}
 		if doc.SupervisorVersion != "" || doc.Version == "0.56.3" {
@@ -1515,10 +1516,14 @@ func (s *rehSlot) observeGeneration(ctx context.Context) string {
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	var doc struct {
-		Generation string `json:"generation"`
+		Generation           string `json:"generation"`
+		SupervisorGeneration string `json:"supervisorGeneration"`
 	}
 	if json.Unmarshal(body, &doc) == nil {
-		return doc.Generation
+		if doc.Generation != "" {
+			return doc.Generation
+		}
+		return doc.SupervisorGeneration
 	}
 	return ""
 }

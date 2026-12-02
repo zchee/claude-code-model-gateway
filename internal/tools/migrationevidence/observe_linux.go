@@ -951,7 +951,7 @@ func (o *hostObserver) handleStepEndLocked(ctx context.Context, req fenceRequest
 	if err != nil {
 		return err
 	}
-	stdinRef, err := o.storeObjectLocked("stdin", []byte("{}\n"))
+	stdinRef, err := o.storeObjectLocked("stdin", []byte("{\"rehearsal\":\"stdin\"}\n"))
 	if err != nil {
 		return err
 	}
