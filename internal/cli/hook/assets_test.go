@@ -15,18 +15,22 @@
 package hook
 
 import (
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
+
+	"github.com/zchee/claude-code-model-gateway/internal/catalog"
 )
 
 // hookaTRoot is the repository root seen from this package's directory, where go test runs.
@@ -350,6 +354,68 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 			check: func(t *testing.T, _ string) {
 				if !hookaTEndpoint(hookaTTokens(`curl "http://localhost/v1/models"` + "\n")) {
 					t.Errorf(`curl "http://localhost/v1/models" was not accepted; %s`, hookaTWordSubset)
+				}
+			},
+		},
+		// Catches a skill document that omits OpenAI upstream-blocked entry triggers,
+		// 401/403 vs 429 expiry and reset rules, or empty end_turn handling.
+		"success: skill documents upstream-blocked status, reset rules, and empty end_turn": {
+			check: func(t *testing.T, root string) {
+				prose := hookaTAsset(t, root, hookaTSkillPath)
+				clauses := []struct {
+					label string
+					re    *regexp.Regexp
+				}{
+					{
+						label: "401/403/429 enters upstream-blocked",
+						re:    regexp.MustCompile("An attributed OpenAI 401, 403, or 429 rejection enters\\s+`upstream-blocked`"),
+					},
+					{
+						label: "401/403 reset rule",
+						re:    regexp.MustCompile("A 401 or 403 stays until `setup` or a completed successful Codex\\s+response\\s+clears it"),
+					},
+					{
+						label: "429 expiresAt sources",
+						re:    regexp.MustCompile("A 429 block expires: `upstreamBlocked\\.expiresAt` comes from the 429's Retry-After,\\s+else claude-code-proxy's usage-limit reset header, else 60 seconds"),
+					},
+					{
+						label: "429 auto-lift, early-lift, and re-latch",
+						re:    regexp.MustCompile(`It lifts by itself then, or sooner on a completed successful Codex response,\s+and a later rejected request can latch it again`),
+					},
+					{
+						label: "empty end_turn handling",
+						re:    regexp.MustCompile("as an empty `end_turn`"),
+					},
+				}
+				for _, c := range clauses {
+					if !c.re.MatchString(prose) {
+						t.Errorf("%s missing %s clause (want pattern /%s/)", hookaTSkillPath, c.label, c.re.String())
+					}
+				}
+			},
+		},
+		// Catches drift between plugin/.claude-plugin/plugin.json, catalog.WrittenBy, and
+		// plugin/hooks/session-start.sh install instructions.
+		"success: plugin manifest version matches catalog writer": {
+			check: func(t *testing.T, root string) {
+				rawManifest := hookaTAsset(t, root, "plugin/.claude-plugin/plugin.json")
+				var manifest struct {
+					Version string `json:"version"`
+				}
+				if err := json.Unmarshal([]byte(rawManifest), &manifest); err != nil {
+					t.Fatalf("parse plugin manifest: %v", err)
+				}
+				if manifest.Version == "" {
+					t.Fatalf("plugin manifest version is empty")
+				}
+				built := catalog.Build(t.Context(), []string{"claude-gpt-5.6-sol"}, catalog.Inputs{Version: manifest.Version})
+				if diff := gocmp.Diff(manifest.Version, built.WrittenBy); diff != "" {
+					t.Errorf("catalog.Build WrittenBy mismatch (-want +got):\n%s", diff)
+				}
+				wrapper := hookaTAsset(t, root, "plugin/hooks/session-start.sh")
+				wantInstallRef := "@v" + manifest.Version
+				if !strings.Contains(wrapper, wantInstallRef) {
+					t.Errorf("plugin/hooks/session-start.sh missing %q:\n%s", wantInstallRef, wrapper)
 				}
 			},
 		},
