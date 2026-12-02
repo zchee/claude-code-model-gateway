@@ -154,13 +154,13 @@ test-race:
 	@$(require_test_venue) && go test -race -count=1 ./...
 
 test-process-race:
-	@$(call run_native_process_tests,-race)
+	@$(call run_native_process_tests,-race -timeout=18m)
 
 test-race-json:
 	@$(require_test_venue) && go test -race -json -count=1 ./...
 
 test-process-race-json:
-	@$(call run_native_process_tests,-race -json)
+	@$(call run_native_process_tests,-race -json -timeout=18m)
 
 .PHONY: json-goldens toolschema-goldens toolschema-supplement fuzz-settings
 

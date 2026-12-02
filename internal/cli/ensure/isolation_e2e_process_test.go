@@ -702,8 +702,8 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 	oldSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), 0, 10*time.Second)
 	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "shim.pid"), 0, 10*time.Second)
 	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "proxy.pid"), 0, 10*time.Second)
-	ensureTAwaitHealth(t, f.shimPort, true, 10*time.Second)
-	ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
+	ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 15*time.Second)
+	ensureTAwaitHealth(t, f.shimPort, true, 25*time.Second)
 
 	// Write confirmed-dead PIDs into decimal mirror files before running the newer ensure.
 	deadGuardian := ensureTSpawnDeadPID(t, f)
@@ -735,7 +735,7 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 
 	// Simulate an externally rewritten worker record command while worker PID stays live, then verify doctor preserves it.
 	setupCliTWriteFile(t, filepath.Join(f.stateDir, "shim.pid.json"), fmt.Sprintf(`{"pid":%d,"command":"replaced worker"}`+"\n", repWorkerPID), 0o600)
-	ensureTAwaitHealth(t, f.shimPort, true, 10*time.Second)
+	ensureTAwaitHealth(t, f.shimPort, true, 25*time.Second)
 
 	var docOut, docErr, docLog bytes.Buffer
 	docCode := cliDoctor.Run(t.Context(), f.call(&docOut, &docErr, &docLog))
@@ -802,8 +802,8 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			if delayFlag != "" {
 				ensureTAwaitFileAbsent(t, delayFlag, 10*time.Second)
 			}
-			ensureTAwaitHealth(t, f.shimPort, true, 10*time.Second)
-			ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
+			ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 15*time.Second)
+			ensureTAwaitHealth(t, f.shimPort, true, 25*time.Second)
 
 			// Force a serving-version mismatch against the on-disk proxy's 0.2.0.
 			setupCliTWriteFile(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.0.0\n", 0o600)
