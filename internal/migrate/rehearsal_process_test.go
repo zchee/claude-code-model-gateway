@@ -81,6 +81,8 @@ type rehCaseRow struct {
 	Generation       *string        `json:"generation"`
 	Marker           bool           `json:"marker"`
 	UpstreamRequests uint64         `json:"upstreamRequests"`
+	rawStdout        string
+	rawStderr        string
 }
 
 type rehImage struct {
@@ -403,13 +405,13 @@ func runRehearsalCycle(
 	// old-hook runs legacy registry-writer.js.
 	sOld := mainSlot.runManifestOldStep(t, ctx, fence, collector, nextSeq(), "old-hook", true, false, nil)
 	if sOld.Exit == nil || *sOld.Exit != 0 {
-		t.Fatalf("%s/%s old-hook exited %v", caseName, branch, sOld.Exit)
+		t.Fatalf("%s/%s old-hook exited unexpectedly:\n%s", caseName, branch, formatRehRow(sOld))
 	}
 
 	// cold-hook runs session-start.sh while stable Go binary is absent.
 	sCold := mainSlot.runManifestNewStep(t, ctx, fence, collector, nextSeq(), "cold-hook")
 	if sCold.Stdout != rehColdDigest || sCold.Exit == nil || *sCold.Exit != 0 {
-		t.Fatalf("%s/%s cold-hook unexpected output/exit (%q, %v)", caseName, branch, sCold.Stdout, sCold.Exit)
+		t.Fatalf("%s/%s cold-hook unexpected output/exit:\n%s", caseName, branch, formatRehRow(sCold))
 	}
 
 	// legacy-go-hook probes refusal while legacy installation is present.
@@ -423,20 +425,20 @@ func runRehearsalCycle(
 		endSlotFence(t, ctx, fence, probeSlot)
 		probeSlot.shutdown(t, ctx)
 		if sLeg.Stderr != rehLegacyHookDigest || sLeg.Exit == nil || *sLeg.Exit != 1 {
-			t.Fatalf("%s/%s legacy-go-hook unexpected result (%q, %v)", caseName, branch, sLeg.Stderr, sLeg.Exit)
+			t.Fatalf("%s/%s legacy-go-hook unexpected result:\n%s", caseName, branch, formatRehRow(sLeg))
 		}
 	} else {
 		rehCopyFile(t, assets.goCLIPath, mainSlot.stableGo, 0o755)
 		sLeg := mainSlot.runManifestNewStep(t, ctx, fence, collector, nextSeq(), "legacy-go-hook")
 		if sLeg.Stderr != rehLegacyHookDigest || sLeg.Exit == nil || *sLeg.Exit != 1 {
-			t.Fatalf("%s/%s legacy-go-hook unexpected result (%q, %v)", caseName, branch, sLeg.Stderr, sLeg.Exit)
+			t.Fatalf("%s/%s legacy-go-hook unexpected result:\n%s", caseName, branch, formatRehRow(sLeg))
 		}
 	}
 
 	// node-start starts the real Node gateway and shim.
 	sNodeStart := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "node-start", []string{"start"})
 	if sNodeStart.Exit == nil || *sNodeStart.Exit != 0 || sNodeStart.Listener != "node" {
-		t.Fatalf("%s/%s node-start failed: %+v", caseName, branch, sNodeStart)
+		t.Fatalf("%s/%s node-start failed:\n%s", caseName, branch, formatRehRow(sNodeStart))
 	}
 	detachedSeen = true
 
@@ -450,14 +452,14 @@ func runRehearsalCycle(
 	}
 	sDoc := mainSlot.runDoctorStep(t, ctx, fence, collector, nextSeq(), caseName)
 	if sDoc.Exit == nil || *sDoc.Exit != wantDocExit {
-		t.Fatalf("%s/%s doctor exited %v, want %d", caseName, branch, sDoc.Exit, wantDocExit)
+		t.Fatalf("%s/%s doctor exited %s, want %d:\n%s", caseName, branch, formatUint64Ptr(sDoc.Exit), wantDocExit, formatRehRow(sDoc))
 	}
 
 	// migrate-refusal checks refusal while Node listens and old plugin is enabled.
 	migrateArgs := []string{"migrate", "--" + branch, "--sessions-closed"}
 	sRefusal := mainSlot.runGoMigrateStep(t, ctx, fence, collector, nextSeq(), "migrate-refusal", migrateArgs, caseName, false, true, nil, nil)
 	if sRefusal.Exit == nil || *sRefusal.Exit != 1 || sRefusal.Stdout != rehEmptyDigest {
-		t.Fatalf("%s/%s migrate-refusal unexpected result: %+v", caseName, branch, sRefusal)
+		t.Fatalf("%s/%s migrate-refusal unexpected result:\n%s", caseName, branch, formatRehRow(sRefusal))
 	}
 
 	// disable-old disables the legacy plugin in user settings.
@@ -487,7 +489,7 @@ func runRehearsalCycle(
 		_ = ln.Close()
 		ctrl.shutdown(t, ctx)
 		if sCtrl.Exit == nil || *sCtrl.Exit != 1 || sCtrl.Stdout != rehEmptyDigest || sCtrl.Stderr != rehOccupiedDigest {
-			t.Fatalf("node-listener-only unexpected result: %+v", sCtrl)
+			t.Fatalf("node-listener-only unexpected result:\n%s", formatRehRow(sCtrl))
 		}
 	}
 
@@ -496,21 +498,21 @@ func runRehearsalCycle(
 	case "hosts":
 		sRem := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "hosts-remedy", []string{"remote-control", "disable", "--confirm"})
 		if sRem.Exit == nil || *sRem.Exit != 0 {
-			t.Fatalf("hosts-remedy failed: %+v", sRem)
+			t.Fatalf("hosts-remedy failed:\n%s", formatRehRow(sRem))
 		}
 	case "url":
 		// Remediate user + registered local + project local/shared via pinned Node CLI env vectors.
 		sU1 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.proj, []string{"env", "--write-user", "--reconcile"})
 		if sU1.Exit == nil || *sU1.Exit != 0 {
-			t.Fatalf("url-remedy user failed: %+v", sU1)
+			t.Fatalf("url-remedy user failed:\n%s", formatRehRow(sU1))
 		}
 		sU2 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.proj, []string{"env", "--write-project"})
 		if sU2.Exit == nil || *sU2.Exit != 0 {
-			t.Fatalf("url-remedy proj failed: %+v", sU2)
+			t.Fatalf("url-remedy proj failed:\n%s", formatRehRow(sU2))
 		}
 		sU3 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.reg2, []string{"env", "--write-project"})
 		if sU3.Exit == nil || *sU3.Exit != 0 {
-			t.Fatalf("url-remedy reg2 failed: %+v", sU3)
+			t.Fatalf("url-remedy reg2 failed:\n%s", formatRehRow(sU3))
 		}
 		mainSlot.runFixtureStep(t, ctx, fence, collector, nextSeq(), "process-remedy", []string{"process-env"}, func() {
 			mainSlot.clearProcessEnv(t)
@@ -518,26 +520,26 @@ func runRehearsalCycle(
 	case "both":
 		sRem := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "hosts-remedy", []string{"remote-control", "disable", "--confirm"})
 		if sRem.Exit == nil || *sRem.Exit != 0 {
-			t.Fatalf("both hosts-remedy failed: %+v", sRem)
+			t.Fatalf("both hosts-remedy failed:\n%s", formatRehRow(sRem))
 		}
 		sU1 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.proj, []string{"env", "--write-project"})
 		if sU1.Exit == nil || *sU1.Exit != 0 {
-			t.Fatalf("both url-remedy proj failed: %+v", sU1)
+			t.Fatalf("both url-remedy proj failed:\n%s", formatRehRow(sU1))
 		}
 		sU2 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.reg1, []string{"env", "--write-project"})
 		if sU2.Exit == nil || *sU2.Exit != 0 {
-			t.Fatalf("both url-remedy reg1 failed: %+v", sU2)
+			t.Fatalf("both url-remedy reg1 failed:\n%s", formatRehRow(sU2))
 		}
 		sU3 := mainSlot.runNodeEnvStep(t, ctx, fence, collector, nextSeq(), "url-remedy", mainSlot.reg2, []string{"env", "--write-project"})
 		if sU3.Exit == nil || *sU3.Exit != 0 {
-			t.Fatalf("both url-remedy reg2 failed: %+v", sU3)
+			t.Fatalf("both url-remedy reg2 failed:\n%s", formatRehRow(sU3))
 		}
 	}
 
 	// node-stop stops Node and creates intentionally-stopped marker.
 	sNodeStop := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "node-stop", []string{"stop"})
 	if sNodeStop.Exit == nil || *sNodeStop.Exit != 0 || sNodeStop.Listener != "none" || !sNodeStop.Marker {
-		t.Fatalf("%s/%s node-stop failed: %+v", caseName, branch, sNodeStop)
+		t.Fatalf("%s/%s node-stop failed:\n%s", caseName, branch, formatRehRow(sNodeStop))
 	}
 
 	// Run branch-specific negative controls after node-stop.
@@ -547,13 +549,13 @@ func runRehearsalCycle(
 	includePluginRoot := caseName != "neither" || branch != "start"
 	sFwd := mainSlot.runGoMigrateStep(t, ctx, fence, collector, nextSeq(), "forward", migrateArgs, "", includePluginRoot, false, nil, nil)
 	if sFwd.Exit == nil || *sFwd.Exit != 0 {
-		t.Fatalf("%s/%s forward failed: %+v", caseName, branch, sFwd)
+		t.Fatalf("%s/%s forward failed:\n%s", caseName, branch, formatRehRow(sFwd))
 	}
 	if branch == "start" && (sFwd.Listener != "go" || sFwd.Generation == nil) {
-		t.Fatalf("%s/%s forward did not start Go listener: %+v", caseName, branch, sFwd)
+		t.Fatalf("%s/%s forward did not start Go listener:\n%s", caseName, branch, formatRehRow(sFwd))
 	}
 	if branch == "keep-stopped" && (sFwd.Listener != "none" || !sFwd.Marker) {
-		t.Fatalf("%s/%s forward keep-stopped invalid state: %+v", caseName, branch, sFwd)
+		t.Fatalf("%s/%s forward keep-stopped invalid state:\n%s", caseName, branch, formatRehRow(sFwd))
 	}
 
 	// install-go on neither/start publishes Go plugin breadcrumb post-forward.
@@ -566,7 +568,7 @@ func runRehearsalCycle(
 	// go-hook validates new plugin session-start behavior.
 	sGoHook := mainSlot.runManifestNewStep(t, ctx, fence, collector, nextSeq(), "go-hook")
 	if sGoHook.Exit == nil || *sGoHook.Exit != 0 || sGoHook.Stdout != rehEmptyDigest || sGoHook.Stderr != rehEmptyDigest {
-		t.Fatalf("%s/%s go-hook failed: %+v", caseName, branch, sGoHook)
+		t.Fatalf("%s/%s go-hook failed:\n%s", caseName, branch, formatRehRow(sGoHook))
 	}
 
 	// go-settings and go-gate exercise start-branch hooks and upstream forwarding.
@@ -574,14 +576,14 @@ func runRehearsalCycle(
 		mainSlot.runSettingsStep(t, ctx, fence, collector, nextSeq(), "go-settings", "exec")
 		sGate := mainSlot.runGoGateStep(t, ctx, fence, collector, nextSeq())
 		if sGate.Exit == nil || *sGate.Exit != 0 || sGate.Listener != "go" || sGate.UpstreamRequests == 0 {
-			t.Fatalf("%s/%s go-gate failed: %+v", caseName, branch, sGate)
+			t.Fatalf("%s/%s go-gate failed:\n%s", caseName, branch, formatRehRow(sGate))
 		}
 	}
 
 	// old-suppressed proves disabled old plugin does not dispatch.
 	sSup := mainSlot.runManifestOldStep(t, ctx, fence, collector, nextSeq(), "old-suppressed", false, true, nil)
 	if sSup.Exit == nil || *sSup.Exit != 0 {
-		t.Fatalf("%s/%s old-suppressed unexpected: %+v", caseName, branch, sSup)
+		t.Fatalf("%s/%s old-suppressed unexpected:\n%s", caseName, branch, formatRehRow(sSup))
 	}
 
 	// forced-clone runs old hook on disposable clone, then edit adds a non-owned key to user settings.
@@ -591,7 +593,7 @@ func runRehearsalCycle(
 	endSlotFence(t, ctx, fence, cloneSlot)
 	cloneSlot.shutdown(t, ctx)
 	if sForced.Exit == nil || *sForced.Exit != 0 {
-		t.Fatalf("%s/%s forced-clone failed: %+v", caseName, branch, sForced)
+		t.Fatalf("%s/%s forced-clone failed:\n%s", caseName, branch, formatRehRow(sForced))
 	}
 
 	mainSlot.runFixtureStep(t, ctx, fence, collector, nextSeq(), "edit", []string{"user"}, func() {
@@ -601,7 +603,7 @@ func runRehearsalCycle(
 	// rollback restores owned hooks while preserving the foreign user settings edit and stops Go daemon.
 	sRB := mainSlot.runGoMigrateStep(t, ctx, fence, collector, nextSeq(), "rollback", []string{"migrate", "--rollback", "--sessions-closed"}, "", false, false, nil, []string{"user"})
 	if sRB.Exit == nil || *sRB.Exit != 0 || sRB.Listener != "none" {
-		t.Fatalf("%s/%s rollback failed: %+v", caseName, branch, sRB)
+		t.Fatalf("%s/%s rollback failed:\n%s", caseName, branch, formatRehRow(sRB))
 	}
 	userBytes, readUserErr := os.ReadFile(mainSlot.userSettings)
 	if readUserErr != nil || !strings.Contains(string(userBytes), "preserve-me") {
@@ -612,11 +614,11 @@ func runRehearsalCycle(
 	sRBHook := mainSlot.runManifestNewStep(t, ctx, fence, collector, nextSeq(), "rolled-back-hook")
 	if caseName == "neither" && branch == "start" {
 		if sRBHook.Exit == nil || *sRBHook.Exit != 0 || sRBHook.Stdout != rehColdDigest {
-			t.Fatalf("neither/start rolled-back-hook unexpected: %+v", sRBHook)
+			t.Fatalf("neither/start rolled-back-hook unexpected:\n%s", formatRehRow(sRBHook))
 		}
 	} else {
 		if sRBHook.Exit == nil || *sRBHook.Exit != 1 || sRBHook.Stderr != rehLegacyHookDigest {
-			t.Fatalf("%s/%s rolled-back-hook unexpected: %+v", caseName, branch, sRBHook)
+			t.Fatalf("%s/%s rolled-back-hook unexpected:\n%s", caseName, branch, formatRehRow(sRBHook))
 		}
 	}
 
@@ -628,13 +630,13 @@ func runRehearsalCycle(
 	// node-hook dispatches old plugin hook again.
 	sNHook := mainSlot.runManifestOldStep(t, ctx, fence, collector, nextSeq(), "node-hook", true, false, nil)
 	if sNHook.Exit == nil || *sNHook.Exit != 0 {
-		t.Fatalf("%s/%s node-hook failed: %+v", caseName, branch, sNHook)
+		t.Fatalf("%s/%s node-hook failed:\n%s", caseName, branch, formatRehRow(sNHook))
 	}
 
 	// node-restart restarts Node gateway.
 	sNRestart := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "node-restart", []string{"start"})
 	if sNRestart.Exit == nil || *sNRestart.Exit != 0 || sNRestart.Listener != "node" {
-		t.Fatalf("%s/%s node-restart failed: %+v", caseName, branch, sNRestart)
+		t.Fatalf("%s/%s node-restart failed:\n%s", caseName, branch, formatRehRow(sNRestart))
 	}
 
 	// restored-settings validates shell readiness-gate tuples.
@@ -648,13 +650,13 @@ func runRehearsalCycle(
 	// node-stop-again stops Node gateway.
 	sNStopAgain := mainSlot.runNodeLifecycleStep(t, ctx, fence, collector, nextSeq(), "node-stop-again", []string{"stop"})
 	if sNStopAgain.Exit == nil || *sNStopAgain.Exit != 0 || sNStopAgain.Listener != "none" {
-		t.Fatalf("%s/%s node-stop-again failed: %+v", caseName, branch, sNStopAgain)
+		t.Fatalf("%s/%s node-stop-again failed:\n%s", caseName, branch, formatRehRow(sNStopAgain))
 	}
 
 	// forward-again migrates with --start and verifies upstream forwarding.
 	sFwdAgain := mainSlot.runGoMigrateStep(t, ctx, fence, collector, nextSeq(), "forward-again", []string{"migrate", "--start", "--sessions-closed"}, "", true, false, nil, nil)
 	if sFwdAgain.Exit == nil || *sFwdAgain.Exit != 0 || sFwdAgain.Listener != "go" {
-		t.Fatalf("%s/%s forward-again failed: %+v", caseName, branch, sFwdAgain)
+		t.Fatalf("%s/%s forward-again failed:\n%s", caseName, branch, formatRehRow(sFwdAgain))
 	}
 	if err := mainSlot.sendUpstreamProbeRequest(ctx); err != nil {
 		t.Fatalf("%s/%s forward-again live upstream probe failed: %v", caseName, branch, err)
@@ -691,7 +693,7 @@ func runPostStopControls(
 		endSlotFence(t, ctx, fence, ctrl)
 		ctrl.shutdown(t, ctx)
 		if s.Exit == nil || *s.Exit != 1 || s.Stdout != rehEmptyDigest {
-			t.Fatalf("hosts-block-only unexpected: %+v", s)
+			t.Fatalf("hosts-block-only unexpected:\n%s", formatRehRow(s))
 		}
 
 	case caseName == "url" && branch == "keep-stopped":
@@ -703,7 +705,7 @@ func runPostStopControls(
 		endSlotFence(t, ctx, fence, ctrl)
 		ctrl.shutdown(t, ctx)
 		if s.Exit == nil || *s.Exit != 0 || !s.Marker || s.Listener != "none" {
-			t.Fatalf("url-only-eligible unexpected: %+v", s)
+			t.Fatalf("url-only-eligible unexpected:\n%s", formatRehRow(s))
 		}
 
 	case caseName == "neither" && branch == "keep-stopped":
@@ -758,7 +760,7 @@ func runPostStopControls(
 			endSlotFence(t, ctx, fence, ctrl)
 			ctrl.shutdown(t, ctx)
 			if s.Exit == nil || *s.Exit != 1 || s.Stdout != rehEmptyDigest {
-				t.Fatalf("old-not-disabled (%s) unexpected: %+v", mut.name, s)
+				t.Fatalf("old-not-disabled (%s) unexpected:\n%s", mut.name, formatRehRow(s))
 			}
 		}
 
@@ -774,7 +776,7 @@ func runPostStopControls(
 		endSlotFence(t, ctx, fence, ctrlWrong)
 		ctrlWrong.shutdown(t, ctx)
 		if sWrong.Exit == nil || *sWrong.Exit != 1 || sWrong.Stdout != rehEmptyDigest {
-			t.Fatalf("wrong-end-state unexpected: %+v", sWrong)
+			t.Fatalf("wrong-end-state unexpected:\n%s", formatRehRow(sWrong))
 		}
 
 		ctrlForeign := cloneRehSlot(t, ctx, assets, seedSlot, "ctrl-foreign-generation", "control")
@@ -793,7 +795,7 @@ func runPostStopControls(
 		_ = ln.Close()
 		ctrlForeign.shutdown(t, ctx)
 		if sForeign.Exit == nil || *sForeign.Exit != 1 || sForeign.Stdout != rehEmptyDigest || sForeign.Listener != "foreign" {
-			t.Fatalf("foreign-generation unexpected: %+v", sForeign)
+			t.Fatalf("foreign-generation unexpected:\n%s", formatRehRow(sForeign))
 		}
 	}
 }
@@ -830,9 +832,20 @@ func loadRehearsalStageAssets(t *testing.T) *rehStageAssets {
 	goCLIPath := filepath.Join(pinnedDir, "bin", "model-gateway")
 	newPluginRoot := filepath.Join(pinnedDir, "new-plugin")
 
+	psSrc, err := exec.LookPath("ps")
+	if err != nil {
+		t.Fatalf("resolve ps: %v", err)
+	}
+	lsofSrc, err := exec.LookPath("lsof")
+	if err != nil {
+		t.Fatalf("resolve lsof: %v", err)
+	}
+
 	rehCopyFile(t, "/bin/sh", shPath, 0o755)
 	rehCopyFile(t, nodeSrc, nodePath, 0o755)
 	rehCopyFile(t, goSrc, goCLIPath, 0o755)
+	rehCopyFile(t, psSrc, filepath.Join(pinnedDir, "bin", "ps"), 0o755)
+	rehCopyFile(t, lsofSrc, filepath.Join(pinnedDir, "bin", "lsof"), 0o755)
 
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -1090,7 +1103,6 @@ func (s *rehSlot) env(pluginRoot string) gatewaytest.Environment {
 		"MODEL_GATEWAY_TEST_SANDBOX":       s.assets.sandboxRoot,
 		"CODEX_GATEWAY_HOSTS_FILE":         s.hostsPath,
 		"CODEX_GATEWAY_PORT":               strconv.Itoa(int(s.ports[0])),
-		"CODEX_GATEWAY_WORKER_PORT":        strconv.Itoa(int(s.ports[0])),
 		"CODEX_GATEWAY_PROXY_PORT":         strconv.Itoa(int(s.ports[1])),
 		"CODEX_GATEWAY_COMPAT_PORT":        strconv.Itoa(int(s.ports[3])),
 		"CODEX_GATEWAY_ANTHROPIC_UPSTREAM": upstreamURL,
@@ -1760,6 +1772,8 @@ func (s *rehSlot) runManifestOldStep(
 		Form:       "shell",
 		Exit:       hookExit,
 	}})
+	row.rawStdout = string(obs.Stdout)
+	row.rawStderr = string(obs.Stderr)
 	return row
 }
 
@@ -1837,9 +1851,20 @@ func (s *rehSlot) runManifestNewStep(t *testing.T, ctx context.Context, fence *r
 		Exit:       new(exitCode),
 	}})
 	return rehCaseRow{
-		Exit:   new(exitCode),
-		Stdout: stdoutHex,
-		Stderr: stderrHex,
+		Case:             s.caseName,
+		Branch:           s.branch,
+		Step:             step,
+		Seq:              seq,
+		Role:             "host",
+		Exit:             new(exitCode),
+		Stdout:           stdoutHex,
+		Stderr:           stderrHex,
+		Listener:         listener,
+		Generation:       gen,
+		Marker:           s.hasMarker(),
+		UpstreamRequests: s.upstreamHits.Load(),
+		rawStdout:        string(obs.Stdout),
+		rawStderr:        string(obs.Stderr),
 	}
 }
 
@@ -1892,13 +1917,20 @@ func (s *rehSlot) runSettingsStep(t *testing.T, ctx context.Context, fence *rehF
 
 		obs, err := adapter.Run(ctx, s.env(""), req)
 		if err != nil {
-			t.Fatalf("%s settings hook (%s/%v) failed: %v", step, tup.event, tup.trigger, err)
+			t.Fatalf("%s settings hook (%s/%s) failed: %v", step, tup.event, formatStringPtr(tup.trigger), err)
 		}
 		var hookExit *uint64
 		dispatched := !obs.Suppressed
 		if dispatched {
 			if obs.ExitCode == nil || *obs.ExitCode != 0 {
-				t.Fatalf("%s settings hook (%s/%v) exited %v", step, tup.event, tup.trigger, obs.ExitCode)
+				var codeStr string
+				if obs.ExitCode == nil {
+					codeStr = "<nil>"
+				} else {
+					codeStr = strconv.Itoa(*obs.ExitCode)
+				}
+				t.Fatalf("%s settings hook (%s/%s) exited %s (signal=%d stdout=%q stderr=%q)",
+					step, tup.event, formatStringPtr(tup.trigger), codeStr, obs.Signal, string(obs.Stdout), string(obs.Stderr))
 			}
 			hookExit = new(uint64(*obs.ExitCode))
 		}
@@ -2188,7 +2220,43 @@ func (s *rehSlot) obsToCaseRow(ctx context.Context, step string, seq uint64, rol
 		Generation:       gen,
 		Marker:           s.hasMarker(),
 		UpstreamRequests: s.upstreamHits.Load(),
+		rawStdout:        string(obs.Stdout),
+		rawStderr:        string(obs.Stderr),
 	}
+}
+
+func formatUint64Ptr(p *uint64) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return strconv.FormatUint(*p, 10)
+}
+
+func formatStringPtr(p *string) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return strconv.Quote(*p)
+}
+
+func formatRehRow(row rehCaseRow) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "case=%s branch=%s step=%s seq=%d role=%s exit=%s signal=%s listener=%s generation=%s marker=%t upstreamRequests=%d stdoutSHA256=%s stderrSHA256=%s",
+		row.Case, row.Branch, row.Step, row.Seq, row.Role,
+		formatUint64Ptr(row.Exit), formatUint64Ptr(row.Signal),
+		row.Listener, formatStringPtr(row.Generation),
+		row.Marker, row.UpstreamRequests, row.Stdout, row.Stderr,
+	)
+	if len(row.Diagnoses) > 0 {
+		fmt.Fprintf(&b, " diagnoses=%+v", row.Diagnoses)
+	}
+	if s := strings.TrimSpace(row.rawStdout); s != "" {
+		fmt.Fprintf(&b, "\nstdout: %s", s)
+	}
+	if s := strings.TrimSpace(row.rawStderr); s != "" {
+		fmt.Fprintf(&b, "\nstderr: %s", s)
+	}
+	return b.String()
 }
 
 // parseDiagnosesFromStderr extracts canonical structured diagnoses emitted on stderr by doctor and migrate.

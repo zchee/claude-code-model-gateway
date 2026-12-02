@@ -50,9 +50,19 @@ func TestMigrationKillRecovery(t *testing.T) {
 	shPath := filepath.Join(pinnedDir, "bin", "sh")
 	nodePath := filepath.Join(pinnedDir, "bin", "node")
 	goCLIPath := filepath.Join(pinnedDir, "bin", "model-gateway")
+	psSrc, err := exec.LookPath("ps")
+	if err != nil {
+		t.Fatalf("resolve ps: %v", err)
+	}
+	lsofSrc, err := exec.LookPath("lsof")
+	if err != nil {
+		t.Fatalf("resolve lsof: %v", err)
+	}
 	rehCopyFile(t, "/bin/sh", shPath, 0o755)
 	rehCopyFile(t, nodeSrc, nodePath, 0o755)
 	rehCopyFile(t, filepath.Join(stageRoot, "claude-code-model-gateway"), goCLIPath, 0o755)
+	rehCopyFile(t, psSrc, filepath.Join(pinnedDir, "bin", "ps"), 0o755)
+	rehCopyFile(t, lsofSrc, filepath.Join(pinnedDir, "bin", "lsof"), 0o755)
 
 	assets := &rehStageAssets{
 		sandboxRoot:       stageRoot,
