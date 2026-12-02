@@ -861,12 +861,19 @@ func pcoTReadFD(fd int) ([]byte, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Size > pcoTFileLimit {
+	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Size < 0 || st.Size > pcoTFileLimit {
 		return nil, fmt.Errorf("not a regular file of at most %d bytes", pcoTFileLimit)
 	}
-	buf := make([]byte, st.Size+1)
+	buf := make([]byte, max(int(st.Size), 0)+1)
 	n := 0
-	for n < len(buf) {
+	for {
+		if n == len(buf) {
+			if n > pcoTFileLimit {
+				return nil, fmt.Errorf("larger than %d bytes", pcoTFileLimit)
+			}
+			extra := min(max(len(buf), 512), pcoTFileLimit+1-n)
+			buf = append(buf, make([]byte, extra)...)
+		}
 		m, err := unix.Pread(fd, buf[n:], int64(n))
 		if errors.Is(err, unix.EINTR) {
 			continue
@@ -1856,7 +1863,15 @@ func pcoTWaiterLeaves(ctx context.Context, rig *pcoTRig, obs *pcoTObservation) {
 		rig.problem("the start was never held at its fixed publication result")
 		return
 	}
-	// The tick goes on without a waiter; the lifetime's cleanup is the end of its work for this child.
+	// The tick goes on without a waiter; wait for the tracked child's cleanup and stop the monitor so its
+	// background tick finishes every journal write before settle reads lifecycle.jsonl.
+	if run := rig.run(); run != nil && pcoTAwait(run.child.cleaned, rig.abort, pcoTWait) {
+		stopCtx, cancelStop := context.WithTimeout(ctx, pcoTWait)
+		defer cancelStop()
+		if err := rig.m.Stop(stopCtx); err != nil {
+			rig.problem("stop the monitor after the waiter left: %v", err)
+		}
+	}
 	rig.settleAll(obs)
 	obs.WaiterLeft = left
 	rig.finalize("WaiterLeft", obs.WaiterLeft, leftMissing)
