@@ -182,7 +182,10 @@ type docCliTFixture struct {
 
 func docCliTNewFixture(t *testing.T, opts docCliTOptions) *docCliTFixture {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
 	gatewayHome := filepath.Join(home, ".claude", "model-gateway")

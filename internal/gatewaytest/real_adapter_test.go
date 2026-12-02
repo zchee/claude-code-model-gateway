@@ -62,8 +62,36 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 		}
 	}
 
-	nodePin := writePinned(filepath.Join("bin", "node"), []byte("#!/bin/sh\necho node-ok\n"), 0o755)
-	oldCLIPin := writePinned(filepath.Join("legacy", "bin", "model-gateway.js"), []byte("// old cli fixture\n"), 0o644)
+	nodeBytes := []byte("#!/bin/sh\necho node-ok\n")
+	oldCLIBody := []byte("// old cli fixture\n")
+	if runtime.GOOS == "linux" {
+		loadedNode := false
+		if sysNode, lookErr := exec.LookPath("node"); lookErr == nil {
+			if resolved, evalErr := filepath.EvalSymlinks(sysNode); evalErr == nil {
+				sysNode = resolved
+			}
+			if data, readErr := os.ReadFile(sysNode); readErr == nil && len(data) >= 4 && string(data[:4]) == "\x7fELF" {
+				nodeBytes = data
+				oldCLIBody = []byte("process.exit(0);\n")
+				loadedNode = true
+			}
+		}
+		if !loadedNode {
+			shPath := "/bin/sh"
+			if resolved, evalErr := filepath.EvalSymlinks(shPath); evalErr == nil {
+				shPath = resolved
+			}
+			shBytes, readErr := os.ReadFile(shPath)
+			if readErr != nil {
+				t.Fatalf("read %s for staged fixture executable: %v", shPath, readErr)
+			}
+			nodeBytes = shBytes
+			oldCLIBody = []byte("true\n")
+		}
+	}
+
+	nodePin := writePinned(filepath.Join("bin", "node"), nodeBytes, 0o755)
+	oldCLIPin := writePinned(filepath.Join("legacy", "bin", "model-gateway.js"), oldCLIBody, 0o644)
 	stablePin := writePinned(filepath.Join("home", ".claude", "model-gateway", "bin", "model-gateway"), []byte("#!/bin/sh\necho stable-ok\n"), 0o755)
 
 	pin := gatewaytest.RealFixturePin{

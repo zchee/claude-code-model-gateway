@@ -111,13 +111,27 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 	slotRoot := filepath.Join(stageDir, "slots", "hosts-start", "main")
 	slotHome := filepath.Join(slotRoot, "home")
 	projDir := filepath.Join(slotRoot, "proj")
-	for _, d := range []string{obsDir, objDir, stageDir, evidenceDir, slotRoot, slotHome, projDir, filepath.Join(slotHome, ".claude", "model-gateway", "migration", "20261202T120000.000000000Z")} {
+	jDir := filepath.Join(slotHome, ".claude", "model-gateway", "migration", "20261202T120000.000000000Z")
+	for _, d := range []string{
+		obsDir,
+		objDir,
+		stageDir,
+		evidenceDir,
+		filepath.Join(stageDir, "slots"),
+		filepath.Join(stageDir, "slots", "hosts-start"),
+		slotRoot,
+		slotHome,
+		projDir,
+		filepath.Join(slotHome, ".claude"),
+		filepath.Join(slotHome, ".claude", "model-gateway"),
+		filepath.Join(slotHome, ".claude", "model-gateway", "migration"),
+		jDir,
+	} {
 		rehEvTMkdir(t, d, 0o700)
 	}
 
 	hostsPath := filepath.Join(slotRoot, "hosts")
 	rehEvTCreate(t, slotRoot, "hosts", []byte("127.0.0.1 localhost\n"), 0o600)
-	jDir := filepath.Join(slotHome, ".claude", "model-gateway", "migration", "20261202T120000.000000000Z")
 	manifestBytes := []byte(`{"schema":1,"endState":"keep-stopped","oldCLI":"/old","projectDir":"/proj","items":[]}` + "\n")
 	eventsBytes := []byte(`{"seq":1,"action":"done","op":"commit","item":0,"pre":null,"post":null,"generation":null}` + "\n")
 	rehEvTCreate(t, jDir, "manifest.json", manifestBytes, 0o600)
