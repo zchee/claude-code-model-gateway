@@ -58,8 +58,9 @@ type privateOriginal struct {
 // privateObjectRef identifies one typed object by lowercase SHA-256 and exact byte size.
 // Kind is one of stdin, stream, env, fixture-file, manifest, events or health; a nil pointer stands for explicit null.
 type privateObjectRef struct {
-	Kind, Digest string
-	Size         uint64
+	Kind   string `json:"kind"`
+	Digest string `json:"digest"`
+	Size   uint64 `json:"size"`
 }
 
 // privateFixtureBytes holds two borrowed read-only byte streams and optional wait values.
