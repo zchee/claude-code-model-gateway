@@ -434,9 +434,12 @@ reboots, and for `ensure` and the readiness gate) until `start`:
 - Never print or copy `control-token` from the state directory into a conversation, request or settings file.
 - Ports: gateway 18764, proxy 18765, overridden by `CODEX_GATEWAY_PORT` and `CODEX_GATEWAY_PROXY_PORT`; the env
   block and the running processes must agree.
-- `upstream-unavailable`: a final Codex request failed in the last 30 seconds. `upstream-blocked`: OpenAI
-  rejected requests; a 429 block expires at `upstreamBlocked.expiresAt`, taken from its `Retry-After`, else the
-  rate-limit reset header, else 60 seconds.
+- `upstream-unavailable`: a final Codex request failed in the last 30 seconds.
+  An attributed OpenAI 401, 403, or 429 rejection enters `upstream-blocked`. A 401 or 403 stays until `setup` or a completed successful Codex
+  response clears it. A 429 block expires: `upstreamBlocked.expiresAt` comes from the 429's Retry-After,
+  else claude-code-proxy's usage-limit reset header, else 60 seconds, and the `doctor` message names that
+  time. It lifts by itself then, or sooner on a completed successful Codex response,
+  and a later rejected request can latch it again.
 - A token overflow is an HTTP 413 `request_too_large` whose normalized message can contain a comparison
   `(N tokens > M tokens)`, which Claude Code parses, before the gateway diagnostic suffix
   `[model-gateway: phase …, refused by …; request … bytes, … tokens from …, limit … tokens; recovery: …]`. The
@@ -448,6 +451,9 @@ reboots, and for `ensure` and the readiness gate) until `start`:
   `compaction` (the summary request itself is too big) or `UNVERIFIED`; `refused_by` is `gateway_sentry` or
   `upstream`.
 - An upload above 64 MiB is a different 413: it is refused at once with an empty body, before any model sees it.
+- Codex turn with no output: claude-code-proxy answers a Codex turn that completed with no text, tool
+  call, or thinking as a 503 "Codex completed without producing output". The shim answers it as an empty `end_turn`
+  instead, so the session ends the turn rather than retrying into the same empty answer; the shim log records each one.
 - When route telemetry is configured, a compaction's trace outcome is one of `completed`, `empty_summary`,
   `incomplete`, `aborted`, `upstream_error` or `unknown_error`; `completed` is a finished compaction, not a
   failure, and `compaction_terminal_code` says whether a real `message_stop` arrived. Without telemetry there is
