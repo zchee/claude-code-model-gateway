@@ -23,6 +23,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ import (
 	"time"
 
 	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
 )
 
@@ -1383,12 +1385,14 @@ func (s *rehSlot) writeForeignSettingsEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
+	updated, err := jsonx.EditSettings(data, jsonx.Edit{
+		Path:  "/foreignCustomSetting",
+		Value: jsontext.Value(`"preserve-me"`),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	doc["foreignCustomSetting"] = "preserve-me"
-	writeJSONFile(t, s.userSettings, doc, 0o600)
+	rehWriteFile(t, s.userSettings, updated, 0o600)
 }
 
 func (s *rehSlot) installGoPlugin(t *testing.T, ctx context.Context) {
