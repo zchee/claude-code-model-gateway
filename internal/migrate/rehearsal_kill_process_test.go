@@ -199,10 +199,11 @@ process.exit(0);
 			t.Fatal("intentionally-stopped marker must remain absent before recovery rerun")
 		}
 
-		pendingGen := findSingleGenerationDir(t, slot.migrationJournalDir())
-		if pendingGen == "" {
+		journalDir := findSingleGenerationDir(t, slot.migrationJournalDir())
+		if journalDir == "" {
 			t.Fatal("expected uncommitted pending generation directory after SIGKILL")
 		}
+		pendingGen := readPendingStartGeneration(t, filepath.Join(slot.migrationJournalDir(), journalDir, "events.jsonl"))
 
 		// Re-run migrate --start --sessions-closed and confirm it completes and serves the resumed generation.
 		rerun := exec.CommandContext(ctx, assets.goCLIPath, "migrate", "--start", "--sessions-closed")
@@ -256,6 +257,39 @@ func findSingleGenerationDir(t *testing.T, journalDir string) string {
 		}
 	}
 	return ""
+}
+
+func readPendingStartGeneration(t *testing.T, eventsPath string) string {
+	t.Helper()
+	data, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatalf("read journal events %s: %v", eventsPath, err)
+	}
+	var openStart string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev struct {
+			Action     string  `json:"action"`
+			Op         string  `json:"op"`
+			Generation *string `json:"generation"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("decode journal event %q: %v", line, err)
+		}
+		switch {
+		case ev.Action == "intent" && ev.Op == "start" && ev.Generation != nil && *ev.Generation != "":
+			openStart = *ev.Generation
+		case ev.Action == "done" && ev.Op == "start":
+			openStart = ""
+		}
+	}
+	if openStart == "" {
+		t.Fatalf("expected open intent/start generation in %s", eventsPath)
+	}
+	return openStart
 }
 
 func terminateSlotDaemons(t *testing.T, slot *rehSlot) {
