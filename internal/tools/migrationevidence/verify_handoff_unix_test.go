@@ -21,6 +21,7 @@ import (
 	json "encoding/json/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -190,6 +191,44 @@ func TestRunVerifyDescriptorHandoff(t *testing.T) {
 		}
 		if uint32(st.Mode)&0o7777 != 0o600 || uint64(st.Nlink) != 1 {
 			t.Fatalf("status mode=%#o nlink=%d, want 0600 and 1", uint32(st.Mode)&0o7777, st.Nlink)
+		}
+	})
+
+	t.Run("success: stable role accepts migration hard-link count > 1 while non-stable rejects", func(t *testing.T) {
+		s := privVerTNewGoldenSpecimen(t)
+		linked := strings.Replace(string(s.records["images.jsonl"]), `"nlink":1`, `"nlink":2`, 2)
+		privVerTRewriteFile(t, s.observation, "images.jsonl", []byte(linked), s.fx)
+		oraclePipe, cleanup := buildTestOraclePipe(t, s, s.source.stageDev, s.source.stageIno, uint32(os.Geteuid()))
+		defer cleanup()
+		var stderr bytes.Buffer
+		inv := invocation{
+			operation: operationVerify,
+			evidence:  s.fx.evidence,
+			revision:  rehEvTRevision,
+			stage:     s.stage,
+		}
+		if got := runVerifyWithDescriptors(inv, int(s.source.root.Fd()), int(oraclePipe.Fd()), &stderr); got != 0 {
+			t.Fatalf("stable nlink=2 status = %d, want 0 (stderr=%q)", got, stderr.String())
+		}
+
+		s2 := privVerTNewGoldenSpecimen(t)
+		nonStable := strings.Replace(string(s2.records["images.jsonl"]), `"role":"stable"`, `"role":"launcher"`, 1)
+		nonStable = strings.Replace(nonStable, `"nlink":1`, `"nlink":2`, 2)
+		privVerTRewriteFile(t, s2.observation, "images.jsonl", []byte(nonStable), s2.fx)
+		oraclePipe2, cleanup2 := buildTestOraclePipe(t, s2, s2.source.stageDev, s2.source.stageIno, uint32(os.Geteuid()))
+		defer cleanup2()
+		var stderr2 bytes.Buffer
+		inv2 := invocation{
+			operation: operationVerify,
+			evidence:  s2.fx.evidence,
+			revision:  rehEvTRevision,
+			stage:     s2.stage,
+		}
+		if got := runVerifyWithDescriptors(inv2, int(s2.source.root.Fd()), int(oraclePipe2.Fd()), &stderr2); got != statusRefused {
+			t.Fatalf("non-stable nlink=2 status = %d, want %d", got, statusRefused)
+		}
+		if stderr2.String() != "migration-evidence: "+privateClassFileMismatch+"\n" {
+			t.Fatalf("stderr = %q, want file observation mismatch", stderr2.String())
 		}
 	})
 }

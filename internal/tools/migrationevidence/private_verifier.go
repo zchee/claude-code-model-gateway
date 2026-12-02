@@ -1483,7 +1483,12 @@ func checkPrivateFiles(orig privateOriginal, imgs []privateImageRecord, slots ma
 			if img.Entry.Mode&0o777 != img.Image.Mode || img.Target.Mode&0o777 != img.Image.Mode {
 				return errors.New("regular image mode mismatch")
 			}
-			if img.Entry.ID != img.Target.ID || img.Entry.UID != uint64(orig.UID) || img.Entry.Nlink != 1 {
+			maxLinks := uint64(1)
+			if img.Role == "stable" {
+				// Migration backup hard-links the prior stable binary inside migration/<ts>/before/1.
+				maxLinks = 4
+			}
+			if img.Entry.ID != img.Target.ID || img.Entry.UID != uint64(orig.UID) || img.Entry.Nlink == 0 || img.Entry.Nlink > maxLinks {
 				return errors.New("regular image ownership or link mismatch")
 			}
 			if img.Content != nil && (img.Content.Kind != "fixture-file" || img.Image.SHA256 == nil || *img.Image.SHA256 != img.Content.Digest) {

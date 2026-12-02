@@ -338,4 +338,12 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 			t.Fatal("expected SO_PEERCRED uid mismatch error")
 		}
 	})
+
+	t.Run("error: oversized fence line is rejected by readBoundedFenceLine", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), 1024)
+		oversized = append(oversized, '\n')
+		if _, err := readBoundedFenceLine(bufio.NewReader(bytes.NewReader(oversized)), 512); err == nil {
+			t.Fatal("expected error for oversized fence line")
+		}
+	})
 }

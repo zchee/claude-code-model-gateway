@@ -47,10 +47,12 @@ import (
 )
 
 const (
-	observeTimeout         = 45 * time.Minute
-	observeStepDialTimeout = 2 * time.Second
-	observeHealthRetries   = 5
-	observeMaxBinaryFile   = 512 << 20
+	observeTimeout           = 45 * time.Minute
+	observeStepDialTimeout   = 2 * time.Second
+	observeHealthRetries     = 5
+	observeMaxBinaryFile     = 512 << 20
+	observeMaxFenceLineBytes = 1 << 20
+	observeMaxFenceStream    = 32 << 20
 )
 
 func runVerifyPlatform(inv invocation, stderr io.Writer) int {
@@ -666,9 +668,9 @@ func (o *hostObserver) handleConnection(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	reader := bufio.NewReaderSize(conn, 64<<10)
+	reader := bufio.NewReaderSize(io.LimitReader(conn, observeMaxFenceStream), 64<<10)
 	for {
-		line, rerr := reader.ReadBytes('\n')
+		line, rerr := readBoundedFenceLine(reader, observeMaxFenceLineBytes)
 		if len(line) > 0 {
 			resp := o.handleFenceLine(ctx, cred.Pid, line)
 			encoded, _ := json.Marshal(&resp)
@@ -686,9 +688,33 @@ func (o *hostObserver) handleConnection(ctx context.Context, conn net.Conn) {
 			return
 		}
 		if rerr != nil {
+			resp := fenceResponse{OK: false, Error: rerr.Error()}
+			encoded, _ := json.Marshal(&resp)
+			_, _ = conn.Write(append(encoded, '\n'))
 			o.recordErr(rerr)
 			return
 		}
+	}
+}
+
+func readBoundedFenceLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			return nil, errors.New("fence line exceeds bound")
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return nil, errors.New("truncated fence line without newline")
+		}
+		return nil, err
 	}
 }
 
@@ -1077,6 +1103,13 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 	}
 	markerPresent := markerImg.Kind != "absent"
 
+	stateRels := []string{stateRel}
+	if mainSlot, ok := o.activeSlots[slotMapKey{key.Case, key.Branch, "main"}]; ok && mainSlot.HomePath != slot.HomePath {
+		if mainHomeRel, merr := stageRelative(o.cfg.stageDir, mainSlot.HomePath); merr == nil {
+			stateRels = append(stateRels, path.Join(mainHomeRel, ".claude", "model-gateway"))
+		}
+	}
+
 	jState, jDirID, manRef, err := o.readLatestJournalLocked(stateRel)
 	if err != nil {
 		return err
@@ -1085,6 +1118,12 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 	listener := req.Listener
 	if listener == "" {
 		listener = "none"
+	}
+	if listener == "go" && jState == nil && len(stateRels) > 1 {
+		jState, jDirID, manRef, err = o.readLatestJournalLocked(stateRels[1])
+		if err != nil {
+			return err
+		}
 	}
 
 	var ownerProc, primaryProc, listenerOwner *privateProc
@@ -1098,7 +1137,7 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		if err != nil {
 			return err
 		}
-		owner, err := o.resolveOwnerProcLocked(stateRel, gen, liveProcs)
+		owner, err := o.resolveOwnerProcLocked(stateRels, gen, liveProcs)
 		if err != nil {
 			return fmt.Errorf("resolve go owner proc: %w", err)
 		}
@@ -1427,36 +1466,47 @@ func dialInNetns(ctx context.Context, netnsFD int, port uint16) (net.Conn, error
 	return r.conn, r.err
 }
 
-func (o *hostObserver) resolveOwnerProcLocked(stateRel, gen string, live []privateProc) (privateProc, error) {
-	for _, name := range []string{"guardian.pid.json", "shim.pid.json"} {
-		rel := path.Join(stateRel, name)
-		data, err := readStageRegular(o.stageFD, rel, 64<<10)
-		if err != nil {
-			continue
+func (o *hostObserver) resolveOwnerProcLocked(stateRels []string, gen string, live []privateProc) (privateProc, error) {
+	liveByPID := make(map[uint64]privateProc, len(live))
+	for _, p := range live {
+		liveByPID[p.PID] = p
+	}
+	for _, stateRel := range stateRels {
+		for _, name := range []string{"guardian.pid.json", "shim.pid.json"} {
+			rel := path.Join(stateRel, name)
+			data, err := readStageRegular(o.stageFD, rel, 64<<10)
+			if err != nil {
+				continue
+			}
+			var rec struct {
+				PID        int    `json:"pid"`
+				Generation string `json:"generation"`
+			}
+			if err := json.Unmarshal(data, &rec); err != nil || rec.PID <= 0 {
+				continue
+			}
+			if gen != "" && rec.Generation != "" && rec.Generation != gen {
+				continue
+			}
+			liveProc, inUnit := liveByPID[uint64(rec.PID)]
+			if !inUnit {
+				continue
+			}
+			var pst unix.Stat_t
+			if err := unix.Stat(fmt.Sprintf("/proc/%d", rec.PID), &pst); err != nil || pst.Uid != o.cfg.serviceUID {
+				continue
+			}
+			cgPath, err := readProcCgroup(rec.PID)
+			if err != nil || !strings.HasSuffix(cgPath, "/"+o.unitService) {
+				continue
+			}
+			g := gen
+			if g == "" {
+				g = rec.Generation
+			}
+			liveProc.Generation = &g
+			return liveProc, nil
 		}
-		var rec struct {
-			PID        int    `json:"pid"`
-			Generation string `json:"generation"`
-		}
-		if err := json.Unmarshal(data, &rec); err != nil || rec.PID <= 0 {
-			continue
-		}
-		if gen != "" && rec.Generation != "" && rec.Generation != gen {
-			continue
-		}
-		birth, err := readProcBirthTicks(rec.PID)
-		if err != nil {
-			continue
-		}
-		execDigest, err := hashProcExe(rec.PID)
-		if err != nil {
-			continue
-		}
-		g := gen
-		if g == "" {
-			g = rec.Generation
-		}
-		return privateProc{PID: uint64(rec.PID), Birth: birth, Exec: execDigest, Generation: &g}, nil
 	}
 	if len(live) == 0 {
 		return privateProc{}, errors.New("no live owner process found")
@@ -1620,7 +1670,7 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 	if !cleanAbsolute(workspace) {
 		return errors.New("GITHUB_WORKSPACE is not set")
 	}
-	dupObs, err := unix.FcntlInt(uintptr(o.obsFD), unix.F_DUPFD, 3)
+	dupObs, err := unix.FcntlInt(uintptr(o.obsFD), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		return fmt.Errorf("dup observation dirfd: %w", err)
 	}
@@ -1632,6 +1682,12 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 		return fmt.Errorf("create oracle pipe: %w", err)
 	}
 	defer func() { _ = oracleR.Close() }()
+	if os.Geteuid() == 0 {
+		if err := unix.Fchown(int(oracleR.Fd()), int(o.cfg.serviceUID), int(o.cfg.serviceGID)); err != nil {
+			_ = oracleW.Close()
+			return fmt.Errorf("chown oracle pipe: %w", err)
+		}
+	}
 
 	payload := privateOraclePayload{
 		Schema:               1,
@@ -1667,28 +1723,44 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 	}
 	_ = oracleW.Close()
 
+	verifyHome, err := os.MkdirTemp(filepath.Dir(o.cfg.obsDir), "mg-verify-home.")
+	if err != nil {
+		return fmt.Errorf("create isolated verify home: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(verifyHome) }()
+	if err := os.Chmod(verifyHome, 0o700); err != nil {
+		return fmt.Errorf("chmod isolated verify home: %w", err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(verifyHome, int(o.cfg.serviceUID), int(o.cfg.serviceGID)); err != nil {
+			return fmt.Errorf("chown isolated verify home: %w", err)
+		}
+	}
+
 	wrapper := filepath.Join(workspace, "hack", "migration-evidence")
 	cmd := exec.CommandContext(ctx, wrapper, operationVerify, o.cfg.evidenceDir, o.cfg.revision, o.cfg.stageDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{obsFile, oracleR}
-	verifyHome := filepath.Join(o.cfg.stageDir, "home")
 	tmpDir := os.Getenv("TMPDIR")
 	if tmpDir == "" {
 		tmpDir = "/tmp"
 	}
-	cmd.Env = []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + verifyHome,
 		"TMPDIR=" + tmpDir,
-		"GOCACHE=" + os.Getenv("GOCACHE"),
-		"GOMODCACHE=" + os.Getenv("GOMODCACHE"),
-		"GOPATH=" + os.Getenv("GOPATH"),
 		"GOTOOLCHAIN=local",
 		"GOENV=off",
 		observerFDEnv + "=3",
 		oracleFDEnv + "=4",
 	}
+	for _, key := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	cmd.Env = env
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
@@ -2025,8 +2097,12 @@ func hashProcExe(pid int) (string, error) {
 	f := os.NewFile(uintptr(fd), "exe")
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, observeMaxBinaryFile+1)); err != nil {
+	n, err := io.Copy(h, io.LimitReader(f, observeMaxBinaryFile+1))
+	if err != nil {
 		return "", err
+	}
+	if n > observeMaxBinaryFile {
+		return "", errors.New("executable exceeds size bound")
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
