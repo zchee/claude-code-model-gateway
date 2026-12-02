@@ -20,29 +20,51 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	loginProxyTLinuxChildrenRetries    = 5
+	loginProxyTLinuxChildrenRetryPause = 10 * time.Millisecond
 )
 
 func loginProxyTDirectChildPIDs() ([]int, error) {
-	tids1, pids1, err := loginProxyTLinuxChildrenSnapshot()
-	if err != nil {
-		return nil, err
+	var unstableErr error
+	for attempt := range loginProxyTLinuxChildrenRetries {
+		tids1, pids1, err := loginProxyTLinuxChildrenSnapshot()
+		if err == nil {
+			var tids2, pids2 []int
+			tids2, pids2, err = loginProxyTLinuxChildrenSnapshot()
+			if err == nil {
+				switch {
+				case !slices.Equal(tids1, tids2):
+					unstableErr = errors.New("unstable thread set during direct child observation")
+				case !slices.Equal(pids1, pids2):
+					unstableErr = errors.New("unstable direct child set during observation")
+				default:
+					return pids1, nil
+				}
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			unstableErr = fmt.Errorf("unstable thread set during direct child observation: %w", err)
+		}
+		if attempt+1 < loginProxyTLinuxChildrenRetries {
+			timer := time.NewTimer(loginProxyTLinuxChildrenRetryPause)
+			<-timer.C
+			timer.Stop()
+		}
 	}
-	tids2, pids2, err := loginProxyTLinuxChildrenSnapshot()
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Equal(tids1, tids2) {
-		return nil, errors.New("unstable thread set during direct child observation")
-	}
-	if !slices.Equal(pids1, pids2) {
-		return nil, errors.New("unstable direct child set during observation")
-	}
-	return pids1, nil
+	return nil, unstableErr
 }
 
 func loginProxyTLinuxChildrenSnapshot() ([]int, []int, error) {
