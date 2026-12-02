@@ -17,12 +17,15 @@
 package migrate_test
 
 import (
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -186,13 +189,15 @@ process.exit(0);
 			}
 		}
 
-		// Stop any orphaned child daemon spawned before SIGKILL, then restore normal proxy script.
-		stopCmd := exec.CommandContext(ctx, assets.goCLIPath, "stop")
-		stopCmd.Dir = slot.proj
-		stopCmd.Env = envSlice(slot.env(""))
-		_ = stopCmd.Run()
+		// Stop any orphaned child daemon spawned before SIGKILL without touching intentionally-stopped.json,
+		// then restore the normal proxy script.
+		terminateSlotDaemons(t, slot)
 
 		slot.writeSupportExecutables(t)
+
+		if slot.hasMarker() {
+			t.Fatal("intentionally-stopped marker must remain absent before recovery rerun")
+		}
 
 		pendingGen := findSingleGenerationDir(t, slot.migrationJournalDir())
 		if pendingGen == "" {
@@ -251,4 +256,87 @@ func findSingleGenerationDir(t *testing.T, journalDir string) string {
 		}
 	}
 	return ""
+}
+
+func terminateSlotDaemons(t *testing.T, slot *rehSlot) {
+	t.Helper()
+
+	stateDir := filepath.Join(slot.home, ".claude", "model-gateway")
+	names := []string{"guardian", "shim", "proxy"}
+	seen := make(map[int]struct{})
+	for range 2 {
+		pids := make(map[int]struct{})
+		for _, name := range names {
+			jsonPath := filepath.Join(stateDir, name+".pid.json")
+			if raw, err := os.ReadFile(jsonPath); err == nil {
+				var rec struct {
+					PID int `json:"pid"`
+				}
+				if json.Unmarshal(raw, &rec) == nil && rec.PID > 1 {
+					pids[rec.PID] = struct{}{}
+				}
+			}
+			pidPath := filepath.Join(stateDir, name+".pid")
+			if raw, err := os.ReadFile(pidPath); err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 1 {
+					pids[pid] = struct{}{}
+				}
+			}
+		}
+		for pid := range seen {
+			delete(pids, pid)
+		}
+		if len(pids) == 0 {
+			break
+		}
+		maps.Copy(seen, pids)
+		sorted := slices.Sorted(maps.Keys(pids))
+		for _, pid := range sorted {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+		termDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(termDeadline) {
+			alive := false
+			for _, pid := range sorted {
+				if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		for _, pid := range sorted {
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		killDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(killDeadline) {
+			alive := false
+			for _, pid := range sorted {
+				if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		for _, pid := range sorted {
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("daemon pid %d remained alive after SIGKILL", pid)
+			}
+		}
+	}
+
+	for _, name := range names {
+		_ = os.Remove(filepath.Join(stateDir, name+".pid.json"))
+		_ = os.Remove(filepath.Join(stateDir, name+".pid"))
+	}
+	_ = os.Remove(filepath.Join(stateDir, "gateway.sock"))
 }
