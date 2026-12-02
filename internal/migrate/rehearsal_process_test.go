@@ -1162,7 +1162,7 @@ func (s *rehSlot) buildAdapter(t *testing.T, oldPluginEnabledOverride *bool) gat
 			OldManifestHookCmd: `node "${CLAUDE_PLUGIN_ROOT}/hooks/registry-writer.js"`,
 			NewManifestRoot:    s.assets.newPluginRoot,
 			NewManifestHookCmd: `sh "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh"`,
-			SettingsReadyCmd:   `node "$HOME/.claude/model-gateway/model-gateway.js" readiness-gate`,
+			SettingsReadyCmd:   fmt.Sprintf("node %q readiness-gate", s.launcher),
 			AllowAbsentStable:  allowAbsentStable,
 		},
 	}
@@ -1221,6 +1221,7 @@ func seedInitialSlotState(t *testing.T, s *rehSlot, caseName string) {
 		reg2URL = rehLegacyBaseURL
 	}
 
+	legacyReadyCmd := fmt.Sprintf("node %q readiness-gate", s.launcher)
 	userDoc := map[string]any{
 		"env": map[string]any{
 			"ANTHROPIC_BASE_URL":                         userURL,
@@ -1236,7 +1237,7 @@ func seedInitialSlotState(t *testing.T, s *rehSlot, caseName string) {
 					"hooks": []any{
 						map[string]any{
 							"type":    "command",
-							"command": `node "$HOME/.claude/model-gateway/model-gateway.js" readiness-gate`,
+							"command": legacyReadyCmd,
 						},
 					},
 				},
@@ -1246,7 +1247,7 @@ func seedInitialSlotState(t *testing.T, s *rehSlot, caseName string) {
 					"hooks": []any{
 						map[string]any{
 							"type":    "command",
-							"command": `node "$HOME/.claude/model-gateway/model-gateway.js" readiness-gate`,
+							"command": legacyReadyCmd,
 						},
 					},
 				},
