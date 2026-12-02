@@ -815,3 +815,91 @@ func engTTruncateRestoreAtIntent(t *testing.T, jDir string, lines []string, cutI
 	engTWriteFile(t, filepath.Join(jDir, "events.jsonl"), interrupted, 0o600)
 	return interrupted
 }
+
+func TestForwardOpenStartUnresolvedIdentityLeavesJournalUnchanged(t *testing.T) {
+	cases := map[string]struct {
+		obsState string
+		obsGen   string
+		obsErr   error
+	}{
+		"error: foreign listener leaves open start journal byte-identical": {
+			obsState: "foreign",
+		},
+		"error: unknown listener leaves open start journal byte-identical": {
+			obsState: "unknown",
+		},
+		"error: observe error leaves open start journal byte-identical": {
+			obsState: "unknown",
+			obsErr:   errors.New("process probe inconclusive"),
+		},
+		"error: serving different generation leaves open start journal byte-identical": {
+			obsState: "serving",
+			obsGen:   "different-generation",
+		},
+	}
+
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := engTNewFixture(t, "start")
+			var out, errOut bytes.Buffer
+			if code := migrate.Forward(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
+				t.Fatalf("Forward failed: code=%d stderr=%q", code, errOut.String())
+			}
+			jDir, manifest, events, _ := engTLatestJournal(t, f.opts.StateDir)
+			lines := strings.Split(strings.TrimSuffix(string(events), "\n"), "\n")
+			startIdx := slices.IndexFunc(lines, func(l string) bool {
+				return strings.Contains(l, `"action":"intent","op":"start"`)
+			})
+			if startIdx < 0 {
+				t.Fatalf("no start intent in:\n%s", events)
+			}
+			prefix := []byte(strings.Join(lines[:startIdx+1], "\n") + "\n")
+			eventsPath := filepath.Join(jDir, "events.jsonl")
+			engTWriteFile(t, eventsPath, prefix, 0o600)
+			if st, err := migrate.InspectJournal(manifest, prefix); err != nil || st.Phase != "forward" || st.PendingOp != "start" {
+				t.Fatalf("InspectJournal(open start) = (%+v, %v)", st, err)
+			}
+
+			f.startCalls = nil
+			f.stopCalls = nil
+			f.observeState = tt.obsState
+			f.observeErr = tt.obsErr
+			if tt.obsGen != "" {
+				f.observeRecord.Generation = tt.obsGen
+			} else {
+				f.observeRecord = procinfo.Record{}
+			}
+
+			out.Reset()
+			errOut.Reset()
+			code := migrate.Forward(t.Context(), f.opts, f.effects(), &out, &errOut)
+			if code != 1 {
+				t.Errorf("Forward = %d, want 1", code)
+			}
+			if diff := gocmp.Diff("", out.String()); diff != "" {
+				t.Errorf("stdout mismatch (-want +got):\n%s", diff)
+			}
+			wantErr := "model-gateway: migration refused: launch identity unresolved.\n"
+			if diff := gocmp.Diff(wantErr, errOut.String()); diff != "" {
+				t.Errorf("stderr mismatch (-want +got):\n%s", diff)
+			}
+			if len(f.startCalls) != 0 {
+				t.Errorf("Start called on unresolved identity: %v", f.startCalls)
+			}
+			if len(f.stopCalls) != 0 {
+				t.Errorf("Stop called on unresolved identity: %v", f.stopCalls)
+			}
+
+			_, afterManifest, afterEvents, st := engTLatestJournal(t, f.opts.StateDir)
+			if !bytes.Equal(afterManifest, manifest) {
+				t.Errorf("manifest.json mutated:\nbefore: %s\nafter:  %s", manifest, afterManifest)
+			}
+			if !bytes.Equal(afterEvents, prefix) {
+				t.Errorf("events.jsonl mutated:\nbefore:\n%s\nafter:\n%s", prefix, afterEvents)
+			}
+			if st.Phase != "forward" || st.PendingOp != "start" {
+				t.Errorf("journal state = %+v, want forward with pending start", st)
+			}
+		})
+	}
+}

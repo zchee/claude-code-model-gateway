@@ -393,3 +393,124 @@ func TestDoctorGoogleAIAndGeminiFast(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorPreMigrationLegacyShim(t *testing.T) {
+	const (
+		legacyProxyBody   = `{"object":"list","data":[{"id":"google-ai/gemini-4-carbon","display_name":"google-ai/gemini-4-carbon (google-ai)"}]}`
+		legacyListingBody = `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"}]}`
+		legacyHealthBody  = `{"ok":true,"version":"0.56.3","supervisorVersion":"0.56.3","models":1,"proxyRecovery":true}`
+	)
+
+	writeLegacyRegistry := func(t *testing.T, f *docCliTFixture) {
+		t.Helper()
+		regPath := filepath.Join(f.home, ".claude", "plugins", "installed_plugins.json")
+		installPath := filepath.Join(f.root, "legacy-plugin")
+		payload := fmt.Sprintf(`{"version":2,"plugins":{"model-gateway@eigenwise-toolshed":[{"installPath":%q}]}}`+"\n", installPath)
+		docCliTWriteFile(t, regPath, payload, 0o600)
+	}
+
+	tests := map[string]struct {
+		opts            docCliTOptions
+		legacyRegistry  bool
+		proxyDown       bool
+		wantCode        int
+		wantLogSubstrs  []string
+		wantErrSubstrs  []string
+		forbidErrSubstr []string
+	}{
+		"success: pre-migration legacy home with stale 0.56.3 shim serving older models exits zero": {
+			opts: docCliTOptions{
+				proxyModelsBody:     legacyProxyBody,
+				listingHealthBody:   legacyHealthBody,
+				listingModelsStatus: http.StatusOK,
+				listingModelsBody:   legacyListingBody,
+			},
+			legacyRegistry: true,
+			wantCode:       0,
+			wantLogSubstrs: []string{
+				"Codex readiness: serving-version-mismatch",
+				"serving shim version: 0.56.3",
+				"model-gateway: VERSION MISMATCH: CLI " + docCliTVersion + ", serving shim 0.56.3.",
+				"live shim model ids: pre-migration shim differs from installed policy;",
+			},
+			forbidErrSubstr: []string{
+				"model-gateway: FAIL: live shim model ids differ from policy",
+			},
+		},
+		"error: pre-migration legacy home with proxy-down still exits one": {
+			opts: docCliTOptions{
+				proxyModelsBody:     legacyProxyBody,
+				listingHealthBody:   legacyHealthBody,
+				listingModelsStatus: http.StatusOK,
+				listingModelsBody:   legacyListingBody,
+			},
+			legacyRegistry: true,
+			proxyDown:      true,
+			wantCode:       1,
+			wantLogSubstrs: []string{
+				"Codex readiness: proxy-down",
+				"serving shim version: 0.56.3",
+			},
+		},
+		"error: eligible home with stale 0.56.3 shim and mismatched live models still exits one": {
+			opts: docCliTOptions{
+				proxyModelsBody:     legacyProxyBody,
+				listingHealthBody:   legacyHealthBody,
+				listingModelsStatus: http.StatusOK,
+				listingModelsBody:   legacyListingBody,
+			},
+			legacyRegistry: false,
+			wantCode:       1,
+			wantLogSubstrs: []string{
+				"Codex readiness: serving-version-mismatch",
+			},
+			wantErrSubstrs: []string{
+				"model-gateway: FAIL: live shim model ids differ from policy;",
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := docCliTNewFixture(t, tt.opts)
+			docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
+			if tt.legacyRegistry {
+				writeLegacyRegistry(t, f)
+			}
+			if tt.proxyDown {
+				downProxy := docCliTStartListener(t, f.env, docCliTJSONHandler(map[string]struct {
+					status int
+					body   string
+				}{
+					"GET /v1/models": {status: http.StatusServiceUnavailable},
+				}))
+				f.env["CODEX_GATEWAY_PROXY_PORT"] = downProxy.port
+			}
+
+			code, ok := docCliTRun(t, t.Context(), f.call())
+			if !ok {
+				return
+			}
+			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
+				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
+			}
+			logText := f.log.String()
+			errText := f.errs.String()
+			for _, want := range tt.wantLogSubstrs {
+				if !strings.Contains(logText, want) {
+					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
+				}
+			}
+			for _, want := range tt.wantErrSubstrs {
+				if !strings.Contains(errText, want) {
+					t.Errorf("stderr missing %q\ngot stderr:\n%s", want, errText)
+				}
+			}
+			for _, forbid := range tt.forbidErrSubstr {
+				if strings.Contains(errText, forbid) {
+					t.Errorf("stderr unexpectedly contained %q\ngot stderr:\n%s", forbid, errText)
+				}
+			}
+		})
+	}
+}

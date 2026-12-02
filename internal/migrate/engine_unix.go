@@ -50,6 +50,8 @@ const (
 	startPollTimeout = 42 * time.Second
 )
 
+var errLaunchIdentityUnresolved = errors.New("launch identity unresolved")
+
 type installBackupRecord struct {
 	Path string `json:"path"`
 	Dev  uint64 `json:"dev"`
@@ -871,6 +873,10 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		case opStart:
 			ok, err := completeStartIntent(ctx, fx, jDir, r.generation)
 			if err != nil || !ok {
+				if errors.Is(err, errLaunchIdentityUnresolved) {
+					writeRefusal(errOut, errLaunchIdentityUnresolved.Error())
+					return 1
+				}
 				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
 			}
 			ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &r.generation)
@@ -1057,7 +1063,7 @@ func applyForwardItem(ctx context.Context, fx Effects, jDir, endState string, it
 func completeStartIntent(ctx context.Context, fx Effects, jDir, generation string) (bool, error) {
 	state, rec, err := fx.Observe(ctx, generation, jDir)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %w", errLaunchIdentityUnresolved, err)
 	}
 	if state == "serving" && rec.Generation == generation {
 		return true, nil
@@ -1067,18 +1073,24 @@ func completeStartIntent(ctx context.Context, fx Effects, jDir, generation strin
 			return false, err
 		}
 	} else if state != "pending" {
+		if state == "foreign" || state == "unknown" || state == "serving" {
+			return false, errLaunchIdentityUnresolved
+		}
 		return false, fmt.Errorf("unexpected start state %q", state)
 	}
 	deadline := time.Now().Add(startPollTimeout)
 	for {
 		state, rec, err := fx.Observe(ctx, generation, jDir)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("%w: %w", errLaunchIdentityUnresolved, err)
 		}
 		if state == "serving" && rec.Generation == generation {
 			return true, nil
 		}
 		if state != "pending" {
+			if state == "foreign" || state == "unknown" || state == "serving" {
+				return false, errLaunchIdentityUnresolved
+			}
 			return false, fmt.Errorf("unexpected start state %q", state)
 		}
 		if time.Now().After(deadline) {

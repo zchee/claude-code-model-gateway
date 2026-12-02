@@ -739,6 +739,7 @@ func reportLiveShimModelPolicy(
 	windows policy.Windows,
 	shimIDs []string,
 	shimErr error,
+	legacyPreMigration bool,
 ) bool {
 	if shimErr != nil {
 		logf("live shim model ids: unavailable (%s)", shimErr.Error())
@@ -775,6 +776,12 @@ func reportLiveShimModelPolicy(
 	}
 	if len(missing) == 0 && len(extra) == 0 {
 		logf("live shim model ids: PASS (match the installed policy)")
+		return false
+	}
+	if legacyPreMigration {
+		logf("live shim model ids: pre-migration shim differs from installed policy; missing: %s; extra: %s (expected until migration replaces the shim).",
+			cmp.Or(strings.Join(missing, ", "), "none"),
+			cmp.Or(strings.Join(extra, ", "), "none"))
 		return false
 	}
 	errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.",

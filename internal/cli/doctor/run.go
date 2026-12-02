@@ -133,12 +133,19 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		reportProxyProviders(logf, lookup, resolver, proxyBin, stableCmd, proxyRoutes, authStates, llamaState, studioState, shimRows, policyResolver)
 	}
 
+	legacyPreMigration := false
+	if checks != nil && checks.ShimRunning && !checks.ServingVersionMatches {
+		if eligible, eligErr := selfinstall.Eligible(resolver); eligErr == nil && !eligible {
+			legacyPreMigration = true
+		}
+	}
+
 	if snapshotErr == nil {
 		if err := statuscore.Report(call, snapshot); err != nil {
 			errf("model-gateway: %v", err)
 			failed = true
 		}
-		if !snapshot.Codex.Ready {
+		if !snapshot.Codex.Ready && (!legacyPreMigration || snapshot.Codex.State != "serving-version-mismatch") {
 			failed = true
 		}
 	}
@@ -171,7 +178,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	if reportPins(logf, errf, store, pinInputs) {
 		failed = true
 	}
-	if reportLiveShimModelPolicy(logf, errf, call, lookup, stateDir, pinInputs, policyResolver, modelInputs.Windows, shimIDs, shimErr) {
+	if reportLiveShimModelPolicy(logf, errf, call, lookup, stateDir, pinInputs, policyResolver, modelInputs.Windows, shimIDs, shimErr, legacyPreMigration) {
 		failed = true
 	}
 	if reportWiringAndLegacy(logf, errf, resolver, store, lookup, docs, defs, defaultURL) {
