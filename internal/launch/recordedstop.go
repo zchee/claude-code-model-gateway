@@ -15,12 +15,15 @@
 package launch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -58,6 +61,8 @@ type recordedStop struct {
 	StableCommand string
 	// Processes samples the identity of the expected process number; production passes the Authority's own probe.
 	Processes ownership.Processes
+	// Warn receives the retirement notice when a stale guardian record is retired; nil discards it.
+	Warn io.Writer
 	// Stop asks for the stop of the process the record name names, expected being the record the caller expects
 	// there; production passes ownership.Authority.Stop, and nothing else signals.
 	Stop func(ctx context.Context, name string, expected procinfo.Record) error
@@ -368,7 +373,7 @@ func (s recordedStop) awaitExit(ctx, obs context.Context, exp procinfo.Record, d
 			return "", ctxErr
 		}
 		if gone {
-			return s.retire(ctx, obs, exp, deadline)
+			return s.retire(ctx, obs, exp, deadline, retirementReason(exp, id, err))
 		}
 		pause := min(stopPollInterval, time.Until(deadline))
 		if pause <= 0 {
@@ -391,7 +396,7 @@ func (s recordedStop) awaitExit(ctx, obs context.Context, exp procinfo.Record, d
 // retire disposes of exp's record once exp's lifetime is proven gone, with what remains of obs. The record read
 // confirms, rejects or retires exp; it never makes another publication the target. A read or a removal that returns
 // at or after the deadline is not an in-budget result, so the stop is unfinished with the deadline's error.
-func (s recordedStop) retire(ctx, obs context.Context, exp procinfo.Record, deadline time.Time) (string, error) {
+func (s recordedStop) retire(ctx, obs context.Context, exp procinfo.Record, deadline time.Time, reason string) (string, error) {
 	late := s.unfinished(exp, context.DeadlineExceeded)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -438,7 +443,7 @@ func (s recordedStop) retire(ctx, obs context.Context, exp procinfo.Record, dead
 	}
 	// The removal compares exp itself under the store's exclusion, so a record published after the read above is
 	// another supervisor's and is kept.
-	_, err = s.RemoveIf(obs, guardianRecord, exp)
+	removed, err := s.RemoveIf(obs, guardianRecord, exp)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", ctxErr
 	}
@@ -454,6 +459,12 @@ func (s recordedStop) retire(ctx, obs context.Context, exp procinfo.Record, dead
 			return "", ctxErr
 		}
 		return failure, nil
+	}
+	if removed && reason != "" && s.Warn != nil {
+		_, _ = fmt.Fprintf(s.Warn, "model-gateway: pid record %s retired because %s\n", guardianRecord, reason)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 	}
 	return "", nil
 }
@@ -532,6 +543,18 @@ func lifetimeGone(exp procinfo.Record, id procinfo.Identity, err error) bool {
 		return errors.Is(err, fs.ErrNotExist)
 	}
 	return id.PID == exp.PID && id.StartToken != "" && exp.StartToken != "" && id.StartToken != exp.StartToken
+}
+
+func retirementReason(exp procinfo.Record, id procinfo.Identity, err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Sprintf("PID %d is gone", exp.PID)
+	case err == nil && id.PID == exp.PID && exp.StartToken != "" && id.StartToken != "" && id.StartToken != exp.StartToken:
+		cmd := cmp.Or(strings.Join(id.Argv, " "), "not a gateway process")
+		return fmt.Sprintf("PID %d no longer belongs to this gateway: %s", exp.PID, cmd)
+	default:
+		return ""
+	}
 }
 
 // recordPresent reports whether a record read returned a record: a nil error, or a mirror repair failure, which the

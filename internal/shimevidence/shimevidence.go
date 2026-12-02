@@ -67,26 +67,30 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 		resolvePanic, fetchPanic any
 		wg                       sync.WaitGroup
 	)
-	wg.Go(func() {
-		defer func() {
-			if p := recover(); p != nil {
-				resolvePanic = p
-				cancelFetch()
-			}
-		}()
-		owner, err = r.Authority.Resolve(resolveCtx, recordName, r.PublicPort)
-	})
-	wg.Go(func() {
-		defer func() {
-			if p := recover(); p != nil {
-				fetchPanic = p
-				cancelResolve()
-			}
-		}()
-		if r.FetchHealth != nil {
+	if r.PublicPort == 0 {
+		owner = ownership.Owner{Class: ownership.Unowned}
+	} else {
+		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					resolvePanic = p
+					cancelFetch()
+				}
+			}()
+			owner, err = r.Authority.Resolve(resolveCtx, recordName, r.PublicPort)
+		})
+	}
+	if r.FetchHealth != nil && r.HealthPort != 0 {
+		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					fetchPanic = p
+					cancelResolve()
+				}
+			}()
 			health = r.FetchHealth(fetchCtx, r.HealthPort)
-		}
-	})
+		})
+	}
 	wg.Wait()
 	if resolvePanic != nil {
 		panic(resolvePanic)

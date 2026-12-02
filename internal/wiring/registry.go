@@ -523,15 +523,27 @@ func (s Store) PinDisagreements() ([]Disagreement, []Pruned, error) {
 // Only the configured default gateway URL is accepted as the target; the retired compatibility URL is rejected
 // before scanning or rewriting the project registry, while legacy entries remain recognized as owned.
 func (s Store) Reconcile(target string, confirm bool) (conflicting, reconciled []Registration, err error) {
+	conflicting, reconciled, _, err = s.reconcile(target, confirm)
+	return conflicting, reconciled, err
+}
+
+// ReconcileResults lists projects wired to a conflicting gateway URL and returns the per-file edit
+// results (including preserved non-owned user pins) for each reconciled project.
+func (s Store) ReconcileResults(target string, confirm bool) (conflicting []Registration, reconciled []EditResult, err error) {
+	conflicting, _, results, err := s.reconcile(target, confirm)
+	return conflicting, results, err
+}
+
+func (s Store) reconcile(target string, confirm bool) (conflicting, reconciledRegs []Registration, reconciled []EditResult, err error) {
 	if target == compatBaseURL {
-		return nil, nil, fmt.Errorf("Cannot reconcile project wiring to retired compatibility base URL: %s", target) //nolint:staticcheck // Matches the source's user-facing wording for target errors.
+		return nil, nil, nil, fmt.Errorf("Cannot reconcile project wiring to retired compatibility base URL: %s", target) //nolint:staticcheck // Matches the source's user-facing wording for target errors.
 	}
 	if target != s.defaultBaseURL() {
-		return nil, nil, fmt.Errorf("Cannot reconcile project wiring to unknown base URL: %s", target) //nolint:staticcheck // The message is the source's user-facing wording.
+		return nil, nil, nil, fmt.Errorf("Cannot reconcile project wiring to unknown base URL: %s", target) //nolint:staticcheck // The message is the source's user-facing wording.
 	}
 	wirings, _, err := s.report(false)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, w := range wirings {
 		if w.Value != target {
@@ -539,38 +551,45 @@ func (s Store) Reconcile(target string, confirm bool) (conflicting, reconciled [
 		}
 	}
 	if !confirm {
-		return conflicting, nil, nil
+		return conflicting, nil, nil, nil
 	}
 	for _, w := range conflicting {
-		removed, err := s.removeOwnedWiring(w.File, target)
+		removed, preserved, err := s.removeOwnedWiring(w.File, target)
 		if err != nil {
-			return conflicting, reconciled, err
+			return conflicting, reconciledRegs, reconciled, err
 		}
 		if removed {
-			reconciled = append(reconciled, w)
+			reconciledRegs = append(reconciledRegs, w)
+			reconciled = append(reconciled, EditResult{
+				File:          w.File,
+				Changed:       true,
+				PreservedPins: preserved,
+			})
 		}
 	}
 	if _, _, err := s.report(false); err != nil {
-		return conflicting, reconciled, err
+		return conflicting, reconciledRegs, reconciled, err
 	}
-	return conflicting, reconciled, nil
+	return conflicting, reconciledRegs, reconciled, nil
 }
 
 // removeOwnedWiring removes the owned entries of a project wired to a conflicting owned URL (lib/settings-wiring.js:333-342).
-func (s Store) removeOwnedWiring(file, target string) (bool, error) {
+func (s Store) removeOwnedWiring(file, target string) (bool, []string, error) {
 	doc, err := readSettingsForWrite(file)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	value, ok := doc.envValue(baseURLKey)
 	if !s.ours(value, ok) || wtf8(value.Text) == target {
-		return false, nil
+		return false, nil, nil
 	}
 	env, _ := doc.env()
 	if len(s.ownedEntries(env)) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
-	return s.writeSettingsInfo(file, func(doc *document, info fs.FileInfo) error {
+	var preserved []string
+	changed, err := s.writeSettingsInfo(file, func(doc *document, info fs.FileInfo) error {
+		preserved = nil
 		if info == nil {
 			return errUnchanged
 		}
@@ -582,7 +601,12 @@ func (s Store) removeOwnedWiring(file, target string) (bool, error) {
 		if len(s.ownedEntries(env)) == 0 {
 			return errUnchanged
 		}
-		_, err := s.removeOwned(doc, false)
-		return err
+		var removeErr error
+		preserved, removeErr = s.removeOwned(doc, false)
+		return removeErr
 	})
+	if !changed || err != nil {
+		return changed, nil, err
+	}
+	return true, preserved, nil
 }

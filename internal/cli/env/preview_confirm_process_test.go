@@ -28,14 +28,17 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 	const previewFooter = "project files were not changed. To confirm cleanup, invoke env --write-user --reconcile for the model-gateway-owned entries shown above.\n"
 
 	tests := map[string]struct {
-		extraEnv      map[string]string
-		projects      []string
-		projectBodies map[string]string
-		args          []string
-		flags         map[string]bool
-		wantReconcile string
-		expectCleaned bool
-		jsonOut       bool
+		extraEnv          map[string]string
+		projects          []string
+		projectBodies     map[string]string
+		args              []string
+		flags             map[string]bool
+		wantPrefix        string
+		wantReconcile     string
+		wantPreservedOpus string
+		wantDroppedFable  bool
+		expectCleaned     bool
+		jsonOut           bool
 	}{
 		"success: --write-user preview with zero conflicts writes default URL without reconcile lines": {
 			extraEnv: map[string]string{"CODEX_GATEWAY_PORT": "19123"},
@@ -99,6 +102,38 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 				"  {p1}\n" +
 				previewFooter,
 		},
+		"success: --write-user --reconcile preserves non-owned user pin while removing owned wiring": {
+			projects: []string{"p1"},
+			projectBodies: map[string]string{
+				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18763","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
+			},
+			flags:         map[string]bool{"--write-user": true, "--reconcile": true},
+			expectCleaned: true,
+			wantPrefix:    "skipped {p1}: ANTHROPIC_DEFAULT_OPUS_MODEL=user-opus (pin value is not gateway-owned)\n",
+			wantReconcile: "1 recorded project-local wiring entry overrides the user-scoped URL:\n" +
+				"  {p1}\n" +
+				"model-gateway: preserved user pins in {p1}: ANTHROPIC_DEFAULT_OPUS_MODEL\n" +
+				"removed model-gateway-owned wiring from 1 project\n",
+			wantPreservedOpus: "user-opus",
+			wantDroppedFable:  true,
+		},
+		"success: --write-user --reconcile --json routes preserved user pin warning to stderr": {
+			projects: []string{"p1"},
+			projectBodies: map[string]string{
+				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18763","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
+			},
+			args:          []string{"--json"},
+			flags:         map[string]bool{"--write-user": true, "--reconcile": true},
+			expectCleaned: true,
+			jsonOut:       true,
+			wantPrefix:    "skipped {p1}: ANTHROPIC_DEFAULT_OPUS_MODEL=user-opus (pin value is not gateway-owned)\n",
+			wantReconcile: "1 recorded project-local wiring entry overrides the user-scoped URL:\n" +
+				"  {p1}\n" +
+				"model-gateway: preserved user pins in {p1}: ANTHROPIC_DEFAULT_OPUS_MODEL\n" +
+				"removed model-gateway-owned wiring from 1 project\n",
+			wantPreservedOpus: "user-opus",
+			wantDroppedFable:  true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -133,11 +168,13 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 			}
 
 			got := f.run(t, tt.args, tt.flags)
+			prefixMsg := tt.wantPrefix
 			reconcileMsg := tt.wantReconcile
 			for _, name := range tt.projects {
+				prefixMsg = strings.ReplaceAll(prefixMsg, "{"+name+"}", localFiles[name])
 				reconcileMsg = strings.ReplaceAll(reconcileMsg, "{"+name+"}", localFiles[name])
 			}
-			wantLog := "written to " + f.userSettings + "\n" + envCLITRestartLine + reconcileMsg
+			wantLog := prefixMsg + "written to " + f.userSettings + "\n" + envCLITRestartLine + reconcileMsg
 			want := envCLITOutcome{Code: 0, Stdout: wantLog}
 			if tt.jsonOut {
 				want = envCLITOutcome{Code: 0, Stderr: wantLog}
@@ -165,6 +202,14 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 				}
 				if envMap["KEEP"] == "" {
 					t.Errorf("confirmed reconcile dropped personal KEEP in %s: %v", local, envMap)
+				}
+				if tt.wantPreservedOpus != "" && envMap["ANTHROPIC_DEFAULT_OPUS_MODEL"] != tt.wantPreservedOpus {
+					t.Errorf("confirmed reconcile opus pin in %s = %v, want %q", local, envMap["ANTHROPIC_DEFAULT_OPUS_MODEL"], tt.wantPreservedOpus)
+				}
+				if tt.wantDroppedFable {
+					if _, ok := envMap["ANTHROPIC_DEFAULT_FABLE_MODEL"]; ok {
+						t.Errorf("confirmed reconcile kept owned fable pin in %s: %v", local, envMap)
+					}
 				}
 			}
 		})

@@ -314,49 +314,114 @@ func TestEnsureUserAliasLegacyMigration(t *testing.T) {
 
 func TestEnsureServingVersionMismatchClearsPreserveRunning(t *testing.T) {
 	tests := map[string]struct {
-		servingMarker string
-		wantPreserve  bool
+		proxyOutput      string
+		servingMarker    string
+		quiet            bool
+		restartOK        bool
+		wantRestartCall  bool
+		wantPrevVersion  string
+		wantPreserve     bool
+		wantForceRestart bool
+		wantLogSubstr    string
 	}{
-		"success: matching serving version preserves running supervisor": {
-			servingMarker: "0.2.0\n",
-			wantPreserve:  true,
+		"success: matching v-prefixed serving version leaves PreserveRunning false without restarting proxy": {
+			proxyOutput:      "v24.11.1",
+			servingMarker:    "24.11.1\n",
+			quiet:            true,
+			wantRestartCall:  false,
+			wantPreserve:     false,
+			wantForceRestart: false,
 		},
-		"success: differing serving version clears PreserveRunning": {
-			servingMarker: "0.1.0\n",
-			wantPreserve:  false,
+		"success: absent serving marker leaves PreserveRunning false without restarting proxy": {
+			proxyOutput:      "0.2.0",
+			servingMarker:    "",
+			quiet:            true,
+			wantRestartCall:  false,
+			wantPreserve:     false,
+			wantForceRestart: false,
 		},
-		"success: absent serving marker preserves running supervisor": {
-			servingMarker: "",
-			wantPreserve:  true,
+		"success: differing serving version restarted under live supervisor sets PreserveRunning true": {
+			proxyOutput:      "v0.2.0",
+			servingMarker:    "0.1.0\n",
+			quiet:            false,
+			restartOK:        true,
+			wantRestartCall:  true,
+			wantPrevVersion:  "0.1.0",
+			wantPreserve:     true,
+			wantForceRestart: false,
+		},
+		"success: differing serving version when proxy restart fails clears PreserveRunning and logs in plain mode": {
+			proxyOutput:      "0.2.0",
+			servingMarker:    "0.1.0\n",
+			quiet:            false,
+			restartOK:        false,
+			wantRestartCall:  true,
+			wantPrevVersion:  "0.1.0",
+			wantPreserve:     false,
+			wantForceRestart: false,
+			wantLogSubstr:    "proxy on disk: 0.2.0   serving: 0.1.0   restarts on next `ensure`",
+		},
+		"success: differing serving version when proxy restart fails suppresses plain log in quiet mode": {
+			proxyOutput:      "0.2.0",
+			servingMarker:    "0.1.0\n",
+			quiet:            true,
+			restartOK:        false,
+			wantRestartCall:  true,
+			wantPrevVersion:  "0.1.0",
+			wantPreserve:     false,
+			wantForceRestart: false,
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			f := setupCliTNewEnsureFixture(t)
-			setupCliTWriteFile(t, f.proxyBin, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.2.0; exit 0; fi\nexit 0\n", 0o700)
+			setupCliTWriteFile(t, f.proxyBin, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo "+tt.proxyOutput+"; exit 0; fi\nexit 0\n", 0o700)
 			setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
 			if tt.servingMarker != "" {
 				setupCliTWriteFile(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), tt.servingMarker, 0o600)
 			}
 
-			gotPreserve := !tt.wantPreserve
+			var gotReq launch.StartRequest
+			var restartCalled bool
+			var gotPrevVersion string
 			lc := setupCliTBaseLifecycle()
 			lc.ProbeVersion = nil
+			lc.RestartProxy = func(_ context.Context, _ cmdctx.Call, previousVersion string) (bool, error) {
+				restartCalled = true
+				gotPrevVersion = previousVersion
+				return tt.restartOK, nil
+			}
 			lc.Start = func(_ context.Context, _ cmdctx.Call, req launch.StartRequest, _ func(string)) (launch.Outcome, error) {
-				gotPreserve = req.PreserveRunning
+				gotReq = req
 				return launch.Outcome{OK: true}, nil
 			}
 
-			code, ok := setupCliTRunSafe(t, ensure.WithLifecycle(t.Context(), lc), f.call(), true)
+			code, ok := setupCliTRunSafe(t, ensure.WithLifecycle(t.Context(), lc), f.call(), tt.quiet)
 			if !ok {
 				return
 			}
 			if diff := gocmp.Diff(0, code); diff != "" {
 				t.Fatalf("exit code (-want +got):\n%s; stderr=%q", diff, f.stderr.String())
 			}
-			if diff := gocmp.Diff(tt.wantPreserve, gotPreserve); diff != "" {
+			if diff := gocmp.Diff(tt.wantRestartCall, restartCalled); diff != "" {
+				t.Errorf("RestartProxy called mismatch (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tt.wantPrevVersion, gotPrevVersion); diff != "" {
+				t.Errorf("RestartProxy previousVersion mismatch (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tt.wantPreserve, gotReq.PreserveRunning); diff != "" {
 				t.Errorf("StartRequest.PreserveRunning mismatch (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tt.wantForceRestart, gotReq.ForceRestart); diff != "" {
+				t.Errorf("StartRequest.ForceRestart mismatch (-want +got):\n%s", diff)
+			}
+			if tt.wantLogSubstr != "" {
+				if !strings.Contains(f.stdout.String(), tt.wantLogSubstr) {
+					t.Errorf("plain stdout missing %q: %q", tt.wantLogSubstr, f.stdout.String())
+				}
+			} else if strings.Contains(f.stdout.String(), "restarts on next") || strings.Contains(f.stderr.String(), "restarts on next") {
+				t.Errorf("unexpected proxy restart fallback log: stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 			}
 		})
 	}

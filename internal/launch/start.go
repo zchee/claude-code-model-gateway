@@ -266,12 +266,18 @@ func (g Gateway) replaceStop(
 	files lifecycle.Files,
 	expected procinfo.Record,
 ) (string, error) {
-	validation, err := g.Authority.Resolve(ctx, guardianRecord, g.PublicPort)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
-	if err != nil {
-		validation = unidentifiedOwner(g.PublicPort, validation.PID)
+	var validation ownership.Owner
+	if g.PublicPort == 0 {
+		validation = ownership.Owner{Class: ownership.Unowned}
+	} else {
+		var resolveErr error
+		validation, resolveErr = g.Authority.Resolve(ctx, guardianRecord, g.PublicPort)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if resolveErr != nil {
+			validation = unidentifiedOwner(g.PublicPort, validation.PID)
+		}
 	}
 	op := req.Operation
 	if op == "" {
@@ -301,12 +307,14 @@ func (g Gateway) replaceStop(
 	if failure != "" {
 		return failure, nil
 	}
-	unreleased, err := rs.awaitRelease(ctx, validation.PID, time.Now().Add(replaceStopBudget))
-	if err != nil {
-		return "", err
-	}
-	if unreleased != "" {
-		return unreleased, nil
+	if g.PublicPort != 0 {
+		unreleased, err := rs.awaitRelease(ctx, validation.PID, time.Now().Add(replaceStopBudget))
+		if err != nil {
+			return "", err
+		}
+		if unreleased != "" {
+			return unreleased, nil
+		}
 	}
 	if err := rs.orphans(ctx); err != nil {
 		return "", err

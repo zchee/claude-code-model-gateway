@@ -55,7 +55,7 @@ In [classification.tsv](../../test/conformance/classification.tsv), `package` is
 | phase-3 | **phase gate** | T3.7 | T3.7 | 3 | 0 |
 | phase-4 | `internal/catalog` | T4.4 | T4.4 | 16 | 8 |
 | phase-4 | `internal/cli/contextwindow` | T4.3 | T4.3 | 2 | 1 |
-| phase-4 | `internal/cli/ensure` | T4.2 | T4.2 | 22 | 10 |
+| phase-4 | `internal/cli/ensure` | T4.2 | T4.2 | 22 | 8 |
 | phase-4 | `internal/cli/env` | T4.3 | T4.3 | 17 | 16 |
 | phase-4 | `internal/cli/login` | T4.2 | T4.2 | 1 | 0 |
 | phase-4 | `internal/cli/setup` | T4.1 | T4.1 | 13 | 0 |

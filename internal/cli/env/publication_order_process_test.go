@@ -138,11 +138,13 @@ exit 1
 
 			staleOpus := "opus pinned by override to claude-opus-5-5[1m]; catalog has claude-opus-5-6[1m]; pin --opus default follows the catalog\n"
 			movedSonnet := "model-gateway: sonnet pin moved claude-sonnet-5-5[1m] -> claude-sonnet-5-6[1m]\n"
+			syncedOther := "updated gateway pins in " + otherLocal + "\n"
 			idxStale := strings.Index(got.Stdout, staleOpus)
 			idxMoved := strings.Index(got.Stdout, movedSonnet)
+			idxSynced := strings.Index(got.Stdout, syncedOther)
 			idxWritten := strings.Index(got.Stdout, "written to "+f.localSettings+"\n")
-			if idxStale < 0 || idxMoved < 0 || idxWritten < 0 || idxStale >= idxMoved || idxMoved >= idxWritten {
-				t.Errorf("unexpected stdout order (stale=%d, moved=%d, written=%d):\n%s", idxStale, idxMoved, idxWritten, got.Stdout)
+			if idxStale < 0 || idxMoved < 0 || idxSynced < 0 || idxWritten < 0 || idxStale >= idxMoved || idxMoved >= idxSynced || idxSynced >= idxWritten {
+				t.Errorf("unexpected stdout order (stale=%d, moved=%d, synced=%d, written=%d):\n%s", idxStale, idxMoved, idxSynced, idxWritten, got.Stdout)
 			}
 			if !strings.HasSuffix(got.Stdout, envCLITRestartLine) {
 				t.Errorf("stdout missing restart line:\n%s", got.Stdout)

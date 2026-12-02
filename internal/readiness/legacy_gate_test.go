@@ -63,19 +63,14 @@ func setupCliTRunLegacyGate(t *testing.T, ctx context.Context, call cmdctx.Call)
 	return code, completed
 }
 
-// TestLegacyReadinessGate exercises readinessgate.Run externally to avoid package cycles while asserting zero HTTP dials, zero recovery launches, legacy endpoint/home messages, and disabled precedence.
+// TestLegacyReadinessGate exercises readinessgate.Run externally to avoid package cycles while asserting zero HTTP dials, zero recovery launches, legacy endpoint messages, and disabled precedence.
 func TestLegacyReadinessGate(t *testing.T) {
-	const (
-		legacyURLMsg  = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire.\n"
-		legacyHomeMsg = "Model Gateway cannot maintain this legacy installation. Run migrate before using the Go readiness gate.\n"
-	)
+	const legacyURLMsg = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire.\n"
 	tests := map[string]struct {
-		event          string
-		settings       string
-		legacyRegistry bool
-		symlinkHome    bool
-		wantCode       int
-		wantErrSub     string
+		event      string
+		settings   string
+		wantCode   int
+		wantErrSub string
 	}{
 		"error: legacy URL in project settings refuses with event code 2 and zero dials": {
 			event:      "UserPromptSubmit",
@@ -89,33 +84,17 @@ func TestLegacyReadinessGate(t *testing.T) {
 			wantCode:   1,
 			wantErrSub: legacyURLMsg,
 		},
-		"error: default endpoint on uncommitted legacy home refuses maintenance": {
-			event:          "UserPromptSubmit",
-			settings:       `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
-			legacyRegistry: true,
-			wantCode:       2,
-			wantErrSub:     legacyHomeMsg,
+		"success: explicit plugin disable overrides legacy URL": {
+			event:      "UserPromptSubmit",
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"},"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}`,
+			wantCode:   0,
+			wantErrSub: "Model Gateway recovery is explicitly disabled;",
 		},
-		"success: explicit plugin disable overrides both legacy home and legacy URL": {
-			event:          "UserPromptSubmit",
-			settings:       `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"},"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}`,
-			legacyRegistry: true,
-			wantCode:       0,
-			wantErrSub:     "Model Gateway recovery is explicitly disabled;",
-		},
-		"error: unwired settings on uncommitted legacy home refuses maintenance": {
-			event:          "SessionStart",
-			settings:       `{}`,
-			legacyRegistry: true,
-			wantCode:       1,
-			wantErrSub:     legacyHomeMsg,
-		},
-		"error: symlinked gateway home reports cannot verify installation path": {
-			event:       "UserPromptSubmit",
-			settings:    `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
-			symlinkHome: true,
-			wantCode:    2,
-			wantErrSub:  "cannot verify model-gateway installation at ",
+		"error: unrelated plugin disabled with legacy URL still refuses with event code 2 and zero dials": {
+			event:      "UserPromptSubmit",
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"},"enabledPlugins":{"other-plugin@market":false}}`,
+			wantCode:   2,
+			wantErrSub: legacyURLMsg,
 		},
 	}
 
@@ -132,20 +111,6 @@ func TestLegacyReadinessGate(t *testing.T) {
 			setupCliTWrite(t, exe, "#!/bin/sh\necho 1.2.3\n", 0o700)
 			if err := os.MkdirAll(proj, 0o700); err != nil {
 				t.Fatal(err)
-			}
-			if tt.symlinkHome {
-				_ = os.RemoveAll(gatewayHome)
-				target := filepath.Join(root, "symlink-target")
-				if err := os.MkdirAll(target, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(target, gatewayHome); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tt.legacyRegistry {
-				reg := filepath.Join(home, ".claude", "plugins", "installed_plugins.json")
-				setupCliTWrite(t, reg, `{"plugins":{"model-gateway@eigenwise-toolshed":[{"version":"0.52.0","scope":"user","installPath":"/installs/0.52.0"}]}}`, 0o600)
 			}
 
 			var healthDials atomic.Int32

@@ -23,9 +23,11 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
@@ -166,9 +168,7 @@ func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int,
 	}
 	results, editErr := store.EditEnv(scope, true)
 	for _, r := range results {
-		if len(r.PreservedPins) > 0 {
-			_, _ = fmt.Fprintf(call.Streams.Log, "model-gateway: preserved user pins in %s: %s\n", r.File, strings.Join(r.PreservedPins, ", "))
-		}
+		reportPreservedPins(call.Streams.Log, r)
 		if r.Changed {
 			_, _ = fmt.Fprintf(call.Streams.Log, "removed from %s\n", r.File)
 		}
@@ -230,9 +230,11 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 		Lookup:  call.Lookup,
 		Pins:    wiringPins(after.PinEnv(), mergeOwned(before.Owned(), after.Owned())),
 	}
-	if _, err := store.SyncPins(); err != nil {
+	changes, err := store.SyncPins()
+	if err != nil {
 		return fail(1, err)
 	}
+	reportSyncPins(call.Streams.Log, changes)
 	if err := refreshRegisteredClaudeWindow(call, store, stateDir); err != nil {
 		return fail(1, err)
 	}
@@ -255,9 +257,12 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 
 	if scope == "user" {
 		target := store.EnvBlock("default")[0].Value
-		conflicting, reconciled, err := store.Reconcile(target, reconcile)
+		conflicting, reconciled, err := store.ReconcileResults(target, reconcile)
 		reportConflictHeader(call.Streams.Log, conflicting)
 		if reconcile {
+			for _, r := range reconciled {
+				reportPreservedPins(call.Streams.Log, r)
+			}
 			reportReconciled(call.Streams.Log, len(reconciled))
 		} else if len(conflicting) > 0 && err == nil {
 			_, _ = fmt.Fprintln(call.Streams.Log, "project files were not changed. To confirm cleanup, invoke env --write-user --reconcile for the model-gateway-owned entries shown above.")
@@ -467,4 +472,84 @@ func reportReconciled(w io.Writer, n int) {
 		noun = "project"
 	}
 	_, _ = fmt.Fprintf(w, "removed model-gateway-owned wiring from %d %s\n", n, noun)
+}
+
+func reportPreservedPins(w io.Writer, r wiring.EditResult) {
+	if len(r.PreservedPins) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "model-gateway: preserved user pins in %s: %s\n", r.File, strings.Join(r.PreservedPins, ", "))
+}
+
+func reportSyncPins(w io.Writer, changes wiring.Changes) {
+	for _, changed := range changes.Changed {
+		_, _ = fmt.Fprintf(w, "updated gateway pins in %s\n", changed)
+	}
+	for _, skipped := range changes.Skipped {
+		detail := skipped.Reason
+		if skipped.Key != "" {
+			detail = skipped.Key + "=" + displaySkippedValue(skipped.Value)
+		}
+		_, _ = fmt.Fprintf(w, "skipped %s: %s (%s)\n", skipped.File, detail, skipped.Reason)
+	}
+	for _, pruned := range changes.Pruned {
+		_, _ = fmt.Fprintf(w, "pruned registered project %s: %s\n", pruned.Project, pruned.Reason)
+	}
+}
+
+// displaySkippedValue formats a skipped JSON env value using JavaScript's String conversion.
+func displaySkippedValue(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return v
+	case float64:
+		return formatJSNumber(v)
+	case bool:
+		return strconv.FormatBool(v)
+	case jsonx.WireValue:
+		return wireDisplay(v)
+	}
+	return fmt.Sprint(value)
+}
+
+func wireDisplay(v jsonx.WireValue) string {
+	switch v.Kind {
+	case '"':
+		return string(utf16.Decode(v.Text))
+	case '0':
+		return formatJSNumber(v.Number)
+	case 't':
+		return "true"
+	case 'f':
+		return "false"
+	case 'n':
+		return "null"
+	case '[':
+		parts := make([]string, len(v.Elements))
+		for i, e := range v.Elements {
+			if e.Kind != 'n' {
+				parts[i] = wireDisplay(e)
+			}
+		}
+		return strings.Join(parts, ",")
+	}
+	return "[object Object]"
+}
+
+func formatJSNumber(n float64) string {
+	switch {
+	case math.IsInf(n, 1):
+		return "Infinity"
+	case math.IsInf(n, -1):
+		return "-Infinity"
+	case math.IsNaN(n):
+		return "NaN"
+	}
+	data, err := jsonx.EncodeWire(jsonx.WireValue{Kind: '0', Number: n})
+	if err != nil {
+		return "NaN"
+	}
+	return string(data)
 }

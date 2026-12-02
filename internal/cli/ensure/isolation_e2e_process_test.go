@@ -777,9 +777,9 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 	}
 }
 
-// TestEnsureVersionChangeRestartReplacementProxy verifies that a proxy-serving-version mismatch restarts the
-// supervisor, places the replacement proxy under the live supervisor, updates proxy-serving-version.txt, and
-// preserves those assertions when initial proxy readiness is delayed.
+// TestEnsureVersionChangeRestartReplacementProxy verifies that a proxy-serving-version mismatch keeps the live
+// supervisor running, stops only the outdated proxy so the supervisor spawns a replacement proxy underneath itself,
+// updates proxy-serving-version.txt, and preserves those assertions when initial proxy readiness is delayed.
 func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 	tests := map[string]struct {
 		delayMS int
@@ -841,16 +841,27 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 					ensOut.String(), ensErr.String(), ensLog.String(), ensureTReadGuardianLog(f.stateDir))
 			}
 
-			newSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), origSupPID, 10*time.Second)
 			newProxyPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "proxy.pid"), origProxyPID, 10*time.Second)
 			ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
+
+			rawSupPID, err := os.ReadFile(filepath.Join(f.stateDir, "guardian.pid"))
+			if err != nil {
+				t.Fatalf("read guardian.pid: %v", err)
+			}
+			gotSupPID, err := strconv.Atoi(strings.TrimSpace(string(rawSupPID)))
+			if err != nil {
+				t.Fatalf("parse guardian.pid %q: %v", string(rawSupPID), err)
+			}
+			if diff := gocmp.Diff(origSupPID, gotSupPID); diff != "" {
+				t.Fatalf("guardian.pid changed across proxy version-change restart (-want +got):\n%s", diff)
+			}
 
 			table, err := procinfo.New(nil).Table(t.Context())
 			if err != nil {
 				t.Fatalf("procinfo.Table: %v", err)
 			}
-			if !ensureTIsDescendant(table, newProxyPID, newSupPID) {
-				t.Errorf("replacement proxy %d is not a descendant of live supervisor %d", newProxyPID, newSupPID)
+			if !ensureTIsDescendant(table, newProxyPID, origSupPID) {
+				t.Errorf("replacement proxy %d is not a descendant of live supervisor %d", newProxyPID, origSupPID)
 			}
 
 			stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -858,7 +869,7 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			if stopText, stopErr := f.gateway("1.0.0", io.Discard, true).Stop(stopCtx); stopErr != nil || stopText != "" {
 				t.Fatalf("Stop failed: text=%q err=%v", stopText, stopErr)
 			}
-			ensureTAwaitProcessGone(t, newSupPID, 5*time.Second)
+			ensureTAwaitProcessGone(t, origSupPID, 5*time.Second)
 			ensureTAwaitProcessGone(t, newProxyPID, 5*time.Second)
 		})
 	}

@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -56,7 +55,6 @@ const (
 
 	disabledNotice = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.\n"
 	legacyURLMsg   = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire.\n"
-	legacyHomeMsg  = "Model Gateway cannot maintain this legacy installation. Run migrate before using the Go readiness gate.\n"
 )
 
 // Lifecycle supplies injectable collaborators for tests; nil fields use production implementations.
@@ -125,27 +123,12 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	}
 
 	pol := readiness.Policy(call.Lookup, settings, gatewayPluginID)
-	explicitlyDisabled := isPluginDisabled(settings, gatewayPluginID)
 	switch pol {
 	case "disabled":
 		_, _ = io.WriteString(errOut, disabledNotice)
 		return 0
 	case "legacy":
 		_, _ = io.WriteString(errOut, legacyURLMsg)
-		return eventExitCode(event)
-	}
-
-	allowed, eligErr := selfinstall.Eligible(effPaths)
-	if eligErr != nil {
-		writeGuidance(errOut, stableCmd, formatInstallError(eligErr))
-		return eventExitCode(event)
-	}
-	if !allowed {
-		if explicitlyDisabled {
-			_, _ = io.WriteString(errOut, disabledNotice)
-			return 0
-		}
-		_, _ = io.WriteString(errOut, legacyHomeMsg)
 		return eventExitCode(event)
 	}
 
@@ -358,15 +341,6 @@ func objectMember(obj jsonx.WireValue, key string) (jsonx.WireValue, bool) {
 	return jsonx.WireValue{}, false
 }
 
-func isPluginDisabled(settings []readiness.Settings, pluginID string) bool {
-	for _, s := range settings {
-		if v, ok := s.EnabledPlugins[pluginID].(bool); ok {
-			return !v
-		}
-	}
-	return false
-}
-
 func fastPathHealthy(postCtx context.Context, lc Lifecycle, call cmdctx.Call, effPaths paths.Resolver, stateDir string) bool {
 	port := config.PublicPort.Get(call.Lookup)
 	if math.IsNaN(port) || port < 1 || port > math.MaxUint16 || port != math.Trunc(port) {
@@ -447,20 +421,6 @@ func toWiringPins(in pins.Inputs) wiring.Pins {
 		ownedLists[key] = slices.Sorted(maps.Keys(values))
 	}
 	return wiring.Pins{Current: current, Owned: ownedLists}
-}
-
-func formatInstallError(err error) string {
-	msg := err.Error()
-	if strings.HasPrefix(msg, "cannot ") || strings.HasPrefix(msg, "model-gateway") {
-		return msg
-	}
-	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
-		if pathErr.Err != nil {
-			return fmt.Sprintf("cannot verify model-gateway installation at %s: %v", pathErr.Path, pathErr.Err)
-		}
-		return fmt.Sprintf("cannot verify model-gateway installation at %s", pathErr.Path)
-	}
-	return msg
 }
 
 func writeGuidance(w io.Writer, stableCmd, reason string) {

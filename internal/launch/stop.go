@@ -60,13 +60,19 @@ func (g Gateway) stop(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	owner, err := g.Authority.Resolve(ctx, guardianRecord, g.PublicPort)
-	// A classification the caller's end interrupted is not a finding about the holder.
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
-	if err != nil {
-		owner = unidentifiedOwner(g.PublicPort, owner.PID)
+	var owner ownership.Owner
+	if g.PublicPort == 0 {
+		owner = ownership.Owner{Class: ownership.Unowned}
+	} else {
+		var resolveErr error
+		owner, resolveErr = g.Authority.Resolve(ctx, guardianRecord, g.PublicPort)
+		// A classification the caller's end interrupted is not a finding about the holder.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if resolveErr != nil {
+			owner = unidentifiedOwner(g.PublicPort, owner.PID)
+		}
 	}
 	switch owner.Class {
 	case ownership.Foreign, ownership.LegacyNode:
@@ -364,6 +370,7 @@ func (g Gateway) recordedStop() recordedStop {
 		Port:          g.PublicPort,
 		StableCommand: g.StableCommand,
 		Processes:     processes,
+		Warn:          g.Error,
 		Stop:          g.Authority.Stop,
 		Read:          g.Authority.Records.ReadContext,
 		RemoveIf:      g.Authority.Records.RemoveIfContext,

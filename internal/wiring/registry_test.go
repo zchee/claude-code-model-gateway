@@ -164,3 +164,29 @@ func TestRepairRegistersWiredProject(t *testing.T) {
 	check(t, f.Repair(report))
 	equal(t, 0, len(lines))
 }
+
+func TestReconcileResultsPreservedPins(t *testing.T) {
+	f := sandbox(t)
+	f.Pins.Current = []wiring.Entry{{Key: opus, Value: "owned"}, {Key: sonnet, Value: "owned-sonnet"}}
+	f.Pins.Owned = map[string][]string{opus: {"owned"}, sonnet: {"owned-sonnet"}}
+	putEnv(t, f.local, map[string]any{
+		base:                            compat,
+		opus:                            "owned",
+		sonnet:                          "my-model",
+		discovery:                       "1",
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
+	})
+	put(t, f.registry, encoded(t, map[string]any{"projects": []string{f.Project}}))
+
+	conflicts, reconciled, err := f.ReconcileResults(direct, true)
+	check(t, err)
+	wantReg := []wiring.Registration{{Project: f.Project, File: f.local, Value: compat}}
+	equal(t, wantReg, conflicts)
+	wantResults := []wiring.EditResult{{
+		File:          f.local,
+		Changed:       true,
+		PreservedPins: []string{sonnet},
+	}}
+	equal(t, wantResults, reconciled)
+	equal(t, map[string]any{sonnet: "my-model", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000"}, envAt(t, f.local))
+}

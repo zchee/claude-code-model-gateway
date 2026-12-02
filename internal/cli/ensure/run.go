@@ -26,6 +26,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,10 +46,12 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/pickerguard"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
 	"github.com/zchee/claude-code-model-gateway/internal/policy"
+	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
 	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
 	statuscore "github.com/zchee/claude-code-model-gateway/internal/status"
@@ -57,11 +60,14 @@ import (
 )
 
 const (
-	gatewayPluginID     = "model-gateway@claude-code-model-gateway"
-	minProxyVersion     = "0.1.14"
-	proxyProbeTimeout   = 10 * time.Second
-	proxyProbeByteLimit = 4096
-	maxSettingsBytes    = 1 << 20
+	gatewayPluginID      = "model-gateway@claude-code-model-gateway"
+	minProxyVersion      = "0.1.14"
+	proxyProbeTimeout    = 10 * time.Second
+	proxyProbeByteLimit  = 4096
+	proxyPortDialTimeout = 700 * time.Millisecond
+	proxyExitPollChecks  = 7
+	proxyExitPollDelay   = 100 * time.Millisecond
+	maxSettingsBytes     = 1 << 20
 
 	disabledMsg   = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.\n"
 	stoppedMsg    = "model-gateway is intentionally stopped; run start to resume.\n"
@@ -70,13 +76,14 @@ const (
 	unwiredMsg    = "model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user's ChatGPT/Codex models in the /model picker. See the model-gateway skill."
 )
 
-var semverTriplePattern = regexp.MustCompile(`\b(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\b`)
+var semverTriplePattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
 
 // Lifecycle supplies injectable collaborators for tests; nil fields use production implementations.
 type Lifecycle struct {
 	Start          func(ctx context.Context, call cmdctx.Call, req launch.StartRequest, notice func(string)) (launch.Outcome, error)
 	AppendCutShort func(ctx context.Context, stateDir string, pid int) error
 	ProbeVersion   func(ctx context.Context, proxyBin string, environ []string) (string, error)
+	RestartProxy   func(ctx context.Context, call cmdctx.Call, previousVersion string) (bool, error)
 	RunPickerGuard func(ctx context.Context, call cmdctx.Call) error
 	ReadStatus     func(ctx context.Context, call cmdctx.Call) (statuscore.Snapshot, error)
 	PrintStatus    func(call cmdctx.Call, snapshot statuscore.Snapshot) error
@@ -395,11 +402,24 @@ func runLocked(
 		warnIfOldProxy(errStream, onDiskVer)
 	}
 
-	preserveRunning := true
-	forceRestart := false
+	preserveRunning := false
 	if servingVer, hasMarker := readServingMarker(stateDir); hasMarker && onDiskVer != "" && servingVer != onDiskVer {
-		preserveRunning = false
-		forceRestart = true
+		var (
+			restarted  bool
+			restartErr error
+		)
+		if lc.RestartProxy != nil {
+			restarted, restartErr = lc.RestartProxy(ctx, effCall, servingVer)
+		} else {
+			restarted, restartErr = restartProxyForVersionChange(ctx, effCall, stateDir)
+		}
+		if restartErr != nil {
+			return abortAfterBuffer(restartErr)
+		}
+		if !restarted && !quiet {
+			logMsg(fmt.Sprintf("proxy on disk: %s   serving: %s   restarts on next `ensure`", onDiskVer, servingVer))
+		}
+		preserveRunning = restarted
 	}
 
 	req := launch.StartRequest{
@@ -407,7 +427,7 @@ func runLocked(
 		Quiet:           quiet,
 		ResumeIntent:    false,
 		PreserveRunning: preserveRunning,
-		ForceRestart:    forceRestart,
+		ForceRestart:    false,
 	}
 	staleNoticeFn := func(msg string) {
 		emitNotice(msg, errStream)
@@ -727,6 +747,123 @@ func readServingMarker(stateDir string) (string, bool) {
 		return "", false
 	}
 	return extractSemverTriple(trimmed), extractSemverTriple(trimmed) != ""
+}
+
+func restartProxyForVersionChange(ctx context.Context, call cmdctx.Call, stateDir string) (bool, error) {
+	// Do not overwrite proxy-serving-version.txt here; concurrent supervisor writes own that marker.
+	proxyPort, ok := parseValidPort(config.ProxyPort.Get(call.Lookup))
+	if !ok {
+		return false, nil
+	}
+	authority := ownership.Authority{
+		Records: ownership.Store{Root: stateDir},
+		Probe:   new(procinfo.New(call.Lookup)),
+		Legacy:  legacyPredicateFromPaths(call.Paths),
+	}
+	if tcpPortListening(ctx, proxyPort) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		owner, err := authority.Resolve(ctx, "proxy", proxyPort)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err != nil {
+			return false, nil
+		}
+		switch owner.Class {
+		case ownership.Ours:
+			if stopErr := authority.Stop(ctx, "proxy", owner.Record); stopErr != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return false, nil
+			}
+		case ownership.Unowned:
+		default:
+			return false, nil
+		}
+	} else if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	exited, err := waitForProxyPortExit(ctx, proxyPort)
+	if err != nil || !exited {
+		return false, err
+	}
+	publicPort, ok := parseValidPort(config.PublicPort.Get(call.Lookup))
+	if !ok {
+		return false, nil
+	}
+	supOwner, err := authority.Resolve(ctx, "guardian", publicPort)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return err == nil && supOwner.Class == ownership.Ours, nil
+}
+
+func waitForProxyPortExit(ctx context.Context, proxyPort uint16) (bool, error) {
+	for range proxyExitPollChecks {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if !tcpPortListening(ctx, proxyPort) {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return true, nil
+		}
+		timer := time.NewTimer(proxyExitPollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return false, nil
+}
+
+func tcpPortListening(ctx context.Context, port uint16) bool {
+	dialCtx, cancel := context.WithTimeout(ctx, proxyPortDialTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{Timeout: proxyPortDialTimeout}).DialContext(
+		dialCtx,
+		"tcp4",
+		net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))),
+	)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func parseValidPort(value float64) (uint16, bool) {
+	if math.IsNaN(value) || value < 1 || value > 65535 || value != math.Trunc(value) {
+		return 0, false
+	}
+	return uint16(value), true
+}
+
+func legacyPredicateFromPaths(resolver paths.Resolver) func([]string) (string, string, bool) {
+	home, err := resolver.GatewayHome()
+	if err != nil || !filepath.IsAbs(home) {
+		return nil
+	}
+	root, err := resolver.PluginRoot(filepath.Clean(home))
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	if registries, err := resolver.PluginRegistryPaths(); err == nil {
+		for _, registry := range registries {
+			dirs = append(dirs, filepath.Dir(registry))
+		}
+	}
+	return ownership.NodeGateway(root, dirs)
 }
 
 func sweepOldProxyBackups(binDir string) {
