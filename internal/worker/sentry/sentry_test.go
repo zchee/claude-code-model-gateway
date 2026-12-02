@@ -90,10 +90,13 @@ func TestResolveTarget(t *testing.T) {
 		cap     int64
 		want    *policy.Sentry
 	}{
-		"success: extended tier shares Codex key": {"claude-gpt-5.6-sol-ultrafast[1m]", "gpt-5.6-sol", 272000, &policy.Sentry{BackendWindow: 920012, CompactTrigger: 187000, Source: "cap"}},
-		"success: Grok keeps tier":                {"claude-grok-4.7-fast[1m]", "grok-4.7-fast", 0, &policy.Sentry{BackendWindow: 500000, CompactTrigger: 460000, Source: "derived"}},
-		"success: native Claude has no sentry":    {"claude-opus-5-5", "opus-5-5", 0, nil},
-		"success: no model uses default key":      {"", "default", 0, nil},
+		"success: extended tier shares Codex key":          {"claude-gpt-5.6-sol-ultrafast[1m]", "gpt-5.6-sol", 272000, &policy.Sentry{BackendWindow: 920012, CompactTrigger: 187000, Source: "cap"}},
+		"success: Grok keeps tier":                         {"claude-grok-4.7-fast[1m]", "grok-4.7-fast", 0, &policy.Sentry{BackendWindow: 500000, CompactTrigger: 460000, Source: "derived"}},
+		"success: Gemini 4 -fast shares bare key":          {"claude-gemini-4-carbon-fast[1m]", "gemini-4-carbon", 0, &policy.Sentry{BackendWindow: 1048576, CompactTrigger: 1008576, Source: "derived"}},
+		"success: Vertex Gemini 4 -fast shares vertex key": {"claude-vertex/gemini-4-carbon-fast[1m]", "vertex/gemini-4-carbon", 0, &policy.Sentry{BackendWindow: 1048576, CompactTrigger: 1008576, Source: "derived"}},
+		"success: Google AI Neon uses 512k trigger":        {"claude-google-ai/gemini-4-neon[1m]", "google-ai/gemini-4-neon", 0, &policy.Sentry{BackendWindow: 512000, CompactTrigger: 472000, Source: "derived"}},
+		"success: native Claude has no sentry":             {"claude-opus-5-5", "opus-5-5", 0, nil},
+		"success: no model uses default key":               {"", "default", 0, nil},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -375,4 +378,53 @@ func TestSentryStateRetention(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGeminiFastSharedSentryState(t *testing.T) {
+	mustTarget := func(id string) sentry.Target {
+		t.Helper()
+		target, err := sentry.ResolveTarget(policy.Resolver{}, id, 0, 0, 0)
+		if err != nil {
+			t.Fatalf("ResolveTarget(%q): %v", id, err)
+		}
+		if target.Policy == nil {
+			t.Fatalf("ResolveTarget(%q) returned nil Policy", id)
+		}
+		return target
+	}
+
+	bareBase := mustTarget("claude-gemini-4-carbon[1m]")
+	bareFast := mustTarget("claude-gemini-4-carbon-fast[1m]")
+	vertexBase := mustTarget("claude-vertex/gemini-4-carbon[1m]")
+	vertexFast := mustTarget("claude-vertex/gemini-4-carbon-fast[1m]")
+
+	if bareBase.Key != "gemini-4-carbon" || bareFast.Key != "gemini-4-carbon" {
+		t.Fatalf("unexpected bare keys: base=%q fast=%q", bareBase.Key, bareFast.Key)
+	}
+	if vertexBase.Key != "vertex/gemini-4-carbon" || vertexFast.Key != "vertex/gemini-4-carbon" {
+		t.Fatalf("unexpected vertex keys: base=%q fast=%q", vertexBase.Key, vertexFast.Key)
+	}
+	if bareBase.Key == vertexBase.Key {
+		t.Fatalf("bare and vertex keys collided: %q", bareBase.Key)
+	}
+
+	var s sentry.State
+	// Observing usage on bareBase arms a refusal for bareFast in the same session,
+	// while vertexBase and vertexFast remain isolated.
+	observe(&s, "session-a", bareBase, 1010000, false)
+	check(t, &s, "session-a", vertexFast, first, sentry.Crossing{})
+	check(t, &s, "session-a", bareFast, first, sentry.Crossing{Usage: 1010000, Trigger: 1008576})
+
+	// Learning a lower ceiling from bareBase overflow applies to bareFast across sessions,
+	// without changing the unlearned vertex spelling's trigger.
+	observe(&s, "learner", bareBase, 900000, false)
+	if got := s.Overflow("learner", bareBase, true); got != 900000 {
+		t.Fatalf("Overflow(learner) = %v, want 900000", got)
+	}
+	observe(&s, "reader", bareFast, 860001, false)
+	check(t, &s, "reader", bareFast, first, sentry.Crossing{Usage: 860001, Trigger: 860000})
+	observe(&s, "reader", vertexFast, 860001, false)
+	check(t, &s, "reader", vertexFast, first, sentry.Crossing{})
+	observe(&s, "reader", vertexFast, 1008577, false)
+	check(t, &s, "reader", vertexFast, first, sentry.Crossing{Usage: 1008577, Trigger: 1008576})
 }

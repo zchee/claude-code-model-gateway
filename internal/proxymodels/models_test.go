@@ -87,6 +87,16 @@ func TestParseListing(t *testing.T) {
 				{ID: "glm-5", Provider: "opencode"},
 			},
 		},
+		"success: google-ai rows": {
+			rows: `[
+				{"id":"google-ai/gemini-4-hydrogen","display_name":"google-ai/gemini-4-hydrogen (google-ai)"},
+				{"id":"google-ai/gemini-4-neon","display_name":"google-ai/gemini-4-neon (google-ai)"}
+			]`,
+			want: []proxymodels.Route{
+				{ID: "google-ai/gemini-4-hydrogen", Provider: "google-ai"},
+				{ID: "google-ai/gemini-4-neon", Provider: "google-ai"},
+			},
+		},
 		"success: only a well-formed suffix attributes a provider": {
 			rows: `[{"id":"a","display_name":"a (MixedCase)"},{"id":"b","display_name":"b (-x)"},{"id":"c","display_name":"c (x.y)"},{"id":"d","display_name":"d (x) trailing"},{"id":"gpt-other","display_name":"gpt-other (7-new)"}]`,
 			want: []proxymodels.Route{{ID: "gpt-other", Provider: "7-new"}},
@@ -124,7 +134,8 @@ func TestProviderLabel(t *testing.T) {
 		"success: opencode": {"opencode", "OpenCode"}, "success: kimi": {"kimi", "Kimi"}, "success: unknown": {"mistral", "Mistral"},
 		"success: codex": {"codex", "Codex"}, "success: cursor": {"cursor", "Cursor"}, "success: grok": {"grok", "Grok"},
 		"success: lmstudio": {"lmstudio", "LM Studio"}, "success: local": {"local", "Local GGUF"}, "success: muse": {"muse", "Muse"},
-		"success: vertex": {"vertex", "Vertex AI"}, "success: empty": {"", "Proxy"},
+		"success: google-ai": {"google-ai", "Google AI Ultra plan"},
+		"success: vertex":    {"vertex", "Vertex AI"}, "success: empty": {"", "Proxy"},
 		"success: capitalize constructor provider": {"constructor", "Constructor"},
 	}
 	for name, tt := range tests {
@@ -137,7 +148,10 @@ func TestProviderLabel(t *testing.T) {
 }
 
 func TestDisplayName(t *testing.T) {
-	tests := map[string]struct{ id, provider, want string }{"success: opencode": {"glm-5.3", "opencode", "glm-5.3 (OpenCode)"}}
+	tests := map[string]struct{ id, provider, want string }{
+		"success: opencode":  {"glm-5.3", "opencode", "glm-5.3 (OpenCode)"},
+		"success: google-ai": {"google-ai/gemini-4-carbon", "google-ai", "google-ai/gemini-4-carbon (Google AI Ultra plan)"},
+	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			if diff := gocmp.Diff(tt.want, proxymodels.DisplayName(tt.id, tt.provider)); diff != "" {

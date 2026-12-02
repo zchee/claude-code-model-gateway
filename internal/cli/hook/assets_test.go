@@ -419,6 +419,47 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 				}
 			},
 		},
+		// Catches a skill document that omits Google AI Ultra plan (google-ai),
+		// Gemini 4 -fast Priority PayGo tiers, or Gemini 400 token-limit overflow normalization.
+		"success: skill documents Google AI Ultra plan, Gemini 4 -fast PayGo, and Gemini 400 overflow": {
+			check: func(t *testing.T, root string) {
+				prose := hookaTAsset(t, root, hookaTSkillPath)
+				clauses := []struct {
+					label string
+					re    *regexp.Regexp
+				}{
+					{
+						label: "Google AI Ultra plan label and provider",
+						re:    regexp.MustCompile(`Google AI Ultra plan.*` + "`google-ai`" + `|` + "`google-ai`" + `.*Google AI Ultra plan`),
+					},
+					{
+						label: "google-ai sign-in and config-invalid settings",
+						re:    regexp.MustCompile(`google-ai auth login[\s\S]*google-ai auth status[\s\S]*config-invalid[\s\S]*googleAi[\s\S]*CCP_GOOGLE_AI_CLIENT_ID`),
+					},
+					{
+						label: "all five google-ai model rows",
+						re:    regexp.MustCompile(`google-ai/gemini-4-hydrogen[\s\S]*google-ai/gemini-4-carbon[\s\S]*google-ai/gemini-pro-orchestrator-carbon[\s\S]*google-ai/gemini-4-neon[\s\S]*google-ai/gemini-pro-orchestrator-neon`),
+					},
+					{
+						label: "Gemini 4 -fast Priority PayGo tiers",
+						re:    regexp.MustCompile(`claude-gemini-4-\*-fast\[1m\][\s\S]*claude-vertex/gemini-4-\*-fast\[1m\][\s\S]*1,048,576[\s\S]*service_tier`),
+					},
+					{
+						label: "gpt-6.2 ultrafast unmeasured default",
+						re:    regexp.MustCompile(`gpt-6\.2-astra-ultrafast[\s\S]*gpt-6\.2-sol-ultrafast[\s\S]*920,000`),
+					},
+					{
+						label: "Gemini 400 overflow normalization",
+						re:    regexp.MustCompile(`The input token count \(N\) exceeds the maximum number of tokens allowed \(M\)[\s\S]*HTTP 413 ` + "`request_too_large`"),
+					},
+				}
+				for _, c := range clauses {
+					if !c.re.MatchString(prose) {
+						t.Errorf("%s missing %s clause (want pattern /%s/)", hookaTSkillPath, c.label, c.re.String())
+					}
+				}
+			},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

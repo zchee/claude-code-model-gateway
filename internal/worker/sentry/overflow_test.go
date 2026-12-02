@@ -126,6 +126,10 @@ func TestParseOverflow(t *testing.T) {
 		"success: validate engine fields independently": {400, `{"error":{"type":"exceed_context_size_error","n_prompt_tokens":0,"n_ctx":10}}`, true, nil, new(10.0)},
 		"success: marker without counts":                {400, `{"error":{"message":"exceed_context_size_error"}}`, true, nil, nil},
 		"success: generic phrase":                       {502, "TOO MANY TOKENS", true, nil, nil},
+		"success: Gemini input token count overflow":    {400, `{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}`, true, nil, nil},
+		"success: Gemini phrase uppercase":              {400, "THE INPUT TOKEN COUNT (1200000) EXCEEDS THE MAXIMUM NUMBER OF TOKENS ALLOWED (1048576).", true, nil, nil},
+		"error: Gemini phrase non-ASCII Kelvin sign":    {400, "The input to\u212aen count (1200000) exceeds the maximum number of tokens allowed (1048576).", false, nil, nil},
+		"error: unrelated Gemini 400 payload":           {400, `{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}`, false, nil, nil},
 		"error: worded counts without marker":           {400, `{"error":{"message":"request (19 tokens) exceeds the available context size (10 tokens)"}}`, false, nil, nil},
 		"error: unrelated upstream failure":             {503, "restart", false, nil, nil},
 	}

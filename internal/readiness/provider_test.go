@@ -101,6 +101,18 @@ func TestProviderAuthState(t *testing.T) {
 			"error: OpenCode without a key": {
 				provider: "opencode", env: map[string]string{}, run: exitWith(99, nil), want: "auth-missing", spawns: 0,
 			},
+			"success: Google AI signed in without config or env": {
+				provider: "google-ai", env: map[string]string{}, run: exitWith(0, nil), want: "ready", spawns: 1,
+			},
+			"error: Google AI without a sign-in": {
+				provider: "google-ai", env: map[string]string{}, run: exitWith(1, nil), want: "auth-missing", spawns: 1,
+			},
+			"error: Google AI invalid OAuth client or setting": {
+				provider: "google-ai", env: map[string]string{}, run: exitWith(2, nil), want: "config-invalid", spawns: 1,
+			},
+			"error: Google AI status timed out": {
+				provider: "google-ai", env: map[string]string{}, run: exitWith(0, context.DeadlineExceeded), want: "auth-unknown", spawns: 1,
+			},
 		}
 
 		order := []string{
@@ -119,6 +131,10 @@ func TestProviderAuthState(t *testing.T) {
 			"success: OpenCode key in the proxy env var",
 			"success: OpenCode key in the OpenCode env var",
 			"error: OpenCode without a key",
+			"success: Google AI signed in without config or env",
+			"error: Google AI without a sign-in",
+			"error: Google AI invalid OAuth client or setting",
+			"error: Google AI status timed out",
 		}
 
 		for _, name := range order {
@@ -149,9 +165,23 @@ func TestProviderAuthState(t *testing.T) {
 			{"vertex", "auth", "status"},
 			{"vertex", "auth", "status"},
 			{"vertex", "auth", "status"},
+			{"google-ai", "auth", "status"},
+			{"google-ai", "auth", "status"},
+			{"google-ai", "auth", "status"},
+			{"google-ai", "auth", "status"},
 		}
 		if diff := gocmp.Diff(wantCalls, calls); diff != "" {
 			t.Errorf("recorded status calls mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("google_ai_always_invokes_status_without_runner_or_config", func(t *testing.T) {
+		if got := readiness.ProviderAuthState(t.Context(), "google-ai", readiness.ProviderAuthOptions{
+			Lookup:      lookupMap(nil),
+			ConfigDir:   filepath.Join(t.TempDir(), "absent"),
+			ProxyBinary: proxyBin,
+		}); got != "auth-unknown" {
+			t.Errorf("google-ai with nil RunStatus = %q, want %q", got, "auth-unknown")
 		}
 	})
 
@@ -344,6 +374,88 @@ func TestVertexReadiness(t *testing.T) {
 		}
 		if got := readiness.DescribeProviderAuth("muse", "auth-unknown", msgOpts); got != "status unavailable" {
 			t.Errorf("muse auth-unknown = %q, want %q", got, "status unavailable")
+		}
+	})
+}
+
+func TestGoogleAIAndConfigInvalidFallbackReadiness(t *testing.T) {
+	dir := t.TempDir()
+	proxyBin := filepath.Join(dir, "claude-code-proxy")
+	msgOpts := readiness.ProviderMessageOptions{
+		ConfigDir:   dir,
+		ProxyBinary: proxyBin,
+		CommandPath: filepath.Join(dir, "my gateway", "bin", "model-gateway"),
+	}
+	healthy := readiness.SharedChecks{ProxyBinary: true, ProxyModels: true, ShimRunning: true, ServingVersionMatches: true}
+	cfgFile := filepath.Join(dir, "config.json")
+
+	t.Run("google_ai_states", func(t *testing.T) {
+		tests := map[string]struct {
+			auth    string
+			message string
+			doctor  string
+		}{
+			"success: ready": {
+				auth:    "ready",
+				message: "Google AI Ultra plan readiness confirms local binary, /v1/models, a stored sign-in for the OAuth client in use, shim, and serving-version checks. It does not prove a streaming request will succeed.",
+				doctor:  "authenticated",
+			},
+			"error: auth missing": {
+				auth:    "auth-missing",
+				message: `claude-code-proxy has no Google AI Ultra plan sign-in. Run ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `.`,
+				doctor:  `MISSING (claude-code-proxy has no Google AI Ultra plan sign-in. Run ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `.)`,
+			},
+			"error: config invalid": {
+				auth:    "config-invalid",
+				message: `claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run ` + "`" + `"` + proxyBin + `" google-ai auth status` + "`" + ` to see which: sign in again with ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of ` + cfgFile + `.`,
+				doctor:  `NOT CONFIGURED (claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run ` + "`" + `"` + proxyBin + `" google-ai auth status` + "`" + ` to see which: sign in again with ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of ` + cfgFile + `.)`,
+			},
+			"error: auth unknown": {
+				auth:    "auth-unknown",
+				message: "claude-code-proxy could not report Google AI Ultra plan sign-in status.",
+				doctor:  "status unavailable",
+			},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				got := readiness.ProxyProviderReadiness("google-ai", healthy, func(string) string { return tt.auth }, msgOpts)
+				if got.State != tt.auth {
+					t.Errorf("State = %q, want %q", got.State, tt.auth)
+				}
+				if got.Ready != (tt.auth == "ready") {
+					t.Errorf("Ready = %v, want %v", got.Ready, tt.auth == "ready")
+				}
+				if diff := gocmp.Diff(tt.message, got.Message); diff != "" {
+					t.Errorf("ProxyProviderReadiness message mismatch (-want +got):\n%s", diff)
+				}
+				if diff := gocmp.Diff(tt.doctor, readiness.DescribeProviderAuth("google-ai", tt.auth, msgOpts)); diff != "" {
+					t.Errorf("DescribeProviderAuth mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown_provider_config_invalid_fallback", func(t *testing.T) {
+		tests := map[string]struct {
+			provider, label string
+		}{
+			"error: kimi config invalid":            {"kimi", "Kimi"},
+			"error: custom provider config invalid": {"custom-provider", "Custom-provider"},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				wantMsg := `claude-code-proxy reports a missing or invalid ` + tt.label + ` setting. Run ` + "`" + `"` + proxyBin + `" ` + tt.provider + ` auth status` + "`" + ` to see which setting.`
+				got := readiness.ProxyProviderReadiness(tt.provider, healthy, func(string) string { return "config-invalid" }, msgOpts)
+				if got.State != "config-invalid" || got.Ready {
+					t.Fatalf("unexpected readiness %+v", got)
+				}
+				if diff := gocmp.Diff(wantMsg, got.Message); diff != "" {
+					t.Errorf("fallback Message mismatch (-want +got):\n%s", diff)
+				}
+				if diff := gocmp.Diff("NOT CONFIGURED ("+wantMsg+")", readiness.DescribeProviderAuth(tt.provider, "config-invalid", msgOpts)); diff != "" {
+					t.Errorf("fallback DescribeProviderAuth mismatch (-want +got):\n%s", diff)
+				}
+			})
 		}
 	})
 }

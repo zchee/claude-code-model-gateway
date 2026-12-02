@@ -148,6 +148,7 @@ type docCliTOptions struct {
 	hostsContent        string
 	missingProxyBin     bool
 	codexUnauth         bool
+	googleAIAuthExit    int
 	missingClaudeBin    bool
 	claudeVersion       string
 	claudeVersionExit   int
@@ -259,9 +260,10 @@ func docCliTNewFixture(t *testing.T, opts docCliTOptions) *docCliTFixture {
 case "$1" in
   --version) printf 'claude-code-proxy 1.0.0\n'; exit 0 ;;
   codex) %s ;;
+  google-ai) exit %d ;;
 esac
 exit 0
-`, codexClause)
+`, codexClause, opts.googleAIAuthExit)
 		docCliTWriteFile(t, filepath.Join(stateDir, "bin", "claude-code-proxy"), script, 0o700)
 	}
 

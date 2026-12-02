@@ -98,6 +98,15 @@ func expectedRows() []policy.Model {
 	source = "claude-code-proxy dev c31326c 2026-11-12 docs/providers/vertex.md, quoting Google's input limit"
 	vertex(922000, 922000, "vertex/openai/", "gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna")
 	vertex(1048576, 1000000, "vertex/meta/", "muse-spark-1.3 muse-wonder-1.0 muse-ember-1.0")
+	googleAI := func(window, advertised int64, ids string) {
+		for id := range strings.FieldsSeq(ids) {
+			add("google-ai", "proxy", id, window, advertised, fmt.Sprintf("%s (context %d); not a live probe", source, window))
+		}
+	}
+	source = "Google's model list as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it"
+	googleAI(1048576, 1000000, "google-ai/gemini-4-hydrogen google-ai/gemini-4-carbon google-ai/gemini-pro-orchestrator-carbon")
+	source = `Google's Antigravity documentation ("up to 512K" for Gemini 4 Neon, read as 512000) as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it, below the 1048576 of Google's model list`
+	googleAI(512000, 512000, "google-ai/gemini-4-neon google-ai/gemini-pro-orchestrator-neon")
 	return append(rows, policy.Model{Backend: "anthropic", BackendID: "anthropic", Measurement: "upstream-managed native Anthropic passthrough", PickerAlias: "claude-anthropic", Sentry: "none"})
 }
 
