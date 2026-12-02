@@ -105,7 +105,7 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 		"success: --write-user --reconcile preserves non-owned user pin while removing owned wiring": {
 			projects: []string{"p1"},
 			projectBodies: map[string]string{
-				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18763","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
+				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
 			},
 			flags:         map[string]bool{"--write-user": true, "--reconcile": true},
 			expectCleaned: true,
@@ -120,7 +120,7 @@ func TestEnvPreviewAndConfirm(t *testing.T) {
 		"success: --write-user --reconcile --json routes preserved user pin warning to stderr": {
 			projects: []string{"p1"},
 			projectBodies: map[string]string{
-				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18763","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
+				"p1": `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1[1m]","KEEP":"v1"}}` + "\n",
 			},
 			args:          []string{"--json"},
 			flags:         map[string]bool{"--write-user": true, "--reconcile": true},
