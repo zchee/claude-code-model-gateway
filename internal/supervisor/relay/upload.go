@@ -77,7 +77,7 @@ func readBounded(body io.Reader, length int64) ([]byte, error) {
 	if length >= 0 {
 		ceiling = min(ceiling, length+1)
 	}
-	buf := make([]byte, 0, min(ceiling, 512))
+	buf := make([]byte, 0, min(ceiling, 64<<10))
 	limited := io.LimitReader(body, BodyLimit+1)
 	for {
 		if len(buf) == cap(buf) {

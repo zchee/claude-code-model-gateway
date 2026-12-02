@@ -211,6 +211,8 @@ func newTransport(opts Options, lifetime context.Context) *http.Transport {
 		MaxConnsPerHost:     64,
 		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:     idlePoolTimeout,
+		WriteBufferSize:     32 << 10,
+		ReadBufferSize:      32 << 10,
 		Protocols:           protocols,
 	}
 }

@@ -17,6 +17,7 @@ package sse
 import (
 	"bytes"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	sseframe "github.com/zchee/claude-code-model-gateway/internal/sse"
@@ -391,14 +392,56 @@ func (o *EventObserver) overflowIfNeeded() bool {
 	return true
 }
 
+var (
+	sseDataPrefix        = []byte("data:")
+	sseNewlineDataPrefix = []byte("\ndata:")
+	sseNewline           = []byte("\n")
+	sseCarriageReturn    = []byte("\r")
+)
+
+func frameDataBytes(frame []byte) ([]byte, bool) {
+	rest, found := bytes.CutPrefix(frame, sseDataPrefix)
+	if !found {
+		_, value, found := bytes.Cut(frame, sseNewlineDataPrefix)
+		if !found {
+			return nil, false
+		}
+		rest = value
+	}
+	line, _, terminated := bytes.Cut(rest, sseNewline)
+	if terminated {
+		line = bytes.TrimSuffix(line, sseCarriageReturn)
+	}
+	return line, true
+}
+
+func jsTrimStartBytes(b []byte) []byte {
+	for len(b) > 0 {
+		if b[0] < utf8.RuneSelf {
+			switch b[0] {
+			case '\t', '\n', '\v', '\f', '\r', ' ':
+				b = b[1:]
+				continue
+			}
+			break
+		}
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size <= 1 || !jsWhitespace(r) {
+			break
+		}
+		b = b[size:]
+	}
+	return b
+}
+
 // inspect observes the first data line of one frame when it holds JSON; anything else is ignored.
 func (o *EventObserver) inspect(frame []byte) {
-	data, ok := sseframe.Frame{Body: string(frame)}.Data()
-	raw := jsTrimStart(data)
-	if !ok || raw == "" || raw == "[DONE]" {
+	data, ok := frameDataBytes(frame)
+	raw := jsTrimStartBytes(data)
+	if !ok || len(raw) == 0 || string(raw) == "[DONE]" {
 		return
 	}
-	event, err := jsonx.DecodeWire([]byte(raw))
+	event, err := jsonx.DecodeWire(raw)
 	if err != nil || o.observe == nil {
 		return
 	}

@@ -145,49 +145,59 @@ const (
 // ill-formed UTF-8 bytes decode to U+FFFD as in Node and route normally) is refused with RefusalIllFormedModel. A
 // request settled before its body is inspected is never refused.
 func (s Snapshot) Classify(method, target string, body []byte) Decision {
+	d, _, _ := s.ClassifyWire(method, target, body)
+	return d
+}
+
+// ClassifyWire behaves identically to Classify and also returns the decoded wire document
+// and true when body was decoded as a single valid JSON document during classification.
+func (s Snapshot) ClassifyWire(method, target string, body []byte) (Decision, jsonx.WireValue, bool) {
 	path, _, _ := strings.Cut(target, "?")
 	switch {
 	case method == "POST" && path == "/drain":
-		return Decision{Branch: "drain"}
+		return Decision{Branch: "drain"}, jsonx.WireValue{}, false
 	case path == "/healthz":
-		return Decision{Branch: "health"}
+		return Decision{Branch: "health"}, jsonx.WireValue{}, false
 	case method == "GET" && path == "/v1/models":
-		return Decision{Branch: "models"}
+		return Decision{Branch: "models"}, jsonx.WireValue{}, false
 	case method == "HEAD":
-		return Decision{Branch: "head"}
+		return Decision{Branch: "head"}, jsonx.WireValue{}, false
 	}
 	if len(body) == 0 || !strings.HasPrefix(path, "/v1/messages") {
-		return Decision{Branch: "anthropic"}
+		return Decision{Branch: "anthropic"}, jsonx.WireValue{}, false
 	}
-	model, refusal, ok := requestedModel(body)
+	v, err := jsonx.DecodeWire(body)
+	if _, deep := errors.AsType[*jsonx.WireDepthError](err); deep {
+		return Decision{Branch: "refused", Reason: RefusalNestingDepth}, jsonx.WireValue{}, false
+	}
+	if err != nil {
+		return Decision{Branch: "anthropic"}, jsonx.WireValue{}, false
+	}
+	model, refusal, ok := requestedModelFromWire(v)
 	if refusal != "" {
-		return Decision{Branch: "refused", Reason: refusal}
+		return Decision{Branch: "refused", Reason: refusal}, v, true
 	}
 	if !ok {
-		return Decision{Branch: "anthropic"}
+		return Decision{Branch: "anthropic"}, v, true
 	}
 	// The proxy branch is taken only for a truthy base (lib/request-worker.js:2444).
 	if r, ok := s.ProxyID(model); ok && r.ID != "" {
-		return Decision{Branch: "proxy", Provider: r.Provider, Model: r.ID}
+		return Decision{Branch: "proxy", Provider: r.Provider, Model: r.ID}, v, true
 	}
 	if picker, ok := strings.CutPrefix(model, grokPrefix); ok {
-		return Decision{Branch: "grok", Provider: "grok", Model: s.grokModel(strings.TrimSuffix(picker, extendedSuffix))}
+		return Decision{Branch: "grok", Provider: "grok", Model: s.grokModel(strings.TrimSuffix(picker, extendedSuffix))}, v, true
 	}
-	return Decision{Branch: "anthropic"}
+	return Decision{Branch: "anthropic"}, v, true
 }
 
-// requestedModel returns the effective string model member of a single JSON object document, where the last member
-// wins when decoded names repeat. It returns RefusalNestingDepth when the first document opens more than 10,000 nested
-// containers, and RefusalIllFormedModel when the effective top-level model string holds an unpaired UTF-16 surrogate
-// (which cannot become a Go string without U+FFFD merging distinct spellings); passing either body through to the
-// default upstream could send a request to a recipient the client did not select. Any other syntax error, trailing
-// value, non-object document, or missing or non-string model reports ok == false with an empty refusal.
-func requestedModel(body []byte) (model, refusal string, ok bool) {
-	v, err := jsonx.DecodeWire(body)
-	if _, deep := errors.AsType[*jsonx.WireDepthError](err); deep {
-		return "", RefusalNestingDepth, false
-	}
-	if err != nil || v.Kind != '{' {
+// requestedModelFromWire returns the effective string model member of a decoded JSON value, where
+// the last member wins when decoded names repeat. It returns RefusalIllFormedModel when the
+// effective top-level model string holds an unpaired UTF-16 surrogate (which cannot become a Go
+// string without U+FFFD merging distinct spellings); passing either body through to the default
+// upstream could send a request to a recipient the client did not select. A non-object document,
+// or missing or non-string model reports ok == false with an empty refusal.
+func requestedModelFromWire(v jsonx.WireValue) (model, refusal string, ok bool) {
+	if v.Kind != '{' {
 		return "", "", false
 	}
 	for _, m := range v.Members {

@@ -19,12 +19,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -409,10 +409,18 @@ func writeRequest(conn io.Writer, r *http.Request, target, authority string, bod
 		}
 	}
 	bw := bufio.NewWriter(conn)
-	_, _ = fmt.Fprintf(bw, "%s %s HTTP/1.1\r\nHost: %s\r\n", r.Method, target, authority)
+	_, _ = bw.WriteString(r.Method)
+	_ = bw.WriteByte(' ')
+	_, _ = bw.WriteString(target)
+	_, _ = bw.WriteString(" HTTP/1.1\r\nHost: ")
+	_, _ = bw.WriteString(authority)
+	_, _ = bw.WriteString("\r\n")
 	_ = header.Write(bw)
 	if len(body) > 0 || r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
-		_, _ = fmt.Fprintf(bw, "Content-Length: %d\r\n", len(body))
+		var lenBuf [32]byte
+		_, _ = bw.WriteString("Content-Length: ")
+		_, _ = bw.Write(strconv.AppendInt(lenBuf[:0], int64(len(body)), 10))
+		_, _ = bw.WriteString("\r\n")
 	}
 	_, _ = bw.WriteString("Connection: close\r\n\r\n")
 	_, _ = bw.Write(body)
@@ -440,7 +448,7 @@ func readFinalHead(br *bufio.Reader, method string, gate *requestWriter) (*http.
 		}
 		switch {
 		case resp.StatusCode >= http.StatusOK:
-			return http.ReadResponse(bufio.NewReader(io.MultiReader(bytes.NewReader(head), br)), req)
+			return http.ReadResponse(bufio.NewReaderSize(io.MultiReader(bytes.NewReader(head), br), copyBuffer), req)
 		case resp.StatusCode < http.StatusContinue:
 			return nil, errInvalidStatus
 		case resp.StatusCode == http.StatusSwitchingProtocols:

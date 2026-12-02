@@ -193,13 +193,17 @@ func (c *composer) anthropic(client http.ResponseWriter, r *http.Request, _ rout
 		effort   string
 	)
 	if len(original) > 0 && strings.HasPrefix(path, messagesPath) {
-		if v, err := jsonx.DecodeWire(original); err == nil {
+		if v, ok := jsonx.WireFromContext(r.Context()); ok {
 			payload, parsed = v, true
-			if m := member(v, "model"); m.Kind == '"' {
+		} else if v, err := jsonx.DecodeWire(original); err == nil {
+			payload, parsed = v, true
+		}
+		if parsed {
+			if m := member(payload, "model"); m.Kind == '"' {
 				selected = text(m)
 				model = &selected
 			}
-			if e := member(member(v, "output_config"), "effort"); e.Kind == '"' {
+			if e := member(member(payload, "output_config"), "effort"); e.Kind == '"' {
 				effort = text(e)
 			}
 		}
@@ -251,7 +255,10 @@ func (c *composer) anthropic(client http.ResponseWriter, r *http.Request, _ rout
 // (lib/request-worker.js:2590-2647).
 func (c *composer) grok(client http.ResponseWriter, r *http.Request, snap route.Snapshot, d route.Decision, original []byte, admit admitFunc) (outcome.Result, error) {
 	w := newClientWriter(client, r.Context().Done())
-	payload, _ := jsonx.DecodeWire(original)
+	payload, hasWire := jsonx.WireFromContext(r.Context())
+	if !hasWire && len(original) > 0 {
+		payload, _ = jsonx.DecodeWire(original)
+	}
 	req := grok.Request{
 		RawBody:         original,
 		Path:            pathOnly(r),
@@ -474,6 +481,14 @@ func member(v jsonx.WireValue, name string) jsonx.WireValue {
 	if v.Kind != '{' {
 		return jsonx.WireValue{}
 	}
+	if isASCII(name) {
+		for _, m := range slices.Backward(v.Members) {
+			if sameASCII(m.Name, name) {
+				return m.Value
+			}
+		}
+		return jsonx.WireValue{}
+	}
 	want := utf16.Encode([]rune(name))
 	for _, m := range slices.Backward(v.Members) {
 		if slices.Equal(m.Name, want) {
@@ -481,6 +496,27 @@ func member(v jsonx.WireValue, name string) jsonx.WireValue {
 		}
 	}
 	return jsonx.WireValue{}
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func sameASCII(units []uint16, s string) bool {
+	if len(units) != len(s) {
+		return false
+	}
+	for i := range len(s) {
+		if units[i] != uint16(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func text(v jsonx.WireValue) string { return string(utf16.Decode(v.Text)) }

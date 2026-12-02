@@ -315,7 +315,7 @@ type conn struct {
 func newConn(s *server, rwc net.Conn) *conn {
 	c := &conn{srv: s, rwc: rwc, budget: &budgetReader{r: rwc, remain: -1}, out: &clientWriter{conn: rwc}}
 	c.br = bufio.NewReader(c.budget)
-	c.bw = bufio.NewWriter(c.out)
+	c.bw = bufio.NewWriterSize(c.out, 32<<10)
 	return c
 }
 
@@ -1343,7 +1343,10 @@ func (w *response) Write(p []byte) (int, error) {
 		return 0, http.ErrContentLength
 	}
 	if w.chunked {
-		if _, err := fmt.Fprintf(w.c.bw, "%x\r\n", len(p)); err != nil {
+		var chunkHead [20]byte
+		h := strconv.AppendInt(chunkHead[:0], int64(len(p)), 16)
+		h = append(h, '\r', '\n')
+		if _, err := w.c.bw.Write(h); err != nil {
 			w.fail(err)
 			return 0, err
 		}

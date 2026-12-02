@@ -23,11 +23,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"syscall"
 
 	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
+	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
 	"github.com/zchee/claude-code-model-gateway/internal/worker/outcome"
 	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
@@ -439,7 +441,7 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, snap route.Snaps
 		return true
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r)
 	if err != nil {
 		if clientDeparted(r.Context(), err) {
 			if !settle() {
@@ -462,7 +464,7 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, snap route.Snaps
 		panic(http.ErrAbortHandler)
 	}
 
-	d := snap.Classify(r.Method, target, body)
+	d, wire, hasWire := snap.ClassifyWire(r.Method, target, body)
 	if d.Branch == "refused" {
 		if gone() {
 			panic(http.ErrAbortHandler)
@@ -486,6 +488,9 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, snap route.Snaps
 	}
 	if gone() {
 		panic(http.ErrAbortHandler)
+	}
+	if hasWire {
+		r = r.WithContext(jsonx.WithWire(r.Context(), wire))
 	}
 	result, err := forward(w, r, snap, d, body, func(selected outcome.Route, audit *outcome.Audit) {
 		h.admit(r, d, t, selected, audit)
@@ -550,6 +555,33 @@ func (h *handler) refuse(w http.ResponseWriter, reason string) {
 	}
 	writeJSON(w, http.StatusBadRequest, body)
 	h.diagnose("model-gateway: refused a request locally: reason=%s status=%d\n", safeReason(reason), http.StatusBadRequest)
+}
+
+func readRequestBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	if r.ContentLength == 0 {
+		return io.ReadAll(r.Body)
+	}
+	initial := int64(512)
+	if r.ContentLength > 0 {
+		initial = min(r.ContentLength+1, 4<<20)
+	}
+	buf := make([]byte, 0, initial)
+	for {
+		if len(buf) == cap(buf) {
+			buf = slices.Grow(buf, max(cap(buf), 512))
+		}
+		n, err := r.Body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
 }
 
 // safeReason keeps the diagnostic to the classifier's fixed vocabulary.

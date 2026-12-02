@@ -29,9 +29,21 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
 
+func unitsEqualASCII(units []uint16, s string) bool {
+	if len(units) != len(s) {
+		return false
+	}
+	for i := range len(s) {
+		if units[i] != uint16(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func field(v jsonx.WireValue, name string) jsonx.WireValue {
 	for _, m := range v.Members {
-		if len(m.Name) == len(name) && slices.EqualFunc(m.Name, []byte(name), func(unit uint16, b byte) bool { return unit == uint16(b) }) {
+		if unitsEqualASCII(m.Name, name) {
 			return m.Value
 		}
 	}
@@ -41,8 +53,11 @@ func field(v jsonx.WireValue, name string) jsonx.WireValue {
 func text(v jsonx.WireValue, name string) string { return string(utf16.Decode(field(v, name).Text)) }
 
 func byteSize(v jsonx.WireValue) int64 {
-	raw, _ := jsonx.EncodeWire(v)
-	return int64(len(raw))
+	n, err := jsonx.EncodedLen(v)
+	if err != nil {
+		return 0
+	}
+	return int64(n)
 }
 
 func isResult(kind string) bool {
@@ -99,23 +114,33 @@ func measureInput(body jsonx.WireValue, bodyBytes int64) (map[string]int64, []se
 	if messages.Kind != '[' {
 		messages = jsonx.WireValue{Kind: '['}
 	}
+	var firstMessageBytes, historyBytes int64
+	for i, m := range messages.Elements {
+		if i == 0 {
+			firstMessageBytes = byteSize(m)
+		} else {
+			historyBytes += byteSize(m)
+		}
+	}
+	var messagesBytes int64
+	switch {
+	case len(messages.Elements) == 0:
+		messagesBytes = 2
+	case len(messages.Elements) == 1 && firstMessageBytes > 0:
+		messagesBytes = 2 + firstMessageBytes
+	default:
+		messagesBytes = byteSize(messages)
+	}
 	counts := map[string]int64{
 		"request_body_bytes":        bodyBytes,
 		"input_system_bytes":        byteSize(field(body, "system")),
 		"input_tools_bytes":         byteSize(tools),
-		"input_messages_bytes":      byteSize(messages),
+		"input_messages_bytes":      messagesBytes,
 		"input_tool_results_bytes":  resultBytes(messages),
 		"input_mcp_tools_bytes":     0,
 		"input_native_tools_bytes":  0,
-		"input_history_bytes":       0,
-		"input_first_message_bytes": 0,
-	}
-	for i, m := range messages.Elements {
-		if i == 0 {
-			counts["input_first_message_bytes"] = byteSize(m)
-		} else {
-			counts["input_history_bytes"] += byteSize(m)
-		}
+		"input_history_bytes":       historyBytes,
+		"input_first_message_bytes": firstMessageBytes,
 	}
 	var servers []serverMeasure
 	positions := make(map[string]int)
