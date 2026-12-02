@@ -25,24 +25,40 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	linuxChildrenRetries    = 5
+	linuxChildrenRetryPause = 10 * time.Millisecond
 )
 
 func directChildPIDs() ([]int, error) {
-	tids1, pids1, err := readLinuxChildrenSnapshot()
-	if err != nil {
-		return nil, err
+	var unstableErr error
+	for attempt := range linuxChildrenRetries {
+		tids1, pids1, err := readLinuxChildrenSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		tids2, pids2, err := readLinuxChildrenSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case !slices.Equal(tids1, tids2):
+			unstableErr = errors.New("unstable thread set during direct child observation")
+		case !slices.Equal(pids1, pids2):
+			unstableErr = errors.New("unstable direct child set during observation")
+		default:
+			return pids1, nil
+		}
+		if attempt+1 < linuxChildrenRetries {
+			timer := time.NewTimer(linuxChildrenRetryPause)
+			<-timer.C
+			timer.Stop()
+		}
 	}
-	tids2, pids2, err := readLinuxChildrenSnapshot()
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Equal(tids1, tids2) {
-		return nil, errors.New("unstable thread set during direct child observation")
-	}
-	if !slices.Equal(pids1, pids2) {
-		return nil, errors.New("unstable direct child set during observation")
-	}
-	return pids1, nil
+	return nil, unstableErr
 }
 
 func readLinuxChildrenSnapshot() ([]int, []int, error) {

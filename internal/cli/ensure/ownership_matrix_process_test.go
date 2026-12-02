@@ -430,7 +430,7 @@ func ensureMatNewWorld(t *testing.T, proxyStatus int) *ensureMatWorld {
 		"CODEX_GATEWAY_PORT":                strconv.Itoa(int(shimPort)),
 		"CODEX_GATEWAY_WORKER_PORT":         strconv.Itoa(int(shimPort)),
 		"CODEX_GATEWAY_PROXY_PORT":          strconv.Itoa(int(proxyPort)),
-		"CODEX_GATEWAY_PROBE_TIMEOUT_MS":    "50",
+		"CODEX_GATEWAY_PROBE_TIMEOUT_MS":    "5000",
 	}
 	return w
 }

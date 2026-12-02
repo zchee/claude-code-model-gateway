@@ -68,6 +68,9 @@ type ensureTE2EFixture struct {
 	shimPort      string
 	proxyPort     string
 	env           gatewaytest.Environment
+	spawnMu       sync.Mutex
+	spawnWG       sync.WaitGroup
+	spawnPIDs     []int
 }
 
 func ensureTFreePort(t *testing.T) string {
@@ -152,7 +155,7 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 	localSettings := filepath.Join(project, ".claude", "settings.local.json")
 	setupCliTWriteFile(t, localSettings, fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:%s"}}`+"\n", shimPort), 0o600)
 
-	return &ensureTE2EFixture{
+	f := &ensureTE2EFixture{
 		root:          root,
 		home:          home,
 		project:       project,
@@ -164,6 +167,8 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 		proxyPort:     proxyPort,
 		env:           env,
 	}
+	t.Cleanup(f.waitChildren)
+	return f
 }
 
 func (f *ensureTE2EFixture) environ() []string {
@@ -218,6 +223,7 @@ func (f *ensureTE2EFixture) gateway(ver string, errOut io.Writer, requireHost bo
 		Version:        ver,
 		Environ:        f.environ(),
 		DrainTimeoutMS: config.DrainTimeout.Get(f.lookup),
+		Spawn:          f.spawnDetached,
 		Readiness: launch.Readiness{
 			Files: lifecycle.Files{StateDir: f.stateDir},
 			Probe: func(ctx context.Context) bool {
@@ -244,6 +250,62 @@ func (f *ensureTE2EFixture) gateway(ver string, errOut io.Writer, requireHost bo
 			}.Sweep(ctx, supervisor)
 		},
 	}
+}
+
+func (f *ensureTE2EFixture) spawnDetached(exe string, env []string, logPath string) (int, error) {
+	logFile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, fmt.Errorf("guardian launch produced no process id for %s; see %s: %w", exe, logPath, err)
+	}
+	cmd := &exec.Cmd{
+		Path:        exe,
+		Args:        []string{exe, "serve-shim"},
+		Env:         env,
+		Stdin:       nil,
+		Stdout:      logFile,
+		Stderr:      logFile,
+		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
+	}
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(logFile, "launch error: %s\n", err.Error())
+		_ = logFile.Close()
+		return 0, fmt.Errorf("guardian launch produced no process id for %s; see %s", exe, logPath)
+	}
+	_ = logFile.Close()
+	pid := cmd.Process.Pid
+	f.spawnMu.Lock()
+	f.spawnPIDs = append(f.spawnPIDs, pid)
+	f.spawnWG.Add(1)
+	f.spawnMu.Unlock()
+	go func() {
+		defer f.spawnWG.Done()
+		_ = cmd.Wait()
+	}()
+	return pid, nil
+}
+
+func (f *ensureTE2EFixture) waitChildren() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.spawnWG.Wait()
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	f.spawnMu.Lock()
+	pids := append([]int(nil), f.spawnPIDs...)
+	f.spawnMu.Unlock()
+	for _, pid := range pids {
+		if pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
+	<-done
 }
 
 func ensureTPauseFor(ctx context.Context, d time.Duration) error {
@@ -629,7 +691,10 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 	var ensOut, ensErr, ensLog bytes.Buffer
 	ensCode := ensure.Run(ensure.WithLifecycle(t.Context(), f.lifecycle("1.0.0")), f.call(&ensOut, &ensErr, &ensLog), true)
 	if diff := gocmp.Diff(0, ensCode); diff != "" {
-		t.Fatalf("ensure upgrade exit code (-want +got):\n%s; stderr=%q", diff, ensErr.String())
+		t.Fatalf("ensure upgrade exit code (-want +got):\n%s; out=%q stderr=%q log=%q", diff, ensOut.String(), ensErr.String(), ensLog.String())
+	}
+	if strings.Contains(ensOut.String(), "could not start") {
+		t.Fatalf("ensure upgrade quiet output reported failure:\nout=%s\nerr=%s\nlog=%s", ensOut.String(), ensErr.String(), ensLog.String())
 	}
 
 	ensureTAwaitProcessGone(t, oldSupPID, 5*time.Second)
@@ -717,7 +782,10 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			var ensOut, ensErr, ensLog bytes.Buffer
 			ensCode := ensure.Run(ensure.WithLifecycle(t.Context(), f.lifecycle("1.0.0")), f.call(&ensOut, &ensErr, &ensLog), true)
 			if diff := gocmp.Diff(0, ensCode); diff != "" {
-				t.Fatalf("ensure restart exit code (-want +got):\n%s; stderr=%q", diff, ensErr.String())
+				t.Fatalf("ensure restart exit code (-want +got):\n%s; out=%q stderr=%q log=%q", diff, ensOut.String(), ensErr.String(), ensLog.String())
+			}
+			if strings.Contains(ensOut.String(), "could not start") {
+				t.Fatalf("ensure restart quiet output reported failure:\nout=%s\nerr=%s\nlog=%s", ensOut.String(), ensErr.String(), ensLog.String())
 			}
 
 			newSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), origSupPID, 10*time.Second)

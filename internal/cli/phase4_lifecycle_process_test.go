@@ -548,6 +548,13 @@ func TestPhase4InstalledRecoveryAndSetupLifecycle(t *testing.T) {
 	runGate := func(event string) (int, string) {
 		lc := cliGate.Lifecycle{
 			Recover: func(context.Context, cmdctx.Call) (launch.Outcome, error) {
+				stopped, err := lifecycle.Files{StateDir: stateDir}.StopMarkerPresent()
+				if err != nil {
+					return launch.Outcome{}, err
+				}
+				if stopped {
+					return launch.Outcome{OK: false, Reason: launch.Admit(launch.StartRequest{Operation: "recover"}, true, true)}, nil
+				}
 				if _, err := startSupervisor(); err != nil {
 					return launch.Outcome{}, err
 				}

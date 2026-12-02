@@ -143,6 +143,8 @@ func setupContractEnv(env *testscript.Env) error {
 
 	baseVars := []string{
 		"HOME=" + homeDir,
+		"PROJECT=" + projectDir,
+		"STATE=" + stateDir,
 		"USERPROFILE=" + homeDir,
 		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
 		"CLAUDE_CONFIG_DIR=" + claudeDir,
