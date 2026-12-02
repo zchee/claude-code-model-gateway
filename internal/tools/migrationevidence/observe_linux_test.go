@@ -362,3 +362,244 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 		}
 	})
 }
+
+func TestObserverStreamsLoadableByPrivateVerifier(t *testing.T) {
+	root := rehEvTRoot(t)
+	obsDir := filepath.Join(root, "obs")
+	objDir := filepath.Join(obsDir, "objects")
+	stageDir := filepath.Join(root, "stage")
+	evidenceDir := filepath.Join(root, "evidence")
+	slotRoot := filepath.Join(stageDir, "slots", "hosts-start", "main")
+	slotHome := filepath.Join(slotRoot, "home")
+	projDir := filepath.Join(slotRoot, "proj")
+	jDir := filepath.Join(slotHome, ".claude", "model-gateway", "migration", "20261202T120000.000000000Z")
+	for _, d := range []string{
+		obsDir,
+		objDir,
+		stageDir,
+		evidenceDir,
+		filepath.Join(stageDir, "slots"),
+		filepath.Join(stageDir, "slots", "hosts-start"),
+		slotRoot,
+		slotHome,
+		projDir,
+		filepath.Join(slotHome, ".claude"),
+		filepath.Join(slotHome, ".claude", "model-gateway"),
+		filepath.Join(slotHome, ".claude", "model-gateway", "migration"),
+		jDir,
+	} {
+		rehEvTMkdir(t, d, 0o700)
+	}
+
+	hostsPath := filepath.Join(slotRoot, "hosts")
+	rehEvTCreate(t, slotRoot, "hosts", []byte("127.0.0.1 localhost\n"), 0o600)
+	manifestBytes := []byte(`{"schema":1,"endState":"keep-stopped","oldCLI":"/old","projectDir":"/proj","items":[]}` + "\n")
+	eventsBytes := []byte(`{"seq":1,"action":"done","op":"commit","item":0,"pre":null,"post":null,"generation":null}` + "\n")
+	rehEvTCreate(t, jDir, "manifest.json", manifestBytes, 0o600)
+	rehEvTCreate(t, jDir, "events.jsonl", eventsBytes, 0o600)
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	selfBytes, err := os.ReadFile(selfExe)
+	if err != nil {
+		t.Fatalf("read executable: %v", err)
+	}
+	selfSum := sha256.Sum256(selfBytes)
+	testDigest := hex.EncodeToString(selfSum[:])
+
+	obsFD, err := openDirectory(obsDir)
+	if err != nil {
+		t.Fatalf("open obsDir: %v", err)
+	}
+	defer func() { _ = unix.Close(obsFD) }()
+	if err := ensureOwnedDirMode(obsFD, 0o700); err != nil {
+		t.Fatalf("chmod obsDir: %v", err)
+	}
+	objectsFD, err := openDirectory(objDir)
+	if err != nil {
+		t.Fatalf("open objDir: %v", err)
+	}
+	defer func() { _ = unix.Close(objectsFD) }()
+	if err := ensureOwnedDirMode(objectsFD, 0o700); err != nil {
+		t.Fatalf("chmod objDir: %v", err)
+	}
+	stageFD, err := openDirectory(stageDir)
+	if err != nil {
+		t.Fatalf("open stageDir: %v", err)
+	}
+	defer func() { _ = unix.Close(stageFD) }()
+	var stageSt unix.Stat_t
+	if err := unix.Fstat(stageFD, &stageSt); err != nil {
+		t.Fatalf("fstat stageDir: %v", err)
+	}
+	evidenceFD, err := openDirectory(evidenceDir)
+	if err != nil {
+		t.Fatalf("open evidenceDir: %v", err)
+	}
+	defer func() { _ = unix.Close(evidenceFD) }()
+
+	cgPath, err := readProcCgroup(os.Getpid())
+	if err != nil {
+		t.Fatalf("readProcCgroup: %v", err)
+	}
+	birth, err := readProcBirthTicks(os.Getpid())
+	if err != nil {
+		t.Fatalf("readProcBirthTicks: %v", err)
+	}
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+	orig := rehEvPrivTSourcedOriginal(uint64(stageSt.Dev), stageSt.Ino)
+	orig.Test = testDigest
+	orig.UID = uid
+	selfProc := privateProc{PID: uint64(os.Getpid()), Birth: birth, Exec: testDigest}
+
+	obs := &hostObserver{
+		cfg: observeConfig{
+			obsDir:      obsDir,
+			evidenceDir: evidenceDir,
+			revision:    rehEvTRevision,
+			stageDir:    stageDir,
+			unit:        strings.TrimSuffix(filepath.Base(cgPath), ".service"),
+			serviceUID:  uid,
+			serviceGID:  gid,
+		},
+		orig:         orig,
+		unitService:  filepath.Base(cgPath),
+		obsFD:        obsFD,
+		objectsFD:    objectsFD,
+		stageFD:      stageFD,
+		evidenceFD:   evidenceFD,
+		slotEpochs:   make(map[slotMapKey]uint64),
+		activeSlots:  make(map[slotMapKey]*activeSlotState),
+		lastMainSlot: make(map[cycleKey]*activeSlotState),
+		activeSteps:  make(map[slotMapKey]*activeStepState),
+		objects:      make(map[string]objectMeta),
+		interfaces:   []string{"lo"},
+		unitCaptured: true,
+		cgroupRel:    cgPath,
+		cgroupID:     privateNodeID{Dev: 1, Ino: 101},
+		netnsID:      privateNodeID{Dev: 1, Ino: 102},
+		testProc:     selfProc,
+		detachedProc: selfProc,
+	}
+	if err := obs.openStreams(); err != nil {
+		t.Fatalf("openStreams: %v", err)
+	}
+	defer obs.closeStreams()
+	obs.initialTick = obs.nextTick()
+	obs.detachedTick = obs.nextTick()
+	projBegin := obs.nextTick()
+
+	if err := obs.handleSlotBeginLocked(fenceRequest{
+		Op:         "slot_begin",
+		Case:       "hosts",
+		Branch:     "start",
+		Slot:       "main",
+		Purpose:    "main",
+		Root:       slotRoot,
+		Home:       slotHome,
+		ProjectDir: projDir,
+		Ports:      []uint16{41001, 41002, 41003, 41004},
+		Paths: map[string]string{
+			"hosts":    hostsPath,
+			"manifest": filepath.Join(jDir, "manifest.json"),
+		},
+	}); err != nil {
+		t.Fatalf("handleSlotBeginLocked: %v", err)
+	}
+	if err := obs.handleStepBeginLocked(fenceRequest{
+		Op:     "step_begin",
+		Case:   "hosts",
+		Branch: "start",
+		Seq:    1,
+		Slot:   "main",
+		Step:   "old-hook",
+		Role:   "host",
+		Cwd:    projDir,
+	}); err != nil {
+		t.Fatalf("handleStepBeginLocked: %v", err)
+	}
+	if err := obs.handleStepEndLocked(t.Context(), fenceRequest{
+		Op:        "step_end",
+		Case:      "hosts",
+		Branch:    "start",
+		Seq:       1,
+		Slot:      "main",
+		Step:      "old-hook",
+		Operation: "old-hook",
+		Cwd:       projDir,
+		Exit:      new(uint64(0)),
+		Listener:  "none",
+		Hooks: []fenceHookMeta{{
+			Plugin:     "legacy",
+			Event:      "SessionStart",
+			Trigger:    new("startup"),
+			Dispatched: true,
+			Form:       "shell",
+			Exit:       new(uint64(0)),
+		}},
+	}); err != nil {
+		t.Fatalf("handleStepEndLocked: %v", err)
+	}
+	if err := obs.handleSlotEndLocked(fenceRequest{
+		Op:     "slot_end",
+		Case:   "hosts",
+		Branch: "start",
+		Slot:   "main",
+	}); err != nil {
+		t.Fatalf("handleSlotEndLocked: %v", err)
+	}
+
+	projEnd := obs.nextTick()
+	preReturn := obs.nextTick()
+	if err := obs.writeOriginalFile(); err != nil {
+		t.Fatalf("writeOriginalFile: %v", err)
+	}
+	if err := obs.writeProjectionFile(projBegin, projEnd, rehEvPrivTTransport, rehEvPrivTFilter, uint64(goTestRows)); err != nil {
+		t.Fatalf("writeProjectionFile: %v", err)
+	}
+	if err := obs.writeContainmentFile(preReturn); err != nil {
+		t.Fatalf("writeContainmentFile: %v", err)
+	}
+	if err := obs.syncAndCloseStreams(); err != nil {
+		t.Fatalf("syncAndCloseStreams: %v", err)
+	}
+
+	obsRoot := rehEvPrivTOpenDir(t, obsDir)
+	source := observationSource{
+		root:         obsRoot,
+		revision:     rehEvTRevision,
+		runID:        orig.RunID,
+		attempt:      orig.Attempt,
+		stageDev:     orig.StageDev,
+		stageIno:     orig.StageIno,
+		recipeDigest: orig.Recipe,
+		observerUID:  uid,
+	}
+	loaded, err := loadPrivateObservation(source, rehEvTRevision)
+	if err != nil {
+		t.Fatalf("loadPrivateObservation failed: %v", err)
+	}
+	slotIndex, err := indexPrivateSlots(loaded.slots)
+	if err != nil {
+		t.Fatalf("indexPrivateSlots failed: %v", err)
+	}
+	if len(slotIndex) != 1 {
+		t.Fatalf("slotIndex len = %d, want 1", len(slotIndex))
+	}
+
+	t.Run("success: parseHealthBodyAndGeneration prefers non-empty generation or supervisorGeneration", func(t *testing.T) {
+		body, gen, err := parseHealthBodyAndGeneration([]byte(`{"ok":true,"generation":"","supervisorGeneration":"` + rehEvTGenHostsStart + `"}`))
+		if err != nil {
+			t.Fatalf("parseHealthBodyAndGeneration: %v", err)
+		}
+		if gen != rehEvTGenHostsStart {
+			t.Fatalf("gen = %q, want %q", gen, rehEvTGenHostsStart)
+		}
+		if len(body) == 0 || body[len(body)-1] != '\n' {
+			t.Fatalf("expected compacted health body ending in newline, got %q", string(body))
+		}
+	})
+}

@@ -1151,6 +1151,9 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		if err != nil {
 			return fmt.Errorf("probe go /healthz: %w", err)
 		}
+		if !uuidV4(gen) {
+			return fmt.Errorf("probe go /healthz: missing or invalid generation %q on port %d", gen, healthPort)
+		}
 		healthRef, err := o.storeObjectLocked("health", bodyBytes)
 		if err != nil {
 			return err
@@ -1394,7 +1397,11 @@ func (o *hostObserver) probeUnitHealthLocked(ctx context.Context, slot *activeSl
 		for range observeHealthRetries {
 			body, gen, derr := fetchHealthInNetns(ctx, int(nsFile.Fd()), uint16(port))
 			if derr == nil {
-				return port, body, gen, nil
+				if !uuidV4(gen) {
+					derr = fmt.Errorf("missing or invalid generation %q on port %d", gen, port)
+				} else {
+					return port, body, gen, nil
+				}
 			}
 			lastErr = derr
 			time.Sleep(50 * time.Millisecond)
@@ -1433,6 +1440,10 @@ func fetchHealthInNetns(ctx context.Context, netnsFD int, port uint16) ([]byte, 
 	if resp.StatusCode != http.StatusOK || len(raw) > privateMaxObjectBytes {
 		return nil, "", fmt.Errorf("unexpected health status %d", resp.StatusCode)
 	}
+	return parseHealthBodyAndGeneration(raw)
+}
+
+func parseHealthBodyAndGeneration(raw []byte) ([]byte, string, error) {
 	compact := jsontext.Value(bytes.TrimSpace(raw)).Clone()
 	if err := compact.Compact(); err != nil {
 		return nil, "", fmt.Errorf("compact health body: %w", err)
@@ -1444,7 +1455,7 @@ func fetchHealthInNetns(ctx context.Context, netnsFD int, port uint16) ([]byte, 
 	var gen string
 	for _, key := range []string{"generation", "supervisorGeneration"} {
 		if rawGen, ok := doc[key]; ok {
-			if g, gerr := privateBoundedText(rawGen); gerr == nil {
+			if g, gerr := privateBoundedText(rawGen); gerr == nil && g != "" {
 				gen = g
 				break
 			}
@@ -1787,7 +1798,35 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 			},
 		}
 	}
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		source := observationSource{
+			root:         obsFile,
+			revision:     o.cfg.revision,
+			runID:        o.orig.RunID,
+			attempt:      o.orig.Attempt,
+			stageDev:     o.orig.StageDev,
+			stageIno:     o.orig.StageIno,
+			recipeDigest: o.orig.Recipe,
+			observerUID:  o.cfg.serviceUID,
+		}
+		loaded, lerr := loadPrivateObservation(source, o.cfg.revision)
+		if lerr != nil {
+			return fmt.Errorf("verify (%w): load observation: %v", err, lerr) //nolint:errorlint // Preserve cmd.Run error via %w while formatting diagnostic detail.
+		}
+		if _, serr := indexPrivateSlots(loaded.slots); serr != nil {
+			return fmt.Errorf("verify (%w): index slots: %v", err, serr) //nolint:errorlint // Preserve cmd.Run error via %w while formatting diagnostic detail.
+		}
+		var obsSt, stageSt unix.Stat_t
+		_ = unix.Fstat(int(obsFile.Fd()), &obsSt)
+		if sfd, serr := openDirectory(o.cfg.stageDir); serr == nil {
+			_ = unix.Fstat(sfd, &stageSt)
+			_ = unix.Close(sfd)
+		}
+		return fmt.Errorf("verify (%w): obsUid=%d obsMode=%#o serviceUid=%d stage=%d:%d (want %d:%d)",
+			err, obsSt.Uid, uint32(obsSt.Mode)&0o7777, o.cfg.serviceUID,
+			uint64(stageSt.Dev), stageSt.Ino, o.orig.StageDev, o.orig.StageIno)
+	}
+	return nil
 }
 
 func writeJSONLine(w io.Writer, v any) error {
