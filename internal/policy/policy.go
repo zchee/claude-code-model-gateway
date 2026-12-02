@@ -84,6 +84,13 @@ func baseID(id string) string {
 		}
 		return strings.TrimSuffix(id, "-fast")
 	}
+	if base, ok := strings.CutSuffix(id, "-fast"); ok {
+		switch base {
+		case "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+			"vertex/gemini-4-argon", "vertex/gemini-4-carbon", "vertex/gemini-4-hydrogen", "vertex/gemini-4-neon":
+			return base
+		}
+	}
 	return id
 }
 

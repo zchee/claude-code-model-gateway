@@ -127,6 +127,8 @@ func ProviderLabel(provider string) string {
 	switch provider {
 	case "":
 		return "Proxy"
+	case "google-ai":
+		return "Google AI Ultra plan"
 	case "lmstudio":
 		return "LM Studio"
 	case "local":

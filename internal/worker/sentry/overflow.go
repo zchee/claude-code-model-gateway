@@ -33,7 +33,7 @@ const space = `[\t\n\v\f\r\p{Zs}\x{2028}\x{2029}\x{FEFF}]`
 var (
 	upstreamCounts = regexp.MustCompile(`(\d+)` + space + `+tokens` + space + `*>` + space + `*(\d+)` + space + `+tokens`)
 	wordedCounts   = regexp.MustCompile(`request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)`)
-	legacyPhrase   = regexp.MustCompile(`context window|context length|input exceeds|prompt token count|too many tokens`)
+	legacyPhrase   = regexp.MustCompile(`context window|context length|input exceeds|prompt token count|too many tokens|input token count \(\d+\) exceeds the maximum number of tokens`)
 )
 
 // For ASCII literals, JavaScript's non-Unicode /i flag folds only ASCII letters.
