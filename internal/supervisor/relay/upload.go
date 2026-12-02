@@ -69,13 +69,14 @@ func readUpload(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return body, true
 }
 
-// readBounded reads body to its end or to one byte past BodyLimit. The buffer grows with the bytes that actually
-// arrive, never to more than the declared length plus the byte that shows the end, nor past BodyLimit plus the byte
-// that shows an excess, so that an advertised length alone allocates nothing.
+// readBounded reads body to its end or to one byte past BodyLimit. The initial allocation is capped at
+// min(ceiling, 64<<10), and the buffer grows with the bytes that actually arrive, never past the declared
+// length plus the byte that shows the end or BodyLimit plus the byte that shows an excess, so an
+// arbitrary advertised length cannot force an unbounded preallocation.
 func readBounded(body io.Reader, length int64) ([]byte, error) {
 	ceiling := int64(BodyLimit + 1)
-	if length >= 0 {
-		ceiling = min(ceiling, length+1)
+	if length >= 0 && length < BodyLimit {
+		ceiling = length + 1
 	}
 	buf := make([]byte, 0, min(ceiling, 64<<10))
 	limited := io.LimitReader(body, BodyLimit+1)

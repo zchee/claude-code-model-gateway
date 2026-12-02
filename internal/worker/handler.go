@@ -564,9 +564,13 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 	if r.ContentLength == 0 {
 		return io.ReadAll(r.Body)
 	}
+	const maxInitialBodyCap = 64 << 10
 	initial := int64(512)
 	if r.ContentLength > 0 {
-		initial = min(r.ContentLength+1, 4<<20)
+		initial = min(r.ContentLength, maxInitialBodyCap)
+		if r.ContentLength < maxInitialBodyCap {
+			initial++
+		}
 	}
 	buf := make([]byte, 0, initial)
 	for {
