@@ -2298,6 +2298,9 @@ func parseDiagnosesFromStderr(stderr []byte, s *rehSlot, diagCase string) []rehD
 	var files []rehDiagnosis
 
 	for line := range strings.SplitSeq(string(stderr), "\n") {
+		if strings.HasPrefix(line, "model-gateway: migration refused:") {
+			continue
+		}
 		switch {
 		case strings.Contains(line, "Node-managed hosts block") || strings.Contains(line, "managed hosts block"):
 			hosts = append(hosts, rehDiagnosis{
