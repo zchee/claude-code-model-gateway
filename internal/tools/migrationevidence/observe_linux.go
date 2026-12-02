@@ -216,6 +216,7 @@ type hostObserver struct {
 	tickSeq      uint64
 	slotEpochs   map[slotMapKey]uint64
 	activeSlots  map[slotMapKey]*activeSlotState
+	lastMainSlot map[cycleKey]*activeSlotState
 	activeSteps  map[slotMapKey]*activeStepState
 	objects      map[string]objectMeta
 	objectNames  []string
@@ -312,18 +313,19 @@ func executeObserve(ctx context.Context, cfg observeConfig) error {
 	}
 
 	obs := &hostObserver{
-		cfg:         cfg,
-		orig:        orig,
-		unitService: unitService,
-		obsFD:       obsFD,
-		objectsFD:   objectsFD,
-		stageFD:     stageFD,
-		evidenceFD:  evidenceFD,
-		slotEpochs:  make(map[slotMapKey]uint64),
-		activeSlots: make(map[slotMapKey]*activeSlotState),
-		activeSteps: make(map[slotMapKey]*activeStepState),
-		objects:     make(map[string]objectMeta),
-		interfaces:  []string{},
+		cfg:          cfg,
+		orig:         orig,
+		unitService:  unitService,
+		obsFD:        obsFD,
+		objectsFD:    objectsFD,
+		stageFD:      stageFD,
+		evidenceFD:   evidenceFD,
+		slotEpochs:   make(map[slotMapKey]uint64),
+		activeSlots:  make(map[slotMapKey]*activeSlotState),
+		lastMainSlot: make(map[cycleKey]*activeSlotState),
+		activeSteps:  make(map[slotMapKey]*activeStepState),
+		objects:      make(map[string]objectMeta),
+		interfaces:   []string{},
 	}
 	if err := obs.openStreams(); err != nil {
 		obs.closeStreams()
@@ -849,7 +851,7 @@ func (o *hostObserver) handleSlotBeginLocked(req fenceRequest) error {
 		return errors.New("slot already open")
 	}
 	o.slotEpochs[k]++
-	o.activeSlots[k] = &activeSlotState{
+	slotState := &activeSlotState{
 		Case:       req.Case,
 		Branch:     req.Branch,
 		Slot:       req.Slot,
@@ -862,6 +864,10 @@ func (o *hostObserver) handleSlotBeginLocked(req fenceRequest) error {
 		Epoch:      o.slotEpochs[k],
 		Begin:      o.nextTickLocked(),
 		Paths:      paths,
+	}
+	o.activeSlots[k] = slotState
+	if req.Slot == "main" {
+		o.lastMainSlot[cycleKey{req.Case, req.Branch}] = slotState
 	}
 	return nil
 }
@@ -1092,7 +1098,21 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		return err
 	}
 
-	homeRel, err := stageRelative(o.cfg.stageDir, slot.HomePath)
+	listener := req.Listener
+	if listener == "" {
+		listener = "none"
+	}
+
+	homePath := slot.HomePath
+	mainSlot := o.activeSlots[slotMapKey{key.Case, key.Branch, "main"}]
+	if mainSlot == nil {
+		mainSlot = o.lastMainSlot[cycleKey{key.Case, key.Branch}]
+	}
+	if slot.Purpose == "forced-old" && listener == "go" && mainSlot != nil {
+		homePath = mainSlot.HomePath
+	}
+
+	homeRel, err := stageRelative(o.cfg.stageDir, homePath)
 	if err != nil {
 		return err
 	}
@@ -1104,7 +1124,7 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 	markerPresent := markerImg.Kind != "absent"
 
 	stateRels := []string{stateRel}
-	if mainSlot, ok := o.activeSlots[slotMapKey{key.Case, key.Branch, "main"}]; ok && mainSlot.HomePath != slot.HomePath {
+	if mainSlot != nil && mainSlot.HomePath != homePath {
 		if mainHomeRel, merr := stageRelative(o.cfg.stageDir, mainSlot.HomePath); merr == nil {
 			stateRels = append(stateRels, path.Join(mainHomeRel, ".claude", "model-gateway"))
 		}
@@ -1113,11 +1133,6 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 	jState, jDirID, manRef, err := o.readLatestJournalLocked(stateRel)
 	if err != nil {
 		return err
-	}
-
-	listener := req.Listener
-	if listener == "" {
-		listener = "none"
 	}
 	if listener == "go" && jState == nil && len(stateRels) > 1 {
 		jState, jDirID, manRef, err = o.readLatestJournalLocked(stateRels[1])
@@ -1129,7 +1144,11 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 	var ownerProc, primaryProc, listenerOwner *privateProc
 	var healthRec *privateHealthRecord
 	if listener == "go" {
-		healthPort, bodyBytes, gen, err := o.probeUnitHealthLocked(ctx, slot, req.HealthPort)
+		probeSlot := slot
+		if slot.Purpose == "forced-old" && mainSlot != nil {
+			probeSlot = mainSlot
+		}
+		healthPort, bodyBytes, gen, err := o.probeUnitHealthLocked(ctx, probeSlot, req.HealthPort)
 		if err != nil {
 			return fmt.Errorf("probe go /healthz: %w", err)
 		}

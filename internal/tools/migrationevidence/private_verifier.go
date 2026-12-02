@@ -1586,7 +1586,15 @@ func checkPrivateLifecycle(orig privateOriginal, effects []privateEffectRecord, 
 			if !containsProc(st.Live, *st.Owner) {
 				return errors.New("go owner missing from live set")
 			}
-			if st.Health == nil || !procEqual(st.Health.Owner, *st.Owner) || st.Health.Generation != *st.Owner.Generation || !slices.Contains(s.Ports, st.Health.Port) {
+			portSlot := s
+			if s.Purpose == "forced-old" {
+				mainSlot, mainOk := matchSlot(slots, privateKey{Case: st.Key.Case, Branch: st.Key.Branch, Slot: "main", Seq: st.Key.Seq})
+				if !mainOk {
+					return errors.New("go health state missing main slot")
+				}
+				portSlot = mainSlot
+			}
+			if st.Health == nil || !procEqual(st.Health.Owner, *st.Owner) || st.Health.Generation != *st.Owner.Generation || !slices.Contains(portSlot.Ports, st.Health.Port) {
 				return errors.New("go health state mismatch")
 			}
 			if st.Marker || st.Journal == nil || !st.Journal.Committed || st.Journal.RolledBack || !st.Journal.OwnerPresent || st.Journal.ClaimFree || st.Journal.EndState != "started" || !strings.HasSuffix(st.Journal.Entry, "/"+st.Health.Generation) {

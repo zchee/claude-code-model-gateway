@@ -231,4 +231,35 @@ func TestRunVerifyDescriptorHandoff(t *testing.T) {
 			t.Fatalf("stderr = %q, want file observation mismatch", stderr2.String())
 		}
 	})
+
+	t.Run("success: forced-old slot validates go health port against main slot ports and rejects arbitrary port", func(t *testing.T) {
+		runWithPort := func(healthPort string) (int, string) {
+			s := privVerTNewGoldenSpecimen(t)
+			forcedSlot := strings.Replace(string(s.records["slots.jsonl"]), `"slot":"main","purpose":"main"`, `"slot":"forced-clone","purpose":"forced-old"`, 1)
+			forcedSlot = strings.Replace(forcedSlot, `[41001,41002,41003,41004]`, `[42001,42002,42003,42004]`, 1)
+			privVerTRewriteFile(t, s.observation, "slots.jsonl", append(bytes.Clone(s.records["slots.jsonl"]), []byte(forcedSlot)...), s.fx)
+
+			forcedState := strings.Replace(string(s.records["states.jsonl"]), `"slot":"main"`, `"slot":"forced-clone"`, 1)
+			forcedState = strings.Replace(forcedState, `"port":41001`, `"port":`+healthPort, 1)
+			privVerTRewriteFile(t, s.observation, "states.jsonl", []byte(forcedState), s.fx)
+
+			oraclePipe, cleanup := buildTestOraclePipe(t, s, s.source.stageDev, s.source.stageIno, uint32(os.Geteuid()))
+			defer cleanup()
+			var stderr bytes.Buffer
+			inv := invocation{
+				operation: operationVerify,
+				evidence:  s.fx.evidence,
+				revision:  rehEvTRevision,
+				stage:     s.stage,
+			}
+			return runVerifyWithDescriptors(inv, int(s.source.root.Fd()), int(oraclePipe.Fd()), &stderr), stderr.String()
+		}
+
+		if code, errOut := runWithPort("41001"); code != 0 {
+			t.Fatalf("forced-old with main slot port status = %d, want 0 (stderr=%q)", code, errOut)
+		}
+		if code, errOut := runWithPort("43001"); code != statusRefused || errOut != "migration-evidence: "+privateClassLifecycleMismatch+"\n" {
+			t.Fatalf("forced-old with arbitrary port status=%d stderr=%q, want lifecycle mismatch", code, errOut)
+		}
+	})
 }
