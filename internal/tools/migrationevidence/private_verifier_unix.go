@@ -19,11 +19,13 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strconv"
 
 	"golang.org/x/sys/unix"
 )
@@ -313,4 +315,161 @@ func syncDirectory(dir *os.File) error {
 		_, err := privateRetry(func() (int, error) { return 0, unix.Fsync(dirfd) })
 		return err
 	})
+}
+
+const (
+	observerFDEnv = "MIGRATION_EVIDENCE_OBSERVATION_FD"
+	oracleFDEnv   = "MIGRATION_EVIDENCE_ORACLE_FD"
+)
+
+// privateOraclePayload carries the out-of-band source binding and expected verification oracle from the host
+// observer to verify over an inherited descriptor.
+type privateOraclePayload struct {
+	Schema               uint64 `json:"schema"`
+	RunID                uint64 `json:"runId"`
+	Attempt              uint64 `json:"attempt"`
+	StageDev             uint64 `json:"stageDev"`
+	StageIno             uint64 `json:"stageIno"`
+	RecipeDigest         string `json:"recipeDigest"`
+	ObserverUID          uint32 `json:"observerUid"`
+	ExpectedServiceUID   uint32 `json:"expectedServiceUid"`
+	ExpectedRunner       string `json:"expectedRunner"`
+	ExpectedOS           string `json:"expectedOs"`
+	ExpectedGo           string `json:"expectedGo"`
+	ExpectedNode         string `json:"expectedNode"`
+	ExpectedAjv          string `json:"expectedAjv"`
+	ExpectedSourceCommit string `json:"expectedSourceCommit"`
+	ExpectedSourceTree   string `json:"expectedSourceTree"`
+	ExpectedPluginTree   string `json:"expectedPluginTree"`
+	ExpectedPackage      string `json:"expectedPackage"`
+	ExpectedUnit         string `json:"expectedUnit"`
+	ExpectedFilterDigest string `json:"expectedFilterDigest"`
+	MinProjectionRows    uint64 `json:"minProjectionRows"`
+}
+
+func runVerifyFromEnv(inv invocation, stderr io.Writer) int {
+	obsEnv := os.Getenv(observerFDEnv)
+	oracleEnv := os.Getenv(oracleFDEnv)
+	if obsEnv == "" || oracleEnv == "" {
+		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
+		return statusRefused
+	}
+	obsFD, err1 := parseInheritedFD(obsEnv)
+	oracleFD, err2 := parseInheritedFD(oracleEnv)
+	if err1 != nil || err2 != nil || obsFD == oracleFD {
+		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
+		return statusRefused
+	}
+	return runVerifyWithDescriptors(inv, obsFD, oracleFD, stderr)
+}
+
+func parseInheritedFD(raw string) (int, error) {
+	if raw == "" || !allDigits(raw) {
+		return -1, errors.New("not a file descriptor")
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 3 {
+		return -1, errors.New("file descriptor out of range")
+	}
+	return n, nil
+}
+
+func runVerifyWithDescriptors(inv invocation, obsFD, oracleFD int, stderr io.Writer) int {
+	var obsSt, orSt unix.Stat_t
+	if err := unix.Fstat(obsFD, &obsSt); err != nil {
+		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
+		return statusRefused
+	}
+	if err := unix.Fstat(oracleFD, &orSt); err != nil {
+		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
+		return statusRefused
+	}
+	uid := uint32(os.Geteuid())
+	if uint32(obsSt.Mode)&unix.S_IFMT != unix.S_IFDIR || uint32(obsSt.Mode)&0o7777 != 0o700 || obsSt.Uid != uid {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	orType := uint32(orSt.Mode) & unix.S_IFMT
+	if (orType != unix.S_IFIFO && orType != unix.S_IFREG) || orSt.Uid != uid {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+
+	dupObs, err := unix.FcntlInt(uintptr(obsFD), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	obsRoot := os.NewFile(uintptr(dupObs), "observation")
+	defer func() { _ = obsRoot.Close() }()
+
+	dupOracle, err := unix.FcntlInt(uintptr(oracleFD), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	oracleFile := os.NewFile(uintptr(dupOracle), "oracle")
+	defer func() { _ = oracleFile.Close() }()
+
+	rawOracle, err := io.ReadAll(io.LimitReader(oracleFile, collectOutputLimit+1))
+	if err != nil || len(rawOracle) == 0 || len(rawOracle) > collectOutputLimit {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	var payload privateOraclePayload
+	if err := json.Unmarshal(rawOracle, &payload, json.RejectUnknownMembers(true)); err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	if payload.Schema != 1 || payload.RunID == 0 || payload.Attempt == 0 || payload.StageIno == 0 ||
+		payload.ObserverUID != uid || payload.ExpectedServiceUID == 0 ||
+		!isDigest(payload.RecipeDigest) || !isDigest(payload.ExpectedFilterDigest) ||
+		!isGitID(payload.ExpectedSourceCommit) || !isGitID(payload.ExpectedSourceTree) || !isGitID(payload.ExpectedPluginTree) ||
+		payload.ExpectedPackage != rehearsalPackage || payload.MinProjectionRows < privateMinFilterRows {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+
+	stageFD, err := openDirectory(inv.stage)
+	if err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	defer func() { _ = unix.Close(stageFD) }()
+	var stageSt unix.Stat_t
+	if err := unix.Fstat(stageFD, &stageSt); err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	if uint64(stageSt.Dev) != payload.StageDev || stageSt.Ino != payload.StageIno {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+
+	source := observationSource{
+		root:         obsRoot,
+		revision:     inv.revision,
+		runID:        payload.RunID,
+		attempt:      payload.Attempt,
+		stageDev:     payload.StageDev,
+		stageIno:     payload.StageIno,
+		recipeDigest: payload.RecipeDigest,
+		observerUID:  payload.ObserverUID,
+	}
+	oracle := privateOracle{
+		ExpectedServiceUID:   payload.ExpectedServiceUID,
+		ExpectedRunner:       payload.ExpectedRunner,
+		ExpectedOS:           payload.ExpectedOS,
+		ExpectedGo:           payload.ExpectedGo,
+		ExpectedNode:         payload.ExpectedNode,
+		ExpectedAjv:          payload.ExpectedAjv,
+		ExpectedSourceCommit: payload.ExpectedSourceCommit,
+		ExpectedSourceTree:   payload.ExpectedSourceTree,
+		ExpectedPluginTree:   payload.ExpectedPluginTree,
+		ExpectedPackage:      payload.ExpectedPackage,
+		ExpectedUnit:         payload.ExpectedUnit,
+		ExpectedFilterDigest: payload.ExpectedFilterDigest,
+		MinProjectionRows:    payload.MinProjectionRows,
+	}
+	return verifyFullPrivate([]string{operationVerify, inv.evidence, inv.revision, inv.stage}, source, oracle, io.Discard, stderr)
 }

@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command migrationevidence writes the runner metadata of a migration rehearsal and checks the evidence files the
-// rehearsal leaves behind. It never marks evidence as verified: the independent checks that would allow that do not
-// exist yet, so its verify operation always refuses.
+// Package migrationevidence writes runner metadata, observes migration rehearsals out of band,
+// and verifies rehearsal evidence against independent host observations.
 package main
 
 import (
@@ -72,6 +71,9 @@ func checkPublic(evidenceDir, revision string) int {
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 && args[0] == operationObserve {
+		os.Exit(runObserve(args[1:], os.Stderr))
+	}
 	os.Exit(run(args, os.Stderr, func() (measurements, error) {
 		// run calls this only for a valid runner invocation, so the evidence directory is its first operand.
 		inv, _ := parseInvocation(args)

@@ -37,8 +37,9 @@ Directories are clean absolute paths; REVISION is a full lowercase commit ID.
 `
 
 const (
-	operationRunner = "runner"
-	operationVerify = "verify"
+	operationRunner  = "runner"
+	operationVerify  = "verify"
+	operationObserve = "observe"
 )
 
 // invocation is a syntactically valid command line.
@@ -106,12 +107,10 @@ func runRunner(inv invocation, stderr io.Writer, measure func() (measurements, e
 	return 0
 }
 
-// runVerify refuses. Verification needs independent observations of the stage that this tool does not read yet, so
-// every well-formed invocation is refused with one fixed message: it reads no candidate, so its output cannot reveal
-// whether the public projection is consistent, and it writes nothing and measures nothing.
-func runVerify(_ invocation, stderr io.Writer) int {
-	refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
-	return statusRefused
+// runVerify verifies the closed candidate set when authentic out-of-band host observation descriptors are
+// inherited. Without authentic host-bound descriptors, it refuses without reading candidates or creating status.
+func runVerify(inv invocation, stderr io.Writer) int {
+	return runVerifyPlatform(inv, stderr)
 }
 
 // refuse writes one diagnostic line. Every caller formats only fixed text, candidate file names, line numbers and

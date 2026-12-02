@@ -1,0 +1,110 @@
+name: Runner capability inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: capability-inventory-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    permissions: {}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Collect unprivileged read-only capability inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          echo '=== 1. Kernel, Identity, and Privilege Posture ==='
+          uname -a
+          id
+          cat /proc/self/uid_map
+          cat /proc/self/gid_map
+          grep -E '^(Name|Uid|Gid|Groups|NoNewPrivs|Seccomp|CapInh|CapPrm|CapEff|CapBnd|CapAmb):' /proc/self/status
+
+          echo '=== 2. Cgroup v2 and User Service-Manager Availability ==='
+          stat -fc '%T' /sys/fs/cgroup
+          findmnt -no FSTYPE,SOURCE,TARGET,OPTIONS /sys/fs/cgroup || true
+          cat /proc/self/cgroup
+          cat /sys/fs/cgroup/cgroup.controllers || true
+          cg=$(awk -F: 'NR==1{print $3}' /proc/self/cgroup)
+          ls -ld "/sys/fs/cgroup${cg}" || true
+          cat "/sys/fs/cgroup${cg}/cgroup.controllers" "/sys/fs/cgroup${cg}/cgroup.subtree_control" 2>&1 || true
+          command -v systemd-run systemctl loginctl || true
+          systemd-run --version 2>&1 | head -n 2 || true
+          printf 'XDG_RUNTIME_DIR_set=%s DBUS_SESSION_BUS_ADDRESS_set=%s\n' "${XDG_RUNTIME_DIR:+yes}" "${DBUS_SESSION_BUS_ADDRESS:+yes}"
+          systemctl --user is-system-running 2>&1 || true
+          rc=0
+          systemd-run --user --scope --quiet true 2>&1 || rc=$?
+          printf 'systemd_run_user_scope_rc=%d\n' "$rc"
+
+          echo '=== 3. Namespaces, AppArmor, and Network Isolation ==='
+          ls -la /proc/self/ns
+          lsns -o NS,TYPE,NPROCS,PID,USER 2>&1 || true
+          for p in /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/kernel/unprivileged_userns_clone /proc/sys/user/max_user_namespaces; do
+            printf '%s: ' "$p"
+            cat "$p" 2>&1 || true
+          done
+          aa-enabled 2>&1 || true
+          if test -r /sys/kernel/security/apparmor/profiles; then
+            wc -l /sys/kernel/security/apparmor/profiles
+          else
+            echo 'apparmor/profiles unreadable'
+          fi
+          rc=0
+          unshare -Urn true 2>&1 || rc=$?
+          printf 'unshare_Urn_true_rc=%d\n' "$rc"
+          rc=0
+          unshare -Urn ip link show 2>&1 || rc=$?
+          printf 'unshare_Urn_ip_link_rc=%d\n' "$rc"
+          rc=0
+          unshare -Urn ip link set lo up 2>&1 || rc=$?
+          printf 'unshare_Urn_lo_up_rc=%d\n' "$rc"
+
+          echo '=== 4. Ptrace, Audit, and eBPF Visibility ==='
+          for p in /proc/sys/kernel/yama/ptrace_scope /proc/sys/kernel/unprivileged_bpf_disabled /proc/sys/kernel/perf_event_paranoid /proc/sys/kernel/dmesg_restrict; do
+            printf '%s: ' "$p"
+            cat "$p" 2>&1 || true
+          done
+          ls -ld /sys/kernel/tracing /sys/kernel/debug/tracing /sys/fs/bpf 2>&1 || true
+          command -v bpftool auditctl capsh || true
+          capsh --print 2>&1 || true
+          rc=0
+          bpftool prog list 2>&1 || rc=$?
+          printf 'bpftool_prog_list_rc=%d\n' "$rc"
+          rc=0
+          auditctl -s 2>&1 || rc=$?
+          printf 'auditctl_s_rc=%d\n' "$rc"
+
+          echo '=== 5. Preinstalled Tools and Filesystem/Custody Primitives ==='
+          for bin in go node npm jq lsof ss ip; do
+            if p=$(command -v "$bin" 2>/dev/null); then
+              printf '%s=%s\n' "$bin" "$p"
+            else
+              printf '%s=missing\n' "$bin"
+            fi
+          done
+          go version 2>&1 || true
+          node --version 2>&1 || true
+          jq --version 2>&1 || true
+          lsof -v 2>&1 | head -n 4 || true
+          ss --version 2>&1 || true
+          ip -V 2>&1 || true
+          umask
+          dirs=(/tmp "$HOME")
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            dirs=("$RUNNER_TEMP" "${dirs[@]}")
+          else
+            echo 'RUNNER_TEMP=unset'
+          fi
+          df -T "${dirs[@]}" || true
+          stat -fc '%T' "${dirs[@]}" || true
+          stat -c '%n uid=%u gid=%g mode=%a' "${dirs[@]}" || true
+          mv --version 2>&1 | head -n 2 || true
+          mv --help 2>&1 | grep -F -- '--no-target-directory' || true
