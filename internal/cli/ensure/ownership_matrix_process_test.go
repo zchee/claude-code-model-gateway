@@ -980,7 +980,6 @@ func TestEnsureOwnershipMatrix(t *testing.T) {
 	for name, row := range rows {
 		for _, mode := range modes {
 			t.Run(mode.name+"/"+name, func(t *testing.T) {
-				t.Parallel()
 				w := ensureMatNewWorld(t, row.proxyStatus)
 				w.manageProxy = row.manageProxy
 				decoy, beforeID := ensureMatStartDecoy(t)

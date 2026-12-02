@@ -23,14 +23,14 @@ stdout 'codex:'
 model-gateway status
 stdout 'Codex readiness: ready'
 
-model-gateway catalog --json
-check-json stdout
-! stderr 'not implemented'
-
 mock-shim healthy models=models_list.json
 model-gateway models
 check-json stdout
 stdout 'claude-gpt-6-astra\[1m\]'
+
+model-gateway catalog --json
+check-json stdout
+! stderr 'not implemented'
 
 mock-shim healthy models-status=503
 model-gateway doctor

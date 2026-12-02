@@ -52,9 +52,11 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-code-model-gateway/internal/pins"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
 	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+	"github.com/zchee/claude-code-model-gateway/internal/wiring"
 )
 
 type ensureTE2EFixture struct {
@@ -141,7 +143,7 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 		"CODEX_GATEWAY_PORT":        shimPort,
 		"CODEX_GATEWAY_WORKER_PORT": "",
 		"CODEX_GATEWAY_PROXY_PORT":  proxyPort,
-		"CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS": "250",
+		"CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS": "1000",
 		"CODEX_GATEWAY_PROBE_TIMEOUT_MS":           "5000",
 		"ENSURE_REAL_SHIM_HELPER":                  "1",
 		"ENSURE_TEST_SHIM_VERSION":                 shimVer,
@@ -153,8 +155,6 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 	setupCliTWriteFile(t, env["CODEX_GATEWAY_HOSTS_FILE"], "127.0.0.1 localhost\n", 0o600)
 
 	localSettings := filepath.Join(project, ".claude", "settings.local.json")
-	setupCliTWriteFile(t, localSettings, fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:%s"}}`+"\n", shimPort), 0o600)
-
 	f := &ensureTE2EFixture{
 		root:          root,
 		home:          home,
@@ -167,8 +167,32 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 		proxyPort:     proxyPort,
 		env:           env,
 	}
+	pinIn, _ := pins.ReadInputs(stateDir)
+	store := wiring.Store{
+		Paths:   paths.New(f.lookup, func() (string, error) { return home, nil }, func() (string, error) { return project, nil }),
+		Project: project,
+		Lookup:  f.lookup,
+		Pins:    ensureTToWiringPins(pinIn),
+	}
+	if err := store.WriteEnv("project", "default", false); err != nil {
+		t.Fatalf("wire project settings: %v", err)
+	}
 	t.Cleanup(f.waitChildren)
 	return f
+}
+
+func ensureTToWiringPins(in pins.Inputs) wiring.Pins {
+	entries := in.PinEnv()
+	current := make([]wiring.Entry, len(entries))
+	for i, e := range entries {
+		current[i] = wiring.Entry{Key: e.Key, Value: e.Value}
+	}
+	owned := in.Owned()
+	ownedLists := make(map[string][]string, len(owned))
+	for key, values := range owned {
+		ownedLists[key] = slices.Sorted(maps.Keys(values))
+	}
+	return wiring.Pins{Current: current, Owned: ownedLists}
 }
 
 func (f *ensureTE2EFixture) environ() []string {
@@ -775,6 +799,7 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 				ensureTAwaitFileAbsent(t, delayFlag, 10*time.Second)
 			}
 			ensureTAwaitHealth(t, f.shimPort, false, 10*time.Second)
+			ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
 
 			// Force a serving-version mismatch against the on-disk proxy's 0.2.0.
 			setupCliTWriteFile(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.0.0\n", 0o600)

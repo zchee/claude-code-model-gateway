@@ -26,24 +26,39 @@ want-exit 2
 stderr 'cannot serve the legacy endpoint http://api\.anthropic\.com'
 snap-check legacy-only
 
-# 2. Effective default URL with shadowed legacy user URL leaves shadowed user settings untouched.
+# 2. Effective default URL with shadowed legacy user URL preserves legacy ANTHROPIC_BASE_URL across ensure and readiness-gate.
 write-template ${PROJECT}/.claude/settings.local.json default_local.json
 write-template ${HOME}/.claude/settings.json legacy_local.json
-snap shadowed-user ${HOME}/.claude/settings.json
 
 model-gateway ensure --quiet
 check-json stdout
 no-trailing-nl stdout
-snap-check shadowed-user
-grep 'http://api\.anthropic\.com' ${HOME}/.claude/settings.json
+grep '"ANTHROPIC_BASE_URL": *"http://api\.anthropic\.com"' ${HOME}/.claude/settings.json
+! grep '127\.0\.0\.1' ${HOME}/.claude/settings.json
 
+snap shadowed-user ${HOME}/.claude/settings.json
 set-stdin prompt.json
 model-gateway readiness-gate
 snap-check shadowed-user
-grep 'http://api\.anthropic\.com' ${HOME}/.claude/settings.json
+grep '"ANTHROPIC_BASE_URL": *"http://api\.anthropic\.com"' ${HOME}/.claude/settings.json
+
+# 3. Effective default URL with shadowed foreign user URL leaves shadowed user settings untouched.
+write-template ${HOME}/.claude/settings.json foreign_user.json
+snap shadowed-foreign ${HOME}/.claude/settings.json
+
+model-gateway ensure --quiet
+check-json stdout
+no-trailing-nl stdout
+snap-check shadowed-foreign
+
+set-stdin prompt.json
+model-gateway readiness-gate
+snap-check shadowed-foreign
 
 -- legacy_local.json --
 {"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"}}
+-- foreign_user.json --
+{"env":{"ANTHROPIC_BASE_URL":"https://custom.example.test"}}
 -- default_local.json --
 {"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
 -- prompt_tmpl.json --

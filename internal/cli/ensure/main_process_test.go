@@ -187,11 +187,12 @@ func ensureTRunProxyServe() int {
 			http.NotFound(w, r)
 		}),
 	}
+	srv.SetKeepAlivesEnabled(false)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
 	select {
 	case <-sigCtx.Done():
-		_ = srv.Shutdown(context.Background())
+		_ = srv.Close()
 		<-errCh
 		return 0
 	case serveErr := <-errCh:
@@ -254,6 +255,7 @@ func ensureTRunHoldWorker() int {
 			w.WriteHeader(http.StatusOK)
 		}),
 	}
+	srv.SetKeepAlivesEnabled(false)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
 
@@ -263,7 +265,7 @@ func ensureTRunHoldWorker() int {
 
 	select {
 	case <-sigCtx.Done():
-		_ = srv.Shutdown(context.Background())
+		_ = srv.Close()
 		<-errCh
 		return 0
 	case <-errCh:

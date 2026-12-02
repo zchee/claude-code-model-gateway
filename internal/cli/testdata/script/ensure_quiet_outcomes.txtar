@@ -12,6 +12,7 @@ stdout 'model-gateway is installed but not set up'
 
 # 2. Binary missing, wired: quiet exits 0 with SessionStart JSON notice; plain exits 1 on stderr.
 write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
+write-template ${STATE}/wired-projects.json registered_projects.json
 
 model-gateway ensure --quiet
 check-json stdout
@@ -84,3 +85,5 @@ set-exe default
 {"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
 -- orphan_shared.json --
 {"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"1"}}
+-- registered_projects.json --
+{"projects":["${PROJECT}"]}
