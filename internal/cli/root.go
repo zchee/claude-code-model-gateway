@@ -384,7 +384,7 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 		}
 		root.AddCommand(cmd)
 	}
-	root.AddCommand(version.NewCommand(), completions.NewCommand())
+	root.AddCommand(version.NewCommand(), completions.NewCommand(), newHookCommand(p), newMigrateCommand(p))
 	return root
 }
 
