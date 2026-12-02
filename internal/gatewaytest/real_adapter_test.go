@@ -52,6 +52,9 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 		if err := os.WriteFile(full, body, mode); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Chmod(full, mode.Perm()); err != nil {
+			t.Fatal(err)
+		}
 		return gatewaytest.PinnedFile{
 			Path:   full,
 			Mode:   mode.Perm(),
@@ -103,7 +106,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 	}
 
 	for _, vec := range admitted {
-		cmd := exec.CommandContext(t.Context(), nodePath, append([]string{oldCLIPath}, vec...)...)
+		cmd := exec.Command(nodePath, append([]string{oldCLIPath}, vec...)...) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 		cmd.Dir = cwd
 		obs, err := adapter.Run(t.Context(), env, gatewaytest.RealRequest{
 			Kind:    gatewaytest.RealInvokeNodeLifecycle,
@@ -134,7 +137,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 	}
 
 	for _, vec := range rejected {
-		cmd := exec.CommandContext(t.Context(), nodePath, append([]string{oldCLIPath}, vec...)...)
+		cmd := exec.Command(nodePath, append([]string{oldCLIPath}, vec...)...) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 		cmd.Dir = cwd
 		obs, err := adapter.Run(t.Context(), env, gatewaytest.RealRequest{
 			Kind:    gatewaytest.RealInvokeNodeLifecycle,
@@ -149,7 +152,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 	t.Run("preserves environment and digest guards on env vectors", func(t *testing.T) {
 		badEnv := maps.Clone(env)
 		badEnv["CODEX_GATEWAY_USAGE_ENDPOINT"] = "https://example.invalid"
-		cmd := exec.CommandContext(t.Context(), nodePath, oldCLIPath, "env", "--remove")
+		cmd := exec.Command(nodePath, oldCLIPath, "env", "--remove") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 		cmd.Dir = cwd
 		obs, err := adapter.Run(t.Context(), badEnv, gatewaytest.RealRequest{
 			Kind:    gatewaytest.RealInvokeNodeLifecycle,
@@ -162,7 +165,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 
 		outsideHome := maps.Clone(env)
 		outsideHome["HOME"] = filepath.Dir(sandbox)
-		cmd2 := exec.CommandContext(t.Context(), nodePath, oldCLIPath, "env", "--write-user")
+		cmd2 := exec.Command(nodePath, oldCLIPath, "env", "--write-user") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 		cmd2.Dir = cwd
 		obs, err = adapter.Run(t.Context(), outsideHome, gatewaytest.RealRequest{
 			Kind:    gatewaytest.RealInvokeNodeLifecycle,
@@ -177,7 +180,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 		if err := os.WriteFile(tampered, []byte("// tampered\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cmd3 := exec.CommandContext(t.Context(), nodePath, oldCLIPath, "env", "--write-user", "--reconcile")
+		cmd3 := exec.Command(nodePath, oldCLIPath, "env", "--write-user", "--reconcile") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 		cmd3.Dir = cwd
 		obs, err = adapter.Run(t.Context(), env, gatewaytest.RealRequest{
 			Kind:    gatewaytest.RealInvokeNodeLifecycle,

@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -882,9 +883,7 @@ func (o *hostObserver) handleStepBeginLocked(req fenceRequest) error {
 		return errors.New("step_begin requires positive seq and step")
 	}
 	paths := make(map[string]string, len(slot.Paths)+len(req.Paths))
-	for role, p := range slot.Paths {
-		paths[role] = p
-	}
+	maps.Copy(paths, slot.Paths)
 	for role, p := range req.Paths {
 		if _, err := stageRelative(o.cfg.stageDir, p); err != nil {
 			return fmt.Errorf("step_begin path %s: %w", role, err)

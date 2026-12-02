@@ -397,7 +397,7 @@ func TestDoctorGoogleAIAndGeminiFast(t *testing.T) {
 func TestDoctorPreMigrationLegacyShim(t *testing.T) {
 	const (
 		legacyProxyBody   = `{"object":"list","data":[{"id":"google-ai/gemini-4-carbon","display_name":"google-ai/gemini-4-carbon (google-ai)"}]}`
-		legacyListingBody = `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"}]}`
+		legacyListingBody = `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"},{"id":"claude-legacy/pre-migration-only[1m]"}]}`
 		legacyHealthBody  = `{"ok":true,"version":"0.56.3","supervisorVersion":"0.56.3","models":1,"proxyRecovery":true}`
 	)
 

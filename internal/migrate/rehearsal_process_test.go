@@ -1689,7 +1689,7 @@ func (s *rehSlot) runManifestOldStep(
 	beginStepFence(t, ctx, fence, s, seq, step, step, s.proj, roles, nil)
 
 	adapter := s.buildAdapter(t, new(forceDispatch))
-	cmd := exec.CommandContext(ctx, s.assets.shPath, "-c", adapter.Pin.OldManifestHookCmd)
+	cmd := exec.Command(s.assets.shPath, "-c", adapter.Pin.OldManifestHookCmd) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(s.assets.legacyRoot), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeManifestOld,
@@ -1770,7 +1770,7 @@ func (s *rehSlot) runManifestNewStep(t *testing.T, ctx context.Context, fence *r
 	beginStepFence(t, ctx, fence, s, seq, step, step, s.proj, roles, nil)
 
 	adapter := s.buildAdapter(t, nil)
-	cmd := exec.CommandContext(ctx, s.assets.shPath, "-c", adapter.Pin.NewManifestHookCmd)
+	cmd := exec.Command(s.assets.shPath, "-c", adapter.Pin.NewManifestHookCmd) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(s.assets.newPluginRoot), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeManifestNew,
@@ -1865,7 +1865,7 @@ func (s *rehSlot) runSettingsStep(t *testing.T, ctx context.Context, fence *rehF
 	for _, tup := range tuples {
 		var req gatewaytest.RealRequest
 		if form == "exec" {
-			cmd := exec.CommandContext(ctx, s.stableGo, "readiness-gate")
+			cmd := exec.Command(s.stableGo, "readiness-gate") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 			cmd.Dir = s.proj
 			req = gatewaytest.RealRequest{
 				Kind:    gatewaytest.RealInvokeSettingsExec,
@@ -1873,7 +1873,7 @@ func (s *rehSlot) runSettingsStep(t *testing.T, ctx context.Context, fence *rehF
 				Timeout: gatewaytest.SettingsHookTimeout,
 			}
 		} else {
-			cmd := exec.CommandContext(ctx, s.assets.shPath, "-c", adapter.Pin.SettingsReadyCmd)
+			cmd := exec.Command(s.assets.shPath, "-c", adapter.Pin.SettingsReadyCmd) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 			cmd.Dir = s.proj
 			req = gatewaytest.RealRequest{
 				Kind:    gatewaytest.RealInvokeSettingsShell,
@@ -1972,7 +1972,7 @@ func (s *rehSlot) runNodeEnvStep(t *testing.T, ctx context.Context, fence *rehFe
 
 	adapter := s.buildAdapter(t, nil)
 	fullArgs := append([]string{s.assets.oldCLIPath}, args...)
-	cmd := exec.CommandContext(ctx, s.assets.nodePath, fullArgs...)
+	cmd := exec.Command(s.assets.nodePath, fullArgs...) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = cwd
 	obs, err := adapter.Run(ctx, s.env(""), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeNodeLifecycle,
@@ -1997,7 +1997,7 @@ func (s *rehSlot) runDoctorStep(t *testing.T, ctx context.Context, fence *rehFen
 	beginStepFence(t, ctx, fence, s, seq, "doctor", "doctor", s.proj, roles, nil)
 
 	adapter := s.buildAdapter(t, nil)
-	cmd := exec.CommandContext(ctx, s.assets.goCLIPath, "doctor")
+	cmd := exec.Command(s.assets.goCLIPath, "doctor") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(""), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeGoDoctor,
@@ -2023,7 +2023,7 @@ func (s *rehSlot) runGoGateStep(t *testing.T, ctx context.Context, fence *rehFen
 	beginStepFence(t, ctx, fence, s, seq, "go-gate", "go-gate", s.proj, roles, nil)
 
 	adapter := s.buildAdapter(t, nil)
-	cmd := exec.CommandContext(ctx, s.stableGo, "readiness-gate")
+	cmd := exec.Command(s.stableGo, "readiness-gate") //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(""), gatewaytest.RealRequest{
 		Kind:        gatewaytest.RealInvokeSettingsExec,
@@ -2075,7 +2075,7 @@ func (s *rehSlot) runGoMigrateStep(
 		pluginRoot = s.assets.newPluginRoot
 	}
 	adapter := s.buildAdapter(t, nil)
-	cmd := exec.CommandContext(ctx, s.assets.goCLIPath, args...)
+	cmd := exec.Command(s.assets.goCLIPath, args...) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(pluginRoot), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeGoMigrate,
@@ -2128,7 +2128,7 @@ func (s *rehSlot) runGoMigrateStepWithJournal(
 	beginStepFence(t, ctx, fence, s, seq, step, step, s.proj, roles, extraPaths)
 
 	adapter := s.buildAdapter(t, nil)
-	cmd := exec.CommandContext(ctx, s.assets.goCLIPath, args...)
+	cmd := exec.Command(s.assets.goCLIPath, args...) //nolint:noctx // RealAdapter.Run binds ctx and rejects cmd.Cancel != nil.
 	cmd.Dir = s.proj
 	obs, err := adapter.Run(ctx, s.env(""), gatewaytest.RealRequest{
 		Kind:    gatewaytest.RealInvokeGoMigrate,
