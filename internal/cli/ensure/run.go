@@ -25,6 +25,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +48,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/pickerguard"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-code-model-gateway/internal/policy"
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
 	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
 	statuscore "github.com/zchee/claude-code-model-gateway/internal/status"
@@ -337,6 +339,8 @@ func runLocked(
 		return abortAfterBuffer(err)
 	}
 
+	store = refreshCatalogPinsAndWiring(store, stateDir, logMsg)
+
 	wired, wiredErr := store.WiredMode()
 	effRes, effErr = store.EffectiveBaseURL()
 	isDefaultWired := wiredErr == nil && effErr == nil && wired != nil && wired.Mode == "default" && store.BypassedWiring(effRes) == nil
@@ -454,16 +458,7 @@ func runLocked(
 		logMsg(fmt.Sprintf("model-gateway wiring is shell-only: ANTHROPIC_BASE_URL comes from this terminal's environment and no settings file sets it, so sessions started anywhere else are not routed through the gateway. Run `\"%s\" env --write-project` to persist it in this project's .claude/settings.local.json.", stableCmd))
 	}
 
-	_, _ = pins.RefreshCatalogPins(stateDir)
-	if refreshedIn, err := pins.ReadInputs(stateDir); err == nil {
-		pinStore := wiring.Store{
-			Paths:   call.Paths,
-			Project: project,
-			Lookup:  call.Lookup,
-			Pins:    toWiringPins(refreshedIn),
-		}
-		_, _ = pinStore.SyncPins()
-	}
+	refreshRegisteredClaudeWindow(call, store, stateDir, logMsg)
 
 	if err := runPickerGuardCheck(ctx, lc, effCall, stateDir, environ, store); err != nil {
 		emitNotice(err.Error(), logStream)
@@ -812,17 +807,169 @@ func readSnapshot(ctx context.Context, lc Lifecycle, call cmdctx.Call) (statusco
 }
 
 func toWiringPins(in pins.Inputs) wiring.Pins {
-	entries := in.PinEnv()
+	return wiringPins(in.PinEnv(), in.Owned())
+}
+
+func wiringPins(entries []pins.Entry, owned map[string]map[string]bool) wiring.Pins {
 	current := make([]wiring.Entry, len(entries))
 	for i, e := range entries {
 		current[i] = wiring.Entry{Key: e.Key, Value: e.Value}
 	}
-	owned := in.Owned()
 	ownedLists := make(map[string][]string, len(owned))
 	for key, values := range owned {
 		ownedLists[key] = slices.Sorted(maps.Keys(values))
 	}
 	return wiring.Pins{Current: current, Owned: ownedLists}
+}
+
+func mergeOwned(base, next map[string]map[string]bool) map[string]map[string]bool {
+	merged := make(map[string]map[string]bool, len(base)+len(next))
+	for _, m := range [...]map[string]map[string]bool{base, next} {
+		for key, values := range m {
+			dst := merged[key]
+			if dst == nil {
+				dst = make(map[string]bool, len(values))
+				merged[key] = dst
+			}
+			maps.Copy(dst, values)
+		}
+	}
+	return merged
+}
+
+func refreshCatalogPinsAndWiring(store wiring.Store, stateDir string, logMsg func(string)) wiring.Store {
+	beforeIn, _ := pins.ReadInputs(stateDir)
+	beforeOwned := beforeIn.Owned()
+	beforeEff := beforeIn.Effective()
+
+	_, _ = pins.RefreshCatalogPins(stateDir)
+
+	afterIn, err := pins.ReadInputs(stateDir)
+	if err != nil {
+		return store
+	}
+	afterEff := afterIn.Effective()
+	for _, alias := range []string{"opus", "sonnet", "fable"} {
+		prev, next := beforeEff[alias], afterEff[alias]
+		if prev.Value != "" && next.Value != "" && prev.Value != next.Value {
+			logMsg(fmt.Sprintf("model-gateway: %s pin moved %s -> %s", alias, prev.Value, next.Value))
+		}
+		if sign, _ := pins.Compare(next.Newest, next.Value); next.Source == "override" && sign == 1 {
+			logMsg(fmt.Sprintf("%s pinned by override to %s; catalog has %s; pin --%s default follows the catalog", alias, next.Value, next.Newest, alias))
+		}
+	}
+
+	pinStore := wiring.Store{
+		Paths:   store.Paths,
+		Project: store.Project,
+		Lookup:  store.Lookup,
+		Pins:    wiringPins(afterIn.PinEnv(), mergeOwned(beforeOwned, afterIn.Owned())),
+	}
+	if changes, err := pinStore.SyncPins(); err == nil {
+		for _, changed := range changes.Changed {
+			logMsg(fmt.Sprintf("updated gateway pins in %s", changed))
+		}
+		for _, skipped := range changes.Skipped {
+			detail := skipped.Reason
+			if skipped.Key != "" {
+				detail = skipped.Key + "=" + displaySkippedValue(skipped.Value)
+			}
+			logMsg(fmt.Sprintf("skipped %s: %s (%s)", skipped.File, detail, skipped.Reason))
+		}
+		for _, pruned := range changes.Pruned {
+			logMsg(fmt.Sprintf("pruned registered project %s: %s", pruned.Project, pruned.Reason))
+		}
+	}
+	store.Pins = pinStore.Pins
+	return store
+}
+
+func refreshRegisteredClaudeWindow(call cmdctx.Call, store wiring.Store, stateDir string, logMsg func(string)) {
+	windows, err := policy.ReadWindows(filepath.Join(stateDir, "context-window.json"), call.Lookup)
+	if err != nil {
+		return
+	}
+	capVal := windows.Cap("claude")
+	if capVal <= 0 {
+		return
+	}
+	regs, _, err := store.Projects(false)
+	if err != nil {
+		return
+	}
+	files := make([]string, 0, len(regs))
+	for _, r := range regs {
+		if r.File != "" {
+			files = append(files, r.File)
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
+	v := int(capVal)
+	changes, err := store.SyncWindow(files, &v, &v)
+	if err != nil {
+		return
+	}
+	for _, changed := range changes.Changed {
+		logMsg(fmt.Sprintf("updated autoCompactWindow in %s", changed))
+	}
+}
+
+func displaySkippedValue(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return v
+	case float64:
+		return formatJSNumber(v)
+	case bool:
+		return strconv.FormatBool(v)
+	case jsonx.WireValue:
+		return wireDisplaySkippedValue(v)
+	}
+	return fmt.Sprint(value)
+}
+
+func wireDisplaySkippedValue(v jsonx.WireValue) string {
+	switch v.Kind {
+	case '"':
+		return string(utf16.Decode(v.Text))
+	case '0':
+		return formatJSNumber(v.Number)
+	case 't':
+		return "true"
+	case 'f':
+		return "false"
+	case 'n':
+		return "null"
+	case '[':
+		parts := make([]string, len(v.Elements))
+		for i, e := range v.Elements {
+			if e.Kind != 'n' {
+				parts[i] = wireDisplaySkippedValue(e)
+			}
+		}
+		return strings.Join(parts, ",")
+	}
+	return "[object Object]"
+}
+
+func formatJSNumber(n float64) string {
+	switch {
+	case math.IsInf(n, 1):
+		return "Infinity"
+	case math.IsInf(n, -1):
+		return "-Infinity"
+	case math.IsNaN(n):
+		return "NaN"
+	}
+	data, err := jsonx.EncodeWire(jsonx.WireValue{Kind: '0', Number: n})
+	if err != nil {
+		return "NaN"
+	}
+	return string(data)
 }
 
 func formatInstallError(err error) string {

@@ -605,10 +605,14 @@ func launchGatewayWith(
 	gateway.Version = ver
 	gateway.Environ = environ
 	gateway.DrainTimeoutMS = config.DrainTimeout.Get(lookup)
+	healthPort := gateway.PublicPort
+	if worker := config.WorkerPort(lookup); !math.IsNaN(worker) && worker >= 1 && worker <= math.MaxUint16 && worker == math.Trunc(worker) {
+		healthPort = uint16(worker)
+	}
 	gateway.Readiness = launch.Readiness{
 		Files: lifecycle.Files{StateDir: gateway.StateDir},
 		Probe: func(ctx context.Context) bool {
-			h := shimstate.FetchHealth(ctx, gateway.PublicPort)
+			h := shimstate.FetchHealth(ctx, healthPort)
 			return h != nil && h.OK
 		},
 		Alive: probe.Alive,
@@ -619,7 +623,7 @@ func launchGatewayWith(
 		Authority:  gateway.Authority,
 		Processes:  probe,
 		PublicPort: gateway.PublicPort,
-		HealthPort: gateway.PublicPort,
+		HealthPort: healthPort,
 		Warn:       streams.Error,
 	}
 	execs := sweepExecutables(gateway.StateDir, exe)

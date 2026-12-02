@@ -17,6 +17,7 @@
 package env_test
 
 import (
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -199,5 +200,63 @@ exit 1
 
 	for name, fn := range tests {
 		t.Run(name, fn)
+	}
+}
+
+func TestEnvWritePropagatesSavedClaudeWindow(t *testing.T) {
+	tests := map[string]struct {
+		window string
+	}{
+		"success: second --write-project applies saved Claude autoCompactWindow after registration": {
+			window: `{"claude":500000,"codex":300000}` + "\n",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := envCLITNewFixture(t)
+			f.writeFile(t, filepath.Join(f.gatewayHome, "context-window.json"), tt.window, 0o600)
+
+			first := f.run(t, nil, map[string]bool{"--write-project": true})
+			if first.Code != 0 || first.Stderr != "" {
+				t.Fatalf("first Run() = %+v, want exit 0 and empty stderr", first)
+			}
+			if strings.Contains(first.Stdout, "updated autoCompactWindow in ") {
+				t.Errorf("first --write-project unexpectedly updated autoCompactWindow:\n%s", first.Stdout)
+			}
+			var firstDoc map[string]any
+			if err := json.Unmarshal(f.readBytes(t, f.localSettings), &firstDoc); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := firstDoc["autoCompactWindow"]; ok {
+				t.Errorf("first --write-project unexpectedly set autoCompactWindow: %v", firstDoc["autoCompactWindow"])
+			}
+
+			second := f.run(t, nil, map[string]bool{"--write-project": true})
+			if second.Code != 0 || second.Stderr != "" {
+				t.Fatalf("second Run() = %+v, want exit 0 and empty stderr", second)
+			}
+			wantUpdate := "updated autoCompactWindow in " + f.localSettings + "\n"
+			idxUpdate := strings.Index(second.Stdout, wantUpdate)
+			idxWritten := strings.Index(second.Stdout, "written to "+f.localSettings+"\n")
+			if idxUpdate < 0 || idxWritten < 0 || idxUpdate >= idxWritten {
+				t.Errorf("second --write-project stdout order (update=%d, written=%d):\n%s", idxUpdate, idxWritten, second.Stdout)
+			}
+			var secondDoc map[string]any
+			if err := json.Unmarshal(f.readBytes(t, f.localSettings), &secondDoc); err != nil {
+				t.Fatal(err)
+			}
+			if gotWindow, ok := secondDoc["autoCompactWindow"].(float64); !ok || gotWindow != 500000 {
+				t.Errorf("second --write-project autoCompactWindow = %#v, want 500000", secondDoc["autoCompactWindow"])
+			}
+
+			third := f.run(t, nil, map[string]bool{"--write-project": true})
+			if third.Code != 0 || third.Stderr != "" {
+				t.Fatalf("third Run() = %+v, want exit 0 and empty stderr", third)
+			}
+			if strings.Contains(third.Stdout, "updated autoCompactWindow in ") {
+				t.Errorf("third --write-project emitted redundant autoCompactWindow update:\n%s", third.Stdout)
+			}
+		})
 	}
 }

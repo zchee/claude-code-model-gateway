@@ -34,6 +34,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-code-model-gateway/internal/policy"
 	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
 	"github.com/zchee/claude-code-model-gateway/internal/wiring"
 )
@@ -232,6 +233,9 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 	if _, err := store.SyncPins(); err != nil {
 		return fail(1, err)
 	}
+	if err := refreshRegisteredClaudeWindow(call, store, stateDir); err != nil {
+		return fail(1, err)
+	}
 
 	results, err := store.EditEnv(scope, false)
 	if err != nil {
@@ -365,6 +369,39 @@ func encodeEnvBlock(block []wiring.Entry) ([]byte, error) {
 		}},
 	}
 	return jsonx.EncodeState(doc)
+}
+
+func refreshRegisteredClaudeWindow(call cmdctx.Call, store wiring.Store, stateDir string) error {
+	windows, err := policy.ReadWindows(filepath.Clean(filepath.Join(stateDir, "context-window.json")), call.Lookup)
+	if err != nil {
+		return nil
+	}
+	capVal := windows.Cap("claude")
+	if capVal <= 0 {
+		return nil
+	}
+	regs, _, err := store.Projects(false)
+	if err != nil {
+		return err
+	}
+	files := make([]string, 0, len(regs))
+	for _, r := range regs {
+		if r.File != "" {
+			files = append(files, r.File)
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	v := int(capVal)
+	changes, err := store.SyncWindow(files, &v, &v)
+	if err != nil {
+		return err
+	}
+	for _, changed := range changes.Changed {
+		_, _ = fmt.Fprintf(call.Streams.Log, "updated autoCompactWindow in %s\n", changed)
+	}
+	return nil
 }
 
 func wiringPins(entries []pins.Entry, owned map[string]map[string]bool) wiring.Pins {

@@ -113,6 +113,28 @@ func ensureTCopySelf(t *testing.T, dst string) {
 	}
 }
 
+func ensureTBuildMockProxy(t *testing.T, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-race=false", "-mod=readonly", "-o", dst, "./testdata/mockproxy")
+	var env []string
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "GOFLAGS=") || strings.HasPrefix(entry, "GORACE=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build mockproxy: %v\n%s", err, out)
+	}
+	if err := os.Chmod(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[string]string) *ensureTE2EFixture {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -131,7 +153,7 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 	exeBin := filepath.Join(stateDir, "bin", "model-gateway")
 	proxyBin := filepath.Join(stateDir, "bin", "claude-code-proxy")
 	ensureTCopySelf(t, exeBin)
-	ensureTCopySelf(t, proxyBin)
+	ensureTBuildMockProxy(t, proxyBin)
 
 	shimPort := ensureTFreePort(t)
 	proxyPort := ensureTFreePort(t)

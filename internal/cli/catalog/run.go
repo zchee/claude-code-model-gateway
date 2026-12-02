@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -188,6 +189,9 @@ func requireShimHealth(ctx context.Context, lookup config.LookupEnv) error {
 	where := "/healthz on " + addr
 	reply, err := fetchLoopback(ctx, addr, "/healthz", shimModelsTimeout)
 	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+			return fmt.Errorf("shim is not answering %s (socket hang up)", where)
+		}
 		return fmt.Errorf("shim is not answering %s (%w)", where, err)
 	}
 	if reply.status != http.StatusOK {

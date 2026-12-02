@@ -15,6 +15,8 @@
 package env_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,6 +220,9 @@ func TestEnvUsageAndPrint(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(gatewayHome, "model-gateway.js")); err == nil {
 				t.Errorf("unexpectedly published command launcher")
+			}
+			if _, err := os.Stat(filepath.Join(gatewayHome, "wiring.json")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("wiring.json stat err = %v; want fs.ErrNotExist", err)
 			}
 		})
 	}

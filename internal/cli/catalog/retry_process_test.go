@@ -37,17 +37,15 @@ func TestCatalogEmptyAndRetry(t *testing.T) {
 	refreshed := []string{"GET /healthz", "GET /v1/models", "GET /healthz"}
 	retried := []string{"GET /healthz", "GET /v1/models", "GET /v1/models", "GET /healthz"}
 	tests := map[string]struct {
-		fresh            bool // the stored catalog is fresh instead of stale
-		refresh          bool
-		worker           bool // the listing answers on the worker port and the public port is a trap
-		shim             func() *catCLITShim
-		wantStatus       int
-		wantStderr       string // {port} is the listing port
-		wantStderrPrefix string
-		wantStderrSuffix string
-		wantRequests     []string // method and path in order; nil: not checked, empty: none
-		wantProxy        []string // as wantRequests
-		wantPublished    bool     // a new catalog with the one grok row replaced the stored one
+		fresh         bool // the stored catalog is fresh instead of stale
+		refresh       bool
+		worker        bool // the listing answers on the worker port and the public port is a trap
+		shim          func() *catCLITShim
+		wantStatus    int
+		wantStderr    string   // {port} is the listing port
+		wantRequests  []string // method and path in order; nil: not checked, empty: none
+		wantProxy     []string // as wantRequests
+		wantPublished bool     // a new catalog with the one grok row replaced the stored one
 	}{
 		// Catches a fresh read that dials: nothing is asked of the shim or the proxy.
 		"success: a fresh stored catalog is printed without a request": {
@@ -63,13 +61,12 @@ func TestCatalogEmptyAndRetry(t *testing.T) {
 			wantStatus: 1, wantStderr: refusedPre + "shim /healthz on 127.0.0.1:{port} returned 503" + keptFrom,
 			wantRequests: []string{"GET /healthz"}, wantProxy: []string{},
 		},
-		// Catches a refusal without its reason: the transport error is named after the port, and the reason
-		// between the parentheses is not empty.
+		// Catches a refusal that omits the port or socket hang up wording when the shim drops /healthz.
 		"error: a health read without an answer names the port": {
-			refresh:          true,
-			shim:             func() *catCLITShim { return &catCLITShim{firstHealth: catCLITReply{hangUp: true}} },
-			wantStatus:       1,
-			wantStderrPrefix: refusedPre + "shim is not answering /healthz on 127.0.0.1:{port} (", wantStderrSuffix: ")" + keptFrom,
+			refresh:      true,
+			shim:         func() *catCLITShim { return &catCLITShim{firstHealth: catCLITReply{hangUp: true}} },
+			wantStatus:   1,
+			wantStderr:   refusedPre + "shim is not answering /healthz on 127.0.0.1:{port} (socket hang up)" + keptFrom,
 			wantRequests: []string{"GET /healthz"},
 		},
 		// Catches reading the shim on the public port when a worker port is configured.
@@ -158,7 +155,7 @@ func TestCatalogEmptyAndRetry(t *testing.T) {
 			if got.status != tc.wantStatus {
 				t.Errorf("status = %d, want %d; stderr %q", got.status, tc.wantStatus, got.stderr)
 			}
-			catCLITCheckStderr(t, catCLITExpand(tc.wantStderr, port, "", ""), catCLITExpand(tc.wantStderrPrefix, port, "", ""), tc.wantStderrSuffix, got.stderr)
+			catCLITCheckStderr(t, catCLITExpand(tc.wantStderr, port, "", ""), "", "", got.stderr)
 			catCLITCheckRequests(t, "listing", tc.wantRequests, shim)
 			catCLITCheckRequests(t, "proxy", tc.wantProxy, proxy)
 			if public != nil {
