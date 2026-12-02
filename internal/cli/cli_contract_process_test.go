@@ -30,6 +30,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -66,8 +68,20 @@ type contractState struct {
 	failHome     bool
 	failCwd      bool
 	lockReleases []func()
-	shimServers  []*httptest.Server
+	shimCfgPath  string
+	shimProc     *exec.Cmd
+	shimProcDone chan struct{}
+	shimProcID   procinfo.Identity
+	shimPort     string
+	shimServer   *httptest.Server
 	snaps        map[string][]contractSnap
+}
+
+type contractMockShimConfig struct {
+	Mode         string `json:"mode"`
+	ModelsBody   string `json:"modelsBody"`
+	ModelsStatus int    `json:"modelsStatus"`
+	Version      string `json:"version"`
 }
 
 type contractSnap struct {
@@ -174,17 +188,19 @@ func setupContractEnv(env *testscript.Env) error {
 		env.Values = map[any]any{}
 	}
 	st := &contractState{
-		workDir:    workDir,
-		homeDir:    homeDir,
-		projectDir: projectDir,
-		stateDir:   stateDir,
-		baseVars:   baseVars,
-		unsetVars:  map[string]bool{},
-		emptyVars:  map[string]bool{},
-		snaps:      map[string][]contractSnap{},
+		workDir:     workDir,
+		homeDir:     homeDir,
+		projectDir:  projectDir,
+		stateDir:    stateDir,
+		baseVars:    baseVars,
+		unsetVars:   map[string]bool{},
+		emptyVars:   map[string]bool{},
+		shimCfgPath: filepath.Join(workDir, "mock-shim-cfg.json"),
+		snaps:       map[string][]contractSnap{},
 	}
 	env.Values[contractStateKey{}] = st
 	env.Defer(func() {
+		st.stopMockShim()
 		st.mu.Lock()
 		releases := slices.Clone(st.lockReleases)
 		st.lockReleases = nil
@@ -459,6 +475,244 @@ func cmdEnvUnset(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Setenv(k, "")
 }
 
+func writeContractMockShimConfig(path string, cfg contractMockShimConfig) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "mock-shim-cfg-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func readContractMockShimConfig(path string) (contractMockShimConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return contractMockShimConfig{}, err
+	}
+	var cfg contractMockShimConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return contractMockShimConfig{}, err
+	}
+	return cfg, nil
+}
+
+func listenContractTCP(ctx context.Context, wantPort string) (net.Listener, int, error) {
+	var lc net.ListenConfig
+	if wantPort != "" && wantPort != "0" {
+		addr := net.JoinHostPort("127.0.0.1", wantPort)
+		for attempt := range 5 {
+			ln, err := lc.Listen(ctx, "tcp4", addr)
+			if err == nil {
+				return ln, ln.Addr().(*net.TCPAddr).Port, nil
+			}
+			if attempt < 4 {
+				timer := time.NewTimer(20 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, 0, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+	}
+	ln, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, 0, err
+	}
+	return ln, ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func contractShimHandler(cfgPath string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := readContractMockShimConfig(cfgPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/healthz":
+			switch cfg.Mode {
+			case "unhealthy":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"ok":false,"status":"starting"}`)
+			case "foreign":
+				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"proxyRecovery":true}`, cfg.Version)
+			case "healthy":
+				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"supervisorVersion":%q,"proxyRecovery":true,"supervisorPid":%d,"models":1,"catalog":"proxy"}`, cfg.Version, cfg.Version, os.Getpid())
+			default:
+				http.Error(w, "unknown mode", http.StatusInternalServerError)
+			}
+		case "/v1/models":
+			status := cfg.ModelsStatus
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.WriteHeader(status)
+			if status == http.StatusOK {
+				_, _ = io.WriteString(w, cfg.ModelsBody)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func cliContractRunShimChild() int {
+	cfgPath := os.Getenv("CLI_CONTRACT_SHIM_CFG")
+	wantPort := os.Getenv("CLI_CONTRACT_SHIM_PORT")
+	if cfgPath == "" {
+		_, _ = io.WriteString(os.Stderr, "cli contract shim requires CLI_CONTRACT_SHIM_CFG\n")
+		return 1
+	}
+	ln, actualPort, err := listenContractTCP(context.Background(), wantPort)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = ln.Close() }()
+
+	srv := &http.Server{Handler: contractShimHandler(cfgPath)}
+	srv.SetKeepAlivesEnabled(false)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+
+	ready := os.NewFile(3, "ready")
+	_, _ = fmt.Fprintf(ready, "%d\n", actualPort)
+	_ = ready.Close()
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSig()
+	select {
+	case <-sigCtx.Done():
+		_ = srv.Close()
+		<-errCh
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	return 0
+}
+
+func contractShimChildEnv(cfgPath, wantPort string) []string {
+	parent := os.Environ()
+	env := make([]string, 0, len(parent)+4)
+	for _, kv := range parent {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "PHASE4_SHIM_HELPER", "CLI_REAL_SERVE_WORKER",
+			"CLI_CONTRACT_SHIM_HELPER", "CLI_CONTRACT_SHIM_CFG",
+			"CLI_CONTRACT_SHIM_PORT", "MODEL_GATEWAY_TEST_SANDBOX":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"MODEL_GATEWAY_TEST_SANDBOX=1",
+		"CLI_CONTRACT_SHIM_HELPER=1",
+		"CLI_CONTRACT_SHIM_CFG="+cfgPath,
+		"CLI_CONTRACT_SHIM_PORT="+wantPort,
+	)
+}
+
+func (st *contractState) stopMockShim() {
+	st.mu.Lock()
+	proc := st.shimProc
+	done := st.shimProcDone
+	srv := st.shimServer
+	st.shimProc = nil
+	st.shimProcDone = nil
+	st.shimProcID = procinfo.Identity{}
+	st.shimPort = ""
+	st.shimServer = nil
+	st.mu.Unlock()
+
+	if srv != nil {
+		srv.Close()
+	}
+	if proc != nil && proc.Process != nil {
+		_ = proc.Process.Signal(syscall.SIGTERM)
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			_ = proc.Process.Kill()
+			<-done
+		}
+	} else if done != nil {
+		<-done
+	}
+}
+
+func removeContractGuardianFiles(ts *testscript.TestScript, stateDir string) {
+	for _, name := range []string{"guardian.pid", "guardian.pid.json"} {
+		err := os.Remove(filepath.Join(stateDir, name))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			ts.Fatalf("remove %s: %v", name, err)
+		}
+	}
+}
+
+func writeContractGuardianFiles(ts *testscript.TestScript, stateDir string, id procinfo.Identity, portNum int, ver string) {
+	rec := procinfo.Record{
+		Role:       "supervisor",
+		PID:        id.PID,
+		StartedAt:  procinfo.LegacyStart(id.Birth),
+		Command:    strings.Join(id.Argv, " "),
+		Port:       uint16(portNum),
+		StateRoot:  stateDir,
+		Generation: "contract-gen",
+		StartToken: id.StartToken,
+		Version:    ver,
+		Image: procinfo.Image{
+			Path:   id.Image.Path,
+			Device: id.Image.Device,
+			Inode:  id.Image.Inode,
+		},
+	}
+	wire, err := json.Marshal(rec)
+	ts.Check(err)
+	ts.Check(os.WriteFile(filepath.Join(stateDir, "guardian.pid.json"), append(wire, '\n'), 0o600))
+	ts.Check(os.WriteFile(filepath.Join(stateDir, "guardian.pid"), fmt.Appendf(nil, "%d\n", id.PID), 0o600))
+}
+
+func (st *contractState) setMockShimPort(ts *testscript.TestScript, port string) {
+	ts.Setenv("CODEX_GATEWAY_PORT", port)
+	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
+	st.mu.Lock()
+	delete(st.unsetVars, "CODEX_GATEWAY_PORT")
+	delete(st.emptyVars, "CODEX_GATEWAY_PORT")
+	delete(st.unsetVars, "CODEX_GATEWAY_WORKER_PORT")
+	delete(st.emptyVars, "CODEX_GATEWAY_WORKER_PORT")
+	st.mu.Unlock()
+}
+
 func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) < 1 {
 		ts.Fatalf("usage: mock-shim <healthy|unhealthy|foreign> [models=<file>] [models-status=<code>] [version=<ver>]")
@@ -483,69 +737,101 @@ func cmdMockShim(ts *testscript.TestScript, neg bool, args []string) {
 		}
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/healthz":
-			switch mode {
-			case "unhealthy":
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = io.WriteString(w, `{"ok":false,"status":"starting"}`)
-			case "foreign":
-				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"proxyRecovery":true}`, ver)
-			case "healthy":
-				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"supervisorVersion":%q,"proxyRecovery":true,"supervisorPid":%d,"models":1}`, ver, ver, os.Getpid())
-			default:
-				http.Error(w, "unknown mode", http.StatusInternalServerError)
-			}
-		case "/v1/models":
-			w.WriteHeader(modelsStatus)
-			if modelsStatus == http.StatusOK {
-				_, _ = io.WriteString(w, modelsBody)
-			}
-		default:
-			http.NotFound(w, r)
-		}
+	ts.Check(writeContractMockShimConfig(st.shimCfgPath, contractMockShimConfig{
+		Mode:         mode,
+		ModelsBody:   modelsBody,
+		ModelsStatus: modelsStatus,
+		Version:      ver,
 	}))
-	ts.Defer(srv.Close)
-
-	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
-	ts.Setenv("CODEX_GATEWAY_PORT", port)
-	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
-	st.mu.Lock()
-	st.shimServers = append(st.shimServers, srv)
-	delete(st.unsetVars, "CODEX_GATEWAY_PORT")
-	delete(st.emptyVars, "CODEX_GATEWAY_PORT")
-	delete(st.unsetVars, "CODEX_GATEWAY_WORKER_PORT")
-	delete(st.emptyVars, "CODEX_GATEWAY_WORKER_PORT")
-	st.mu.Unlock()
 
 	if mode == "healthy" {
-		id, err := procinfo.New(nil).Identity(context.Background(), os.Getpid())
-		ts.Check(err)
-		portNum, err := strconv.Atoi(port)
-		ts.Check(err)
-		rec := procinfo.Record{
-			Role:       "supervisor",
-			PID:        id.PID,
-			StartedAt:  procinfo.LegacyStart(id.Birth),
-			Command:    strings.Join(id.Argv, " "),
-			Port:       uint16(portNum),
-			StateRoot:  st.stateDir,
-			Generation: "contract-gen",
-			StartToken: id.StartToken,
-			Version:    ver,
-			Image: procinfo.Image{
-				Path:   id.Image.Path,
-				Device: id.Image.Device,
-				Inode:  id.Image.Inode,
-			},
+		st.mu.Lock()
+		existingProc := st.shimProc
+		existingID := st.shimProcID
+		existingPort := st.shimPort
+		st.mu.Unlock()
+		if existingProc != nil {
+			portNum, err := strconv.Atoi(existingPort)
+			ts.Check(err)
+			writeContractGuardianFiles(ts, st.stateDir, existingID, portNum, ver)
+			return
 		}
-		wire, err := json.Marshal(rec)
+
+		st.stopMockShim()
+		wantPort := ts.Getenv("CODEX_GATEWAY_PORT")
+		exe, err := os.Executable()
 		ts.Check(err)
-		ts.Check(os.WriteFile(filepath.Join(st.stateDir, "guardian.pid.json"), append(wire, '\n'), 0o600))
-		ts.Check(os.WriteFile(filepath.Join(st.stateDir, "guardian.pid"), fmt.Appendf(nil, "%d\n", id.PID), 0o600))
+		readyR, readyW, err := os.Pipe()
+		ts.Check(err)
+
+		var childOut bytes.Buffer
+		cmd := &exec.Cmd{
+			Path:       exe,
+			Args:       []string{exe, "serve-shim"},
+			Dir:        st.workDir,
+			Env:        contractShimChildEnv(st.shimCfgPath, wantPort),
+			Stdout:     &childOut,
+			Stderr:     &childOut,
+			ExtraFiles: []*os.File{readyW},
+		}
+		if err := cmd.Start(); err != nil {
+			_ = readyR.Close()
+			_ = readyW.Close()
+			ts.Fatalf("start mock-shim child: %v", err)
+		}
+		_ = readyW.Close()
+		done := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(done)
+		}()
+
+		_ = readyR.SetReadDeadline(time.Now().Add(10 * time.Second))
+		portLine, readErr := io.ReadAll(readyR)
+		_ = readyR.Close()
+		if readErr != nil || strings.TrimSpace(string(portLine)) == "" {
+			_ = cmd.Process.Kill()
+			<-done
+			ts.Fatalf("mock-shim child failed to report port: %v (out=%q)", readErr, childOut.String())
+		}
+		portNum, err := strconv.Atoi(strings.TrimSpace(string(portLine)))
+		if err != nil {
+			_ = cmd.Process.Kill()
+			<-done
+			ts.Fatalf("mock-shim child invalid port %q: %v", string(portLine), err)
+		}
+		actualPort := strconv.Itoa(portNum)
+		id, err := procinfo.New(nil).Identity(context.Background(), cmd.Process.Pid)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			<-done
+			ts.Fatalf("probe mock-shim child %d: %v", cmd.Process.Pid, err)
+		}
+
+		st.mu.Lock()
+		st.shimProc = cmd
+		st.shimProcDone = done
+		st.shimProcID = id
+		st.shimPort = actualPort
+		st.mu.Unlock()
+		st.setMockShimPort(ts, actualPort)
+		writeContractGuardianFiles(ts, st.stateDir, id, portNum, ver)
+		return
 	}
+
+	st.stopMockShim()
+	removeContractGuardianFiles(ts, st.stateDir)
+	wantPort := ts.Getenv("CODEX_GATEWAY_PORT")
+	ln, portNum, err := listenContractTCP(context.Background(), wantPort)
+	ts.Check(err)
+	srv := httptest.NewUnstartedServer(contractShimHandler(st.shimCfgPath))
+	srv.Listener = ln
+	srv.Start()
+	actualPort := strconv.Itoa(portNum)
+	st.mu.Lock()
+	st.shimServer = srv
+	st.mu.Unlock()
+	st.setMockShimPort(ts, actualPort)
 }
 
 func cmdResetShim(ts *testscript.TestScript, neg bool, args []string) {
@@ -553,24 +839,11 @@ func cmdResetShim(ts *testscript.TestScript, neg bool, args []string) {
 		ts.Fatalf("usage: reset-shim")
 	}
 	st := getState(ts)
-	st.mu.Lock()
-	servers := slices.Clone(st.shimServers)
-	st.shimServers = nil
-	st.mu.Unlock()
-	for _, srv := range servers {
-		srv.Close()
-	}
-	for _, name := range []string{"guardian.pid", "guardian.pid.json"} {
-		err := os.Remove(filepath.Join(st.stateDir, name))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			ts.Fatalf("remove %s: %v", name, err)
-		}
-	}
+	st.stopMockShim()
+	removeContractGuardianFiles(ts, st.stateDir)
 	ports, err := reserveEphemeralPorts(1)
 	ts.Check(err)
-	port := strconv.Itoa(ports[0])
-	ts.Setenv("CODEX_GATEWAY_PORT", port)
-	ts.Setenv("CODEX_GATEWAY_WORKER_PORT", port)
+	st.setMockShimPort(ts, strconv.Itoa(ports[0]))
 }
 
 func cmdWriteSleeperExe(ts *testscript.TestScript, neg bool, args []string) {

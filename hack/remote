@@ -387,11 +387,12 @@ remote_parse_args() {
             ;;
         run)
             [[ $# -gt 0 ]] || usage_fail 'run requires at least one make target'
-            local arg has_bench=0 has_bench_ac9=0 goals=0 selectors=0
+            local arg has_bench=0 has_bench_ac9=0 has_process_race=0 goals=0 selectors=0
             for arg do
                 if [[ $arg == conformance ]]; then has_conformance=1; fi
                 if [[ $arg == bench ]]; then has_bench=1; fi
                 if [[ $arg == bench-ac9 ]]; then has_bench_ac9=1; fi
+                if [[ $arg == test-process-race || $arg == test-process-race-json ]]; then has_process_race=1; fi
                 if [[ $arg == *=* ]]; then selectors=$((selectors + 1)); else goals=$((goals + 1)); fi
             done
             for arg do
@@ -421,7 +422,7 @@ remote_parse_args() {
                 (( conf_max <= 1800 )) || usage_fail 'MAX_TIMEOUT_SECONDS must be between 1 and 1800'
                 (( conf_timeout <= conf_max )) || usage_fail "TIMEOUT_SECONDS must be between 1 and $conf_max"
                 scope_limit=$((conf_timeout + 90))
-            elif (( has_bench_ac9 )); then
+            elif (( has_bench_ac9 || has_process_race )); then
                 scope_limit=1200
             else
                 scope_limit=600

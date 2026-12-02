@@ -28,12 +28,18 @@ import (
 
 func TestMain(m *testing.M) {
 	venue.Require()
-	if os.Getenv("PHASE4_SHIM_HELPER") == "1" || slices.Equal(os.Args[1:], []string{"serve-shim"}) {
-		if !slices.Equal(os.Args[1:], []string{"serve-shim"}) || os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") == "" || os.Getenv("PHASE4_SHIM_HELPER") != "1" {
-			fmt.Fprintf(os.Stderr, "cli test binary: refusing a phase4 shim invocation with %d arguments\n", len(os.Args[1:]))
+	if os.Getenv("PHASE4_SHIM_HELPER") == "1" || os.Getenv("CLI_CONTRACT_SHIM_HELPER") == "1" || slices.Equal(os.Args[1:], []string{"serve-shim"}) {
+		sandboxOK := os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") != ""
+		argsOK := slices.Equal(os.Args[1:], []string{"serve-shim"})
+		switch {
+		case argsOK && sandboxOK && os.Getenv("PHASE4_SHIM_HELPER") == "1":
+			os.Exit(cliPhase4RunShimChild())
+		case argsOK && sandboxOK && os.Getenv("CLI_CONTRACT_SHIM_HELPER") == "1":
+			os.Exit(cliContractRunShimChild())
+		default:
+			fmt.Fprintf(os.Stderr, "cli test binary: refusing a serve-shim invocation with %d arguments\n", len(os.Args[1:]))
 			os.Exit(2)
 		}
-		os.Exit(cliPhase4RunShimChild())
 	}
 	// A supervisor that a test runs in a row process starts this binary as its worker, or asks it for its version.
 	// An invocation is dedicated when it carries CLI_REAL_SERVE_WORKER or is exactly one of those two command lines.

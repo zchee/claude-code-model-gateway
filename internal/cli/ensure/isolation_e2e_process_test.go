@@ -702,6 +702,8 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 	oldSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), 0, 10*time.Second)
 	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "shim.pid"), 0, 10*time.Second)
 	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "proxy.pid"), 0, 10*time.Second)
+	ensureTAwaitHealth(t, f.shimPort, true, 10*time.Second)
+	ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
 
 	// Write confirmed-dead PIDs into decimal mirror files before running the newer ensure.
 	deadGuardian := ensureTSpawnDeadPID(t, f)
@@ -715,10 +717,12 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 	var ensOut, ensErr, ensLog bytes.Buffer
 	ensCode := ensure.Run(ensure.WithLifecycle(t.Context(), f.lifecycle("1.0.0")), f.call(&ensOut, &ensErr, &ensLog), true)
 	if diff := gocmp.Diff(0, ensCode); diff != "" {
-		t.Fatalf("ensure upgrade exit code (-want +got):\n%s; out=%q stderr=%q log=%q", diff, ensOut.String(), ensErr.String(), ensLog.String())
+		t.Fatalf("ensure upgrade exit code (-want +got):\n%s; out=%q stderr=%q log=%q\nguardian.log:\n%s",
+			diff, ensOut.String(), ensErr.String(), ensLog.String(), ensureTReadGuardianLog(f.stateDir))
 	}
 	if strings.Contains(ensOut.String(), "could not start") {
-		t.Fatalf("ensure upgrade quiet output reported failure:\nout=%s\nerr=%s\nlog=%s", ensOut.String(), ensErr.String(), ensLog.String())
+		t.Fatalf("ensure upgrade quiet output reported failure:\nout=%s\nerr=%s\nlog=%s\nguardian.log:\n%s",
+			ensOut.String(), ensErr.String(), ensLog.String(), ensureTReadGuardianLog(f.stateDir))
 	}
 
 	ensureTAwaitProcessGone(t, oldSupPID, 5*time.Second)
@@ -798,7 +802,7 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			if delayFlag != "" {
 				ensureTAwaitFileAbsent(t, delayFlag, 10*time.Second)
 			}
-			ensureTAwaitHealth(t, f.shimPort, false, 10*time.Second)
+			ensureTAwaitHealth(t, f.shimPort, true, 10*time.Second)
 			ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 10*time.Second)
 
 			// Force a serving-version mismatch against the on-disk proxy's 0.2.0.
@@ -807,10 +811,12 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			var ensOut, ensErr, ensLog bytes.Buffer
 			ensCode := ensure.Run(ensure.WithLifecycle(t.Context(), f.lifecycle("1.0.0")), f.call(&ensOut, &ensErr, &ensLog), true)
 			if diff := gocmp.Diff(0, ensCode); diff != "" {
-				t.Fatalf("ensure restart exit code (-want +got):\n%s; out=%q stderr=%q log=%q", diff, ensOut.String(), ensErr.String(), ensLog.String())
+				t.Fatalf("ensure restart exit code (-want +got):\n%s; out=%q stderr=%q log=%q\nguardian.log:\n%s",
+					diff, ensOut.String(), ensErr.String(), ensLog.String(), ensureTReadGuardianLog(f.stateDir))
 			}
 			if strings.Contains(ensOut.String(), "could not start") {
-				t.Fatalf("ensure restart quiet output reported failure:\nout=%s\nerr=%s\nlog=%s", ensOut.String(), ensErr.String(), ensLog.String())
+				t.Fatalf("ensure restart quiet output reported failure:\nout=%s\nerr=%s\nlog=%s\nguardian.log:\n%s",
+					ensOut.String(), ensErr.String(), ensLog.String(), ensureTReadGuardianLog(f.stateDir))
 			}
 
 			newSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), origSupPID, 10*time.Second)
@@ -834,6 +840,15 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			ensureTAwaitProcessGone(t, newProxyPID, 5*time.Second)
 		})
 	}
+}
+
+func ensureTReadGuardianLog(stateDir string) string {
+	path := filepath.Join(stateDir, "logs", "guardian.log")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Sprintf("(unreadable %s: %v)", path, err)
+	}
+	return string(raw)
 }
 
 func ensureTIsDescendant(table map[int]procinfo.Identity, childPID, ancestorPID int) bool {

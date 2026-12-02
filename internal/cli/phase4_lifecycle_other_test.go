@@ -17,3 +17,5 @@
 package cli_test
 
 func cliPhase4RunShimChild() int { return 2 }
+
+func cliContractRunShimChild() int { return 2 }
