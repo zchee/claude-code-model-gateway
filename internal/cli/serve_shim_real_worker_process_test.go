@@ -183,6 +183,9 @@ type cliWTResult struct {
 func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
 		cliWTRowHelper: cliWTRowProcess,
+
+		cliPLInheritorHelper: cliPLInheritorChild,
+		cliPLCommandHelper:   cliPLCommandChild,
 	})
 }
 

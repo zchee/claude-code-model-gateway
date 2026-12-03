@@ -29,7 +29,7 @@ import (
 const sinsTWatchdogStatus = 43
 
 func TestGatewayFixtureHelper(t *testing.T) {
-	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{"interrupted-install": sinsTInterruptedInstall, "home-lock-holder": cpeTHomeLockHolder})
+	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{"interrupted-install": sinsTInterruptedInstall, "home-lock-holder": cpeTHomeLockHolder, hlrTInheritorHelper: hlrTInheritorChild, hlrTTakerHelper: hlrTTakerChild})
 }
 
 // sinsTInterruptedInstall runs the installation transaction of its arguments (home, source, version, barrier, token)

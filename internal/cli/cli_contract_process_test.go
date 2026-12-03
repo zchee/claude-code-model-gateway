@@ -119,6 +119,12 @@ func TestCLIContract(t *testing.T) {
 			"snap":                      cmdSnap,
 			"snap-check":                cmdSnapCheck,
 			"write-template":            cmdWriteTemplate,
+
+			// A child that inherits the home's publication lock; see publication_lock_inherit_process_test.go.
+			"publication-inherit":         cmdPublicationInherit,
+			"publication-inherited":       cmdPublicationInherited,
+			"publication-inherit-release": cmdPublicationInheritRelease,
+			"model-gateway-in-child":      cmdModelGatewayInChild,
 		},
 	})
 }
@@ -199,6 +205,7 @@ func setupContractEnv(env *testscript.Env) error {
 		snaps:       map[string][]contractSnap{},
 	}
 	env.Values[contractStateKey{}] = st
+	contractInheritSetup(env)
 	env.Defer(func() {
 		st.stopMockShim()
 		st.mu.Lock()
@@ -347,6 +354,8 @@ func cmdModelGateway(progName string) func(*testscript.TestScript, bool, []strin
 				return exeMode, nil
 			}
 		}
+
+		lookup = contractInheritLookup(ts, st.homeDir, lookup)
 
 		argv := slices.Concat([]string{progName}, args)
 		code := cli.RunProcess(argv, stdin, stdout, stderr, cli.Process{
