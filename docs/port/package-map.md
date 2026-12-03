@@ -43,8 +43,8 @@ message content.
 | 🔜 | Not started; the phase column says when |
 
 Phases: 0 foundations, 1 pure logic, 2 worker, 3 supervisor and process layer, 4 command line and settings,
-5 packaging, migration and shadow mode, 6 rehearsal and cutover. Phases 0 and 1 are on `main`; phase 2 passed its
-gate, and its status commit is intended to land it on `main` after independent verification; phase 3 is next.
+5 packaging, migration and shadow mode, 6 rehearsal and cutover. Phases 0 to 5 and the phase 6
+rehearsal are on `main`; what is left of phase 6 (shadow soak and cutover) is run by the user.
 
 ## 1. The request path (worker)
 
@@ -73,11 +73,11 @@ Who listens, who starts and stops whom, and how the gateway knows a process is i
 
 | Package | What it does | Replaces | Phase | Status |
 |---|---|---|---|---|
-| `supervisor`, `supervisor/relay`, `supervisor/workerproc` | Owns the public listener, starts and replaces workers, relays requests to them | `lib/commands.js` (supervisor part) | 2, 3 | 🔶 skeleton ✅; the rest is phase 3 |
+| `supervisor`, `supervisor/relay`, `supervisor/workerproc` | Owns the public listener, starts and replaces workers, relays requests to them | `lib/commands.js` (supervisor part) | 2, 3 | ✅ |
 | `cli/serveshim`, `cli/serveworker` | The two long-running commands: supervisor and worker | `lib/commands.js` | 2 | ✅ |
 | `procinfo` | Reads process and listener facts from the operating system | `lib/process-supervision.js` | 0 | ✅ |
-| `ownership`, `supervisor/proxyrecovery`, `launch` | Decide which processes belong to the gateway, recover the proxy, start detached processes | `lib/process-supervision.js`, `lib/windows-detached.js` | 3 | 🔜 |
-| `shimstate` | Works out whether a gateway already answers on the port and whether it is this install's | `lib/shim-state.js` | 3 | 🔜 |
+| `ownership`, `supervisor/proxyrecovery`, `launch` | Decide which processes belong to the gateway, recover the proxy, start detached processes | `lib/process-supervision.js`, `lib/windows-detached.js` | 3 | ✅ |
+| `shimstate` | Works out whether a gateway already answers on the port and whether it is this install's | `lib/shim-state.js` | 3 | ✅ |
 | `lifecycle` | Serializes start, stop and repair, and records what happened | `lib/lifecycle-lock.js`, `lib/lifecycle-diagnostics.js` | 1 | ✅ |
 | `controlauth` | Authorizes local start and stop requests | `lib/control-auth.js` | 1 | ✅ |
 
@@ -88,12 +88,12 @@ Which models exist, which one a picker alias means, and what limits apply.
 | Package | What it does | Replaces | Phase | Status |
 |---|---|---|---|---|
 | `policy` | Resolves model identities, context windows and compaction limits | `lib/runtime.js`, `lib/context-window.js` | 1 | ✅ |
-| `pins` | Chooses the model behind each picker alias | `lib/pins.js`, `lib/previous-picker-rows.js` | 1, 4 | 🔶 logic ✅; live probe in phase 4 |
+| `pins` | Chooses the model behind each picker alias | `lib/pins.js`, `lib/previous-picker-rows.js` | 1, 4 | ✅ |
 | `anthropiccatalog` | Stores snapshots of Anthropic's model catalog and merges picker rows | `lib/anthropic-catalog.js` | 1 | ✅ |
 | `proxymodels` | Reads the model listing the proxy serves | `lib/proxy-models.js` | 1 | ✅ |
 | `localprov`, `proxyconfig` | Read local providers (LM Studio, llama.cpp) and the proxy's configuration | `lib/lmstudio.js`, `lib/local-llama.js`, `lib/proxy-config.js` | 1, 2 | ✅ |
 | `catalog` | Builds the catalog document other tools consume | `lib/commands.js` | 1 | ✅ |
-| `pickerguard` | The model-picker guard that `ensure` runs; it keeps its own state file | `lib/picker-guard.js` | 4 | 🔜 |
+| `pickerguard` | The model-picker guard that `ensure` runs; it keeps its own state file | `lib/picker-guard.js` | 4 | ✅ |
 
 ## 4. Settings, installation and files
 
@@ -101,14 +101,14 @@ How the gateway writes itself into Claude Code's settings and keeps its own file
 
 | Package | What it does | Replaces | Phase | Status |
 |---|---|---|---|---|
-| `wiring` | Adds and removes the gateway's entries in Claude settings and project registrations | `lib/settings-wiring.js` | 1, 4 | 🔶 logic ✅; commands in phase 4 |
-| `readiness` | Decides whether recovery applies to the effective settings | `lib/readiness-hooks.js`, `lib/recovery-policy.js`, `lib/readiness-gate.js` | 1, 4 | 🔶 logic ✅; commands in phase 4 |
+| `wiring` | Adds and removes the gateway's entries in Claude settings and project registrations | `lib/settings-wiring.js` | 1, 4 | ✅ |
+| `readiness` | Decides whether recovery applies to the effective settings | `lib/readiness-hooks.js`, `lib/recovery-policy.js`, `lib/readiness-gate.js` | 1, 4 | ✅ |
 | `paths`, `config` | Resolve every path and environment variable in one place | `lib/runtime.js` | 0, 1 | ✅ |
 | `install` | Reads the installed-plugin registries and compares versions | `lib/runtime.js` | 1 | ✅ |
 | `atomicfile` | Replaces state and settings files atomically and appends journal records | `lib/atomic-file.js` | 0 | ✅ |
 | `jsonx` | Edits the gateway's own keys without rewriting the rest of a JSON file | new | 0 | ✅ |
-| `selfinstall` | Installs the binary at its stable path and writes the launchers | `hooks/registry-writer.js` | 4, 5 | 🔜 |
-| `release` | Downloads and verifies a release | `lib/github-release.js`, `lib/release-verification.js` | 4 | 🔜 |
+| `selfinstall` | Installs the binary at its stable path and writes the launchers | `hooks/registry-writer.js` | 4, 5 | ✅ |
+| `release` | Downloads and verifies a release | `lib/github-release.js`, `lib/release-verification.js` | 4 | ✅ |
 
 ## 5. Observability and upstream state
 
@@ -125,15 +125,15 @@ How the gateway writes itself into Claude Code's settings and keeps its own file
 |---|---|---|---|---|
 | `cli`, `cli/argscan` | Register the commands and read arguments the way the Node CLI does | `lib/commands.js` | 0 | ✅ |
 | `cli/version`, `cli/completions` | `version` and shell completions | `lib/commands.js` | 0 | ✅ |
-| `cli/<command>`, `doctor`, `status` | One package per remaining command (`setup`, `ensure`, `env`, `pin`, `stop`, ...) | `lib/commands.js` | 3, 4 | 🔜 |
+| `cli/<command>`, `doctor`, `status` | One package per remaining command (`setup`, `ensure`, `env`, `pin`, `stop`, ...) | `lib/commands.js` | 3, 4 | ✅ |
 
 ## 7. Moving from the Node version
 
 | Package | What it does | Replaces | Phase | Status |
 |---|---|---|---|---|
-| `migrate` | Switches a home from the Node gateway to the Go one, with a journal and a rollback | new | 5 | 🔜 |
-| `shadow` | Runs a second, isolated instance beside the live one for a soak, and reports on it | new | 5 | 🔜 |
-| `plugin/`, `.claude-plugin/marketplace.json` | The Claude Code plugin and its marketplace entry (not Go) | the Node plugin | 5 | 🔜 |
+| `migrate` | Switches a home from the Node gateway to the Go one, with a journal and a rollback | new | 5 | ✅ |
+| `shadow` | Runs a second, isolated instance beside the live one for a soak, and reports on it | new | 5 | ✅ |
+| `plugin/`, `.claude-plugin/marketplace.json` | The Claude Code plugin and its marketplace entry (not Go) | the Node plugin | 5 | ✅ |
 
 Not ported: `lib/remote-control.js`. The Go version never writes the hosts file. It only detects, read-only, the hosts
 block the Node version manages, in `doctor` and in the migration check.
