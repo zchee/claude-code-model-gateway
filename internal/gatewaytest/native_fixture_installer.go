@@ -184,7 +184,23 @@ type NativeInstallerController struct {
 	queues   map[NativeVariant][]NativeInstallerPlan
 	sessions []*installerSession
 	failures []error
-	wg       sync.WaitGroup
+	// hold, when set, stops every session after it read the frame hold.op and before it records it.
+	hold *installerHold
+	// afterCut, when set, is called by Drain once it has taken the sessions it joins, before it waits for any.
+	afterCut func()
+	// closing is closed by Close; a held session stops waiting then.
+	closing chan struct{}
+	wg      sync.WaitGroup
+}
+
+// installerHold stops sessions between reading one frame and recording it, until it is released.
+type installerHold struct {
+	op      byte
+	reached chan struct{}
+	at      time.Time // when a session first stopped; written before reached is closed
+	reach   func()
+	gate    chan struct{}
+	release func()
 }
 
 type installerSession struct {
@@ -231,10 +247,11 @@ func PrepareNativeInstaller(env Environment) (*NativeInstallerController, error)
 	}
 
 	c := &NativeInstallerController{
-		trial:  trial,
-		token:  fmt.Sprintf("%d.%s.%s", os.Getpid(), hex.EncodeToString(trialID[:]), hex.EncodeToString(capSecret[:])),
-		plans:  make(map[NativeVariant]NativeInstallerPlan),
-		queues: make(map[NativeVariant][]NativeInstallerPlan),
+		trial:   trial,
+		token:   fmt.Sprintf("%d.%s.%s", os.Getpid(), hex.EncodeToString(trialID[:]), hex.EncodeToString(capSecret[:])),
+		plans:   make(map[NativeVariant]NativeInstallerPlan),
+		queues:  make(map[NativeVariant][]NativeInstallerPlan),
+		closing: make(chan struct{}),
 	}
 	c.wg.Add(1)
 	go c.acceptLoop(capSecret)
@@ -285,12 +302,46 @@ func (c *NativeInstallerController) nextPlan(variant NativeVariant) (NativeInsta
 	return cloneInstallerPlan(plan), true
 }
 
+// HoldBeforeReady makes every later session of c stop after it read its child's READY and before it records and
+// acknowledges it, so that the child, which writes nothing to stdout before that acknowledgement, waits too. reached
+// is closed when a session first stops there; heldAt then returns the monotonic time at which it stopped, taken by
+// the session before reached was closed (the zero time before that). A held session goes on when release is called,
+// when c is closed or when the session's own deadline passes, whichever is first. release may be called any number
+// of times; a caller calls it on every path, typically from a cleanup.
+func (c *NativeInstallerController) HoldBeforeReady() (reached <-chan struct{}, heldAt func() time.Time, release func()) {
+	return c.holdBefore(nativeOpReady)
+}
+
+func (c *NativeInstallerController) holdBefore(op byte) (reached <-chan struct{}, heldAt func() time.Time, release func()) {
+	h := &installerHold{op: op, reached: make(chan struct{}), gate: make(chan struct{})}
+	h.reach = sync.OnceFunc(func() {
+		h.at = time.Now()
+		close(h.reached)
+	})
+	h.release = sync.OnceFunc(func() { close(h.gate) })
+	heldAt = func() time.Time {
+		select {
+		case <-h.reached:
+			return h.at
+		default:
+			return time.Time{}
+		}
+	}
+	c.mu.Lock()
+	c.hold = h
+	c.mu.Unlock()
+	return h.reached, heldAt, h.release
+}
+
 // Events returns an immutable snapshot of every installer invocation recorded so far.
 func (c *NativeInstallerController) Events() []NativeInstallerEvent {
 	c.mu.Lock()
 	sessions := slices.Clone(c.sessions)
 	c.mu.Unlock()
+	return sessionEvents(sessions)
+}
 
+func sessionEvents(sessions []*installerSession) []NativeInstallerEvent {
 	out := make([]NativeInstallerEvent, len(sessions))
 	for i, s := range sessions {
 		s.mu.Lock()
@@ -330,6 +381,31 @@ func (c *NativeInstallerController) CheckEnded(timeout time.Duration) (readyCoun
 	return readyCount, true
 }
 
+// Drain takes the sessions recorded when it is called, ready or not, waits until each of them has read its control
+// socket to the end, and returns the events of exactly those sessions, so that every frame their children sent
+// before they ended, a completion included, is in them. A session recorded after that cut is neither waited for nor
+// returned. The wait is the join itself, not a polling window: a session ends at its child's end of stream, at a
+// protocol error or at its own deadline, so the end of a session is not by itself proof that its child exited. When
+// ctx ends first, Drain returns ctx's cause and no events, and the sessions are left as they are.
+func (c *NativeInstallerController) Drain(ctx context.Context) ([]NativeInstallerEvent, error) {
+	c.mu.Lock()
+	sessions := slices.Clone(c.sessions)
+	afterCut := c.afterCut
+	c.mu.Unlock()
+	if afterCut != nil {
+		afterCut()
+	}
+
+	for _, s := range sessions {
+		select {
+		case <-s.eof:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("drain installer sessions: %w", context.Cause(ctx))
+		}
+	}
+	return sessionEvents(sessions), nil
+}
+
 // Close closes the controller listener and all active sessions, waits for handler goroutines, and cleans up the socket.
 func (c *NativeInstallerController) Close() error {
 	c.mu.Lock()
@@ -338,6 +414,7 @@ func (c *NativeInstallerController) Close() error {
 		return nil
 	}
 	c.closed = true
+	close(c.closing)
 	c.mu.Unlock()
 
 	err := c.trial.Close()
@@ -388,6 +465,24 @@ func (c *NativeInstallerController) recordFailure(err error) {
 	c.mu.Lock()
 	c.failures = append(c.failures, err)
 	c.mu.Unlock()
+}
+
+// holdAt stops the calling session while a hold for op is set, until it is released, c is closed or end passes.
+func (c *NativeInstallerController) holdAt(op byte, end time.Time) {
+	c.mu.Lock()
+	h := c.hold
+	c.mu.Unlock()
+	if h == nil || h.op != op {
+		return
+	}
+	h.reach()
+	timer := time.NewTimer(time.Until(end))
+	defer timer.Stop()
+	select {
+	case <-h.gate:
+	case <-c.closing:
+	case <-timer.C:
+	}
 }
 
 func (c *NativeInstallerController) servePeer(peer *NativePeer, capSecret [nativeSecretLen]byte, allowHelper bool) {
@@ -467,7 +562,13 @@ func (c *NativeInstallerController) servePeer(peer *NativePeer, capSecret [nativ
 	if _, err := peer.receive(ctx, peer.end, nativeOpReady, 0); err != nil {
 		return
 	}
+	c.holdAt(nativeOpReady, peer.end)
 	sess.markReady()
+	// RECEIVED acknowledges READY only now that it is recorded: the child writes nothing to stdout before this
+	// frame. It is the one frame sent between READY and the final RECEIVED, so it cannot end a hold.
+	if err := peer.send(ctx, peer.end, nativeOpReceived, nil); err != nil {
+		return
+	}
 
 	if _, err := peer.receive(ctx, peer.end, nativeOpPrinted, 0); err != nil {
 		return
@@ -478,6 +579,7 @@ func (c *NativeInstallerController) servePeer(peer *NativePeer, capSecret [nativ
 		if _, err := peer.receive(ctx, peer.end, nativeOpCompleted, 0); err != nil {
 			return
 		}
+		c.holdAt(nativeOpCompleted, peer.end)
 		sess.markCompleted()
 	} else {
 		if _, err := peer.receive(ctx, peer.end, nativeOpDone, 0); err != nil {

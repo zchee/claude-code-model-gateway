@@ -2028,7 +2028,11 @@ static int run_installer(struct fixture *f, int argc, char **argv) {
     static const char diag[] = "fixture diagnostics\n";
     write_fd_tolerant(2, diag, sizeof diag - 1, 1);
   }
+  // Nothing reaches stdout before the controller acknowledged READY with RECEIVED, which it sends only after it
+  // recorded READY: a reader that acts on the output, and returns once it ended this process, then always finds
+  // READY recorded. A lost controller or the deadline ends the process here, with nothing written to stdout.
   send_frame(f, OP_READY, NULL, 0, deadline);
+  expect_frame(f, OP_RECEIVED, NULL, 0, 0, deadline);
   if (out_len > 0) {
     write_fd_tolerant(1, out_buf, out_len, 1);
   }

@@ -17,7 +17,9 @@
 package selfinstall
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -168,6 +170,164 @@ func TestInstallVersionProtocol(t *testing.T) {
 			}
 			if got := f.backups(); len(got) != 0 {
 				t.Errorf("backups after a refused installation = %q; want none", got)
+			}
+		})
+	}
+}
+
+// The gated overflow row's bounds. sinsTReadyHeldWindow is how long the row keeps the version child's READY held.
+// sinsTProductDeadlineBound is a lower bound of the product's version deadline counted from t0, the stamp the row
+// takes just before it starts the worker that calls Install: the product starts its deadline inside Install, so the
+// deadline ends no earlier than t0 plus this. sinsTGatedRowDeadline bounds every wait of the row.
+const (
+	sinsTReadyHeldWindow      = time.Second
+	sinsTProductDeadlineBound = sinsTVersionDeadlineSeconds * time.Second
+	sinsTGatedRowDeadline     = 30 * time.Second
+)
+
+// sinsTInstallReturn is what the gated row's worker publishes once Install returned: the result, the monotonic
+// stamp taken right after the return, and the look at the children of this process taken right after that stamp,
+// both before anything is published.
+type sinsTInstallReturn struct {
+	replaced bool
+	err      error
+	at       time.Time
+	children int
+}
+
+// TestInstallVersionOverflowAfterRecordedReady runs the real Install while the native controller holds the version
+// child after it read READY and before it records and acknowledges it. The fixture writes its answer only after that
+// acknowledgement, so while READY is held the child cannot overflow and Install cannot return its overflow result;
+// with a fixture that writes right after sending READY, the child overflows and Install returns while READY is held.
+//
+// The verdict is computed from monotonic stamps only, after the worker's value arrived, never from which wait ended
+// first: t0 before the worker starts, tg when the hold was established (the controller's own stamp), tRet right
+// after Install returned (taken by the worker), tRel when the row released the hold after sinsTReadyHeldWindow.
+//   - The hold was never established, or tRet < tg: a fixture failure with the fixed prefix "FIXTURE: Install
+//     returned before READY was held"; it is not an ordering result.
+//   - tRel - t0 is more than sinsTProductDeadlineBound - sinsTReadyHeldWindow, or tRet >= t0 +
+//     sinsTProductDeadlineBound: the product deadline may have ended the child, so the ordering window is not
+//     evaluated. The row logs one line with the fixed prefix "ORDERING WINDOW NOT EVALUATED:" and the times; this
+//     run is neither ordering evidence nor a failure.
+//   - Otherwise tg <= tRet < tRel is the failure "Install returned while READY was held", and tRet >= tRel passes
+//     the ordering check.
+//
+// Neither prefix suppresses the assertions after the release, which hold on every path that reaches it: the look
+// at the children captured by the worker shows none on Linux, the result is the unverified one, the image never
+// completed its hold, and there is no stable entry and no backup. A prefix only excludes the run from timing
+// evidence, so a run can both log one and fail an assertion. A row deadline that passes after the release, before
+// the worker's value was received, makes the timing verdict not evaluated (the same fixed prefix): the row cancels
+// and joins its worker, takes the value the worker left, runs the same assertions on it, and only then fails for the
+// deadline.
+//
+// Evidence rule: a run counts as ordering evidence only when its output has neither fixed prefix. A wrong protocol
+// is red only when its child is scheduled inside a valid window, so that red is qualified by load; a correct tree
+// cannot be red on the ordering check, because with a valid window the product deadline is later than tRel.
+func TestInstallVersionOverflowAfterRecordedReady(t *testing.T) {
+	tests := map[string]struct {
+		stage   sinsTImageSpec
+		version string
+	}{
+		"error: overflow from a child that keeps running while its READY is held": {
+			stage:   sinsTImageSpec{Tag: "B", Stdout: strings.Repeat("a", 8192), Witness: true, HoldSeconds: sinsTOverflowHoldSeconds},
+			version: "2.0.0",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := sinsTNewFixture(t)
+			source := f.image("model-gateway", tt.stage)
+			reached, heldAt, release := f.ctrl.HoldBeforeReady()
+			ctx, cancel := context.WithTimeout(t.Context(), sinsTGatedRowDeadline)
+			done := make(chan sinsTInstallReturn, 1)
+			installEnded := make(chan struct{})
+			t0 := time.Now()
+			go func() {
+				defer close(installEnded)
+				replaced, err := sinsTInstallCall(t, ctx, f.options(source, tt.version))
+				ret := sinsTInstallReturn{replaced: replaced, err: err, at: time.Now()}
+				// This test starts no other process, so a child of this process seen now is the version child.
+				ret.children = sinsTChildState(t)
+				done <- ret
+			}()
+			// On every path the hold is released and Install is joined before the controller is closed: this cleanup
+			// is registered after the fixture's, so it runs first. Canceling ctx makes an Install that is still
+			// running end its child.
+			t.Cleanup(func() {
+				release()
+				cancel()
+				<-installEnded
+			})
+
+			var ret sinsTInstallReturn
+			returned := false
+			select {
+			case <-reached:
+			case ret = <-done:
+				returned = true
+			case <-ctx.Done():
+				t.Fatalf("row deadline: READY was never held and Install never returned: %v", context.Cause(ctx))
+			}
+			if !heldAt().IsZero() {
+				window := time.NewTimer(sinsTReadyHeldWindow)
+				select {
+				case <-window.C:
+				case <-ctx.Done():
+					window.Stop()
+					t.Fatalf("row deadline while READY was held: %v", context.Cause(ctx))
+				}
+			}
+			tRel := time.Now()
+			release()
+			var deadlineErr error
+			if !returned {
+				select {
+				case ret = <-done:
+				case <-ctx.Done():
+					// The worker is this row's: canceling ctx makes Install end its child and return, and the worker
+					// publishes its value into the buffer before it ends.
+					deadlineErr = context.Cause(ctx)
+					cancel()
+					<-installEnded
+					ret = <-done
+				}
+			}
+
+			tg := heldAt()
+			since := func(at time.Time) time.Duration { return at.Sub(t0) }
+			switch {
+			case deadlineErr != nil:
+				t.Logf("ORDERING WINDOW NOT EVALUATED: the row deadline passed after the release at t0+%v, before Install's result was received (returned at t0+%v): %v", since(tRel), since(ret.at), deadlineErr)
+			case tg.IsZero() || ret.at.Before(tg):
+				held := "never held"
+				if !tg.IsZero() {
+					held = fmt.Sprintf("held at t0+%v", since(tg))
+				}
+				t.Errorf("FIXTURE: Install returned before READY was held: %v, %v (returned at t0+%v, READY %s, released at t0+%v)", ret.replaced, ret.err, since(ret.at), held, since(tRel))
+			case since(tRel) > sinsTProductDeadlineBound-sinsTReadyHeldWindow:
+				t.Logf("ORDERING WINDOW NOT EVALUATED: released at t0+%v, less than %v before the product deadline's lower bound t0+%v (held at t0+%v, returned at t0+%v)", since(tRel), sinsTReadyHeldWindow, sinsTProductDeadlineBound, since(tg), since(ret.at))
+			case ret.at.Before(tRel):
+				t.Errorf("Install returned while READY was held: %v, %v (held at t0+%v, returned at t0+%v, released at t0+%v)", ret.replaced, ret.err, since(tg), since(ret.at), since(tRel))
+			case since(ret.at) >= sinsTProductDeadlineBound:
+				t.Logf("ORDERING WINDOW NOT EVALUATED: returned at t0+%v, at or past the product deadline's lower bound t0+%v, so the deadline may have ended the child (held at t0+%v, released at t0+%v)", since(ret.at), sinsTProductDeadlineBound, since(tg), since(tRel))
+			}
+
+			f.checkEndedObserved(ret.children)
+			if f.logged("B", "completed") {
+				t.Errorf("the overflowing image recorded its natural completion: it was not killed at the overflow")
+			}
+			f.checkRan("B")
+			if ret.replaced || ret.err == nil || ret.err.Error() != sinsTUnverified {
+				t.Errorf("Install() = %v, %v; want false, %q", ret.replaced, ret.err, sinsTUnverified)
+			}
+			if _, err := os.Lstat(f.stable); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("stable entry after a refused first installation: %v; want none", err)
+			}
+			if backups := f.backups(); len(backups) != 0 {
+				t.Errorf("backups after a refused installation = %q; want none", backups)
+			}
+			if deadlineErr != nil {
+				t.Errorf("row deadline: Install had not returned when the row deadline passed after the release: %v", deadlineErr)
 			}
 		})
 	}

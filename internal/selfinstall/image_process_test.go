@@ -18,6 +18,7 @@ package selfinstall
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	json "encoding/json/v2"
 	"errors"
@@ -52,28 +53,36 @@ const (
 	sinsTOverflowHoldSeconds    = 2
 	// sinsTSilentHoldSeconds bounds an image that never answers; it is longer than the deadline.
 	sinsTSilentHoldSeconds = 10
+	// sinsTJoinBound bounds checkEnded's join once no child of this process is left: the join then only drains
+	// what the image sent, and the bound only keeps a broken controller from holding the row.
+	sinsTJoinBound = 10 * time.Second
 )
 
-// sinsTImageSpec is what a script image does when it is run.
+// sinsTImageSpec is the plan the native controller gives an installer variant image when it is run.
 type sinsTImageSpec struct {
-	// Tag names the image in the execution log.
+	// Tag names the compiled variant (A, B, C, decoy), and the image's entries in entries().
 	Tag string
-	// Stdout is written once, as the answer.
+	// Stdout is written once, as the answer, after the controller has recorded and acknowledged the image's READY.
 	Stdout string
 	// Exit is the exit status.
 	Exit int
-	// Witness has the image open the fixture's witness FIFO and write one byte before it answers. The row holds
-	// the only other reader, so end-of-file there means the image process has ended.
+	// Witness marks an image that is still running when the installer must end it. A row that runs one calls
+	// checkEnded right after the installer returned: on Linux it looks at the children of this process without
+	// reaping, then it joins the image's control session and requires readiness and no natural completion. The end
+	// of that session alone is not proof that the image process exited: a controller deadline or a protocol error
+	// ends it too.
 	Witness bool
-	// HoldSeconds keeps the image after its answer for at most that long, then records "completed" in the log.
+	// HoldSeconds keeps the image after its answer for at most that long; when the hold runs out the image reports
+	// its natural completion over its control session, which entries() lists as "<tag> completed". A kill during
+	// the hold ends it without that report.
 	HoldSeconds int
 }
 
-// sinsTDiagnostics is the one line a script image writes to stderr. An installer that merged stderr into the answer
-// would read it as part of the answer.
+// sinsTDiagnostics is the one line an installer variant image writes to stderr. An installer that merged stderr
+// into the answer would read it as part of the answer.
 const sinsTDiagnostics = "fixture diagnostics\n"
 
-// sinsTRelease is a script image that answers version with one release line.
+// sinsTRelease is an installer variant image that answers version with one release line.
 func sinsTRelease(tag, version string) sinsTImageSpec {
 	return sinsTImageSpec{Tag: tag, Stdout: version + "\n"}
 }
@@ -319,7 +328,7 @@ func (f *sinsTFixture) ran(tag string) bool {
 	return false
 }
 
-// checkRan requires an accepted run of the script image tag and no refused run of any image.
+// checkRan requires an accepted run of the installer variant image tag and no refused run of any image.
 func (f *sinsTFixture) checkRan(tag string) {
 	f.t.Helper()
 	if refusals := f.refusals(); len(refusals) != 0 {
@@ -371,40 +380,72 @@ func (f *sinsTFixture) checkNative(tag string, want sinsTEntry) {
 	}
 }
 
-// checkEnded requires, right after the installer returned, that the image it ran reached readiness and then closed
-// its control socket cleanly. Only once that EOF is observed, and only in an isolated row without unrelated
-// children, does it inspect reaping via sinsTChildState.
+// checkEnded is called right after the installer returned from running a witness image, an image that holds past
+// the point where the installer must end it. In an isolated row, one without unrelated children, it first looks at
+// the children of this process at once, without reaping or waiting: the installer reaps its version child before it
+// returns, so any child still there, ended or running, fails the row. Then it joins the image's control sessions to
+// their end, so that everything the image reported before it ended is recorded, and on that record requires that
+// the image reached readiness and never recorded its natural completion: only an installer that did not end it lets
+// the hold complete. Where the look showed that no child is left, the join is bounded by sinsTJoinBound. Otherwise
+// (another platform, a row with other children, or a look that already failed) the end of the image's control
+// session soon after the return is the only sign available that the image had ended by then, so the join is
+// bounded by the same 100 ms window as before and fails the row when it expires. That sign is a proxy, not proof:
+// a controller deadline or protocol error also ends a session, a kill inside the window looks the same as one
+// before the return, and the image's reaping is not shown.
 func (f *sinsTFixture) checkEnded(isolated bool) {
 	f.t.Helper()
-	readyCount, endedAll := f.ctrl.CheckEnded(100 * time.Millisecond)
-	if readyCount == 0 {
-		f.t.Errorf("witness never reported ready before installer returned (log %q)", f.entries())
-		return
-	}
-	if !endedAll {
-		f.t.Errorf("the installer returned while its version child still held the witness open")
-		return
-	}
-	if !isolated {
-		f.t.Log("reaping is not looked at in a row with other children")
-		return
-	}
-	state := sinsTChildState(f.t)
-	for range 200 {
-		if state != sinsTChildPending {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	state := sinsTChildUndecided
+	if isolated {
 		state = sinsTChildState(f.t)
+	} else {
+		f.t.Log("reaping is not looked at in a row with other children")
 	}
+	f.checkEndedObserved(state)
+}
+
+// checkEndedObserved is checkEnded for a look at the children that was already taken, right after the installer
+// returned and before anything else was done, by whoever called the installer (sinsTChildUndecided when none was
+// taken). It judges that look and then joins and judges the image's control sessions as checkEnded describes.
+func (f *sinsTFixture) checkEndedObserved(state int) {
+	f.t.Helper()
 	switch state {
 	case sinsTChildNone:
 	case sinsTChildWaitable:
 		f.t.Errorf("the installer returned without reaping its version child")
 	case sinsTChildPending:
-		f.t.Log("inconclusive: a child of this process was still not waitable when the bounded re-look ended")
+		f.t.Errorf("the installer returned while its version child was still running")
 	default:
-		f.t.Log("reaping is not decided on this platform")
+		f.t.Log("reaping is not decided here")
+	}
+	bound := 100 * time.Millisecond
+	if state == sinsTChildNone {
+		bound = sinsTJoinBound
+	}
+	ctx, cancel := context.WithTimeout(f.t.Context(), bound)
+	defer cancel()
+	events, err := f.ctrl.Drain(ctx)
+	if err != nil {
+		if state == sinsTChildNone {
+			f.t.Errorf("the version child's control session never reached its end after no child was left: %v", err)
+		} else {
+			f.t.Errorf("the installer returned while its version child still held the witness open: %v", err)
+		}
+		return
+	}
+	ready, completed := 0, 0
+	for _, ev := range events {
+		if ev.Ready {
+			ready++
+		}
+		if ev.Completed {
+			completed++
+		}
+	}
+	if ready == 0 {
+		f.t.Errorf("witness never reported ready before installer returned (log %q)", f.entries())
+	}
+	if completed != 0 {
+		f.t.Errorf("a witness image recorded its natural completion: the installer did not end it (log %q)", f.entries())
 	}
 }
 
