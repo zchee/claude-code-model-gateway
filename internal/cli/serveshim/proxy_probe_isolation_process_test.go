@@ -372,8 +372,10 @@ func TestShutdownReapsTimedOutProbeChild(t *testing.T) {
 					if err != nil {
 						return procinfo.Listener{State: procinfo.ListenerUnknown}, err
 					}
-					cmd := &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work}
-					if err := cmd.Start(); err != nil {
+					// A fork elsewhere in this binary may still hold the image's staging writer; the start retries only
+					// that refusal, on the same verified image, and stops with the probe.
+					cmd, err := trial.StartVerified(ctx, &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work})
+					if err != nil {
 						return procinfo.Listener{State: procinfo.ListenerUnknown}, err
 					}
 					pid := cmd.Process.Pid

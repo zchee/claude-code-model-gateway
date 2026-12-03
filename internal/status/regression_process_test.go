@@ -66,7 +66,8 @@ type statusRowsTHolder struct {
 	// exited is the read end of a pipe whose write end only the stand-in holds; its end of stream shows the stand-in
 	// has exited.
 	exited *os.File
-	// start is taken immediately before the stand-in is started.
+	// start is taken immediately before the first attempt to start the stand-in, so it never follows the stand-in's
+	// entry.
 	start    time.Time
 	port     string
 	pid      int
@@ -128,9 +129,11 @@ func statusRowsTStartHolder(t *testing.T, script string) *statusRowsTHolder {
 	h := &statusRowsTHolder{exited: exited, port: strconv.Itoa(tcp.Addr().(*net.TCPAddr).Port)}
 	// The stand-in takes its role from its staged name and ignores its arguments; the probe reads them as the
 	// holder's command line. Its environment is empty; its standard streams are the null device.
-	h.cmd = &exec.Cmd{Path: path, Args: []string{"node", script, "serve-shim"}, Env: []string{}, Dir: sandbox, ExtraFiles: []*os.File{listener, barrier}}
+	// A sibling row's fork may still hold the image's staging writer; the start retries only that refusal, on the
+	// same verified image; the pauses it schedules, 1.225 seconds in all, stay well inside the owner's margin.
 	h.start = time.Now()
-	startErr := h.cmd.Start()
+	var startErr error
+	h.cmd, startErr = trial.StartVerified(t.Context(), &exec.Cmd{Path: path, Args: []string{"node", script, "serve-shim"}, Env: []string{}, Dir: sandbox, ExtraFiles: []*os.File{listener, barrier}})
 	// This process keeps no copy of the listener, so that the stand-in is its only holder, and no copy of the
 	// barrier's write end, so that its end of stream follows the stand-in's exit.
 	closeErr := errors.Join(listener.Close(), ln.Close(), barrier.Close())

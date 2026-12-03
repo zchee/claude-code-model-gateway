@@ -186,8 +186,10 @@ func ensureMatStartDecoy(t *testing.T) (*ensureMatDecoy, procinfo.Identity) {
 	if err != nil {
 		t.Fatalf("VerifiedPath: %v", err)
 	}
-	d := &ensureMatDecoy{cmd: &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work}}
-	if err := d.cmd.Start(); err != nil {
+	d := &ensureMatDecoy{}
+	// A sibling row's fork may still hold the image's staging writer; the start retries only that refusal, on the
+	// same verified image.
+	if d.cmd, err = trial.StartVerified(t.Context(), &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work}); err != nil {
 		t.Fatalf("start stand-in decoy: %v", err)
 	}
 	t.Cleanup(func() { d.reap(t) })

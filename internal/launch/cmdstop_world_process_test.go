@@ -1618,8 +1618,10 @@ func cmdStopTStartDecoy(t *testing.T) *cmdStopTDecoy {
 	if err != nil {
 		t.Fatalf("fixture error: VerifiedPath: %v", err)
 	}
-	d := &cmdStopTDecoy{cmd: &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work}}
-	if err := d.cmd.Start(); err != nil {
+	d := &cmdStopTDecoy{}
+	// A sibling row's fork may still hold the image's staging writer; the start retries only that refusal, on the
+	// same verified image.
+	if d.cmd, err = trial.StartVerified(t.Context(), &exec.Cmd{Path: path, Args: []string{path}, Env: []string{}, Dir: work}); err != nil {
 		t.Fatalf("fixture error: start the stand-in: %v", err)
 	}
 	// Registered before the peer's cleanup, so it runs after the connection is closed: a stand-in whose connection
