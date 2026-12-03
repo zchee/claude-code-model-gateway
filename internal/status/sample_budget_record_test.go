@@ -24,7 +24,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -395,74 +394,106 @@ func TestStatusProbeBudgetCancelDuringIdentity(t *testing.T) {
 	}
 }
 
-// TestStatusProbeBudgetIdentityAfterSlowHealth decides on the real clock that a health exchange longer than the probe
-// budget does not consume the identity sample's interval. The listing port begins its answer only once the
-// classification has asked for its first evidence and 600 ms more have passed, past a configured 250 ms budget, and
-// the identity sample still gets 250 ms from its own start. The monotonic clock bounds the sample's deadline from both
-// sides: no earlier than the moment the listing began writing its answer plus the budget, since the sample starts
-// only after the joined health exchange; and no later than the sample's own entry plus the budget. A budget fixed for
-// the whole reading, or at the classification's entry, ends before the answer began; the shared default ends long
-// after the sample's entry plus 250 ms. The bracket's width is the time from the answer to the identity sample, so it
-// is not an exact measure of 250 ms; the fake-clock rows decide that, and they are the decisive check of a sample that
-// reads the process environment. The process environment says 100 ms: a deadline that 100 ms budget fixed at any
-// moment after the answer began lies inside the bracket once that moment is 150 ms or more after it. The gap from the
-// moment the answer began to the identity sample's entry bounds that moment from above, so the bracket is applied
-// only when the gap is shorter than 250 ms less 100 ms. The moment the answer began is not the moment the client
-// received it. A row whose health answer, ordering, identity sample or short gap was not observed is not decided.
+// statusBudgetTRowBound is the caller's deadline in TestStatusProbeBudgetIdentityAfterSlowHealth, on the real clock
+// from launch. It is later than every bound of the product's own in that row (the 2 s health exchange, the 250 ms
+// classification and the 250 ms identity sample), so it changes no correct deadline; it ends a record-lock wait, which
+// the reader takes under the caller's context alone, before the package's own timeout would.
+const statusBudgetTRowBound = 10 * time.Second
+
+// statusBudgetTHealthView is what TestStatusProbeBudgetIdentityAfterSlowHealth decides of the snapshot's health
+// document.
+type statusBudgetTHealthView struct {
+	OK                bool
+	HasServingVersion bool
+	ServingVersion    string
+}
+
+// TestStatusProbeBudgetIdentityAfterSlowHealth decides on the real clock, through a real loopback health exchange, that
+// a health exchange longer than the probe budget does not consume the identity sample's interval. The listing port
+// begins its answer only once the classification has asked for its first evidence and 300 ms more have passed, past a
+// configured 250 ms budget. The row requires the served health document in the snapshot, that answer to have begun
+// after the classification's first evidence call plus the budget, and exactly one identity sample, of the recorded
+// supervisor's process, started after the answer began, under a context derived from the caller's that carries a
+// deadline. The monotonic clock bounds that deadline from both sides: no earlier than the moment the listing began
+// writing its answer plus the budget, since the reader fixes it only after the joined health exchange; and no later
+// than the sample's own entry plus the budget, since the reader fixes it before the sample starts. Both bounds hold for
+// a correct reader however long the answer takes to reach the identity sample. A budget fixed for the whole reading or
+// at the classification's entry has ended before the answer began, so no sample is taken; the shared default ends long
+// after the sample's entry plus 250 ms. The bracket is as wide as the time from the answer to the sample, so it tells
+// the process environment's 100 ms apart only while the reader fixes the deadline less than 150 ms after the answer
+// began: the exact deadline is decided on the fake clock, by the collector's own row in internal/shimevidence and by
+// the record rows above.
+//
+// The row still depends on the product's own deadline for the health exchange: the reader gives up on the health
+// document 2 s after it starts asking for it, and the row then fails for want of the served document. The 300 ms the
+// listing waits leaves most of those 2 s for the exchange itself; nothing in the row can extend them.
 func TestStatusProbeBudgetIdentityAfterSlowHealth(t *testing.T) {
 	tests := map[string]struct {
 		value       string
 		budget      time.Duration
 		healthAfter time.Duration
+		body        string
+		health      statusBudgetTHealthView
 	}{
 		// Catches a status sample that leaves the identity sample on the shared default budget, one that bounds the
-		// whole reading or sample by the budget, one that reuses the classification's deadline, and one that reads
-		// the process environment.
-		"error: a health answer slower than the configured budget leaves the identity sample its whole interval": {value: "250", budget: 250 * time.Millisecond, healthAfter: 600 * time.Millisecond},
+		// whole reading or sample by the budget, one that reuses the classification's deadline, one that samples the
+		// recorded supervisor before the health exchange was joined, one that samples it twice, and one that samples
+		// another process number.
+		"error: a health answer slower than the configured budget leaves the identity sample its whole interval": {
+			value:       "250",
+			budget:      250 * time.Millisecond,
+			healthAfter: 300 * time.Millisecond,
+			body:        `{"ok":true,"version":"1.2.3"}`,
+			health:      statusBudgetTHealthView{OK: true, HasServingVersion: true, ServingVersion: "1.2.3"},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			if tt.healthAfter <= tt.budget {
+				t.Fatalf("fixture error: the listing waits %v, not longer than the %v budget", tt.healthAfter, tt.budget)
+			}
 			t.Setenv(statusBudgetTVariable, statusBudgetTAmbientLong)
 			classified := statusBudgetTNewHold(false)
-			listing := statusBudgetTServe(t, "/healthz", `{"ok":true,"version":"1.2.3"}`, classified.entered, tt.healthAfter)
+			listing := statusBudgetTServe(t, "/healthz", tt.body, classified.entered, tt.healthAfter)
 			f := statusBudgetTScriptedFixture(t, new(tt.value), listing.port)
 			w := statusBudgetTWorldOf(t, f, statusBudgetTAnswer{listener: statusBudgetTAbsent})
 			w.port.hold = classified
 			w.seedRecord(t)
 			w.sampler.id = statusBudgetTLive(statusBudgetTTokenA)
 			launched := time.Now()
-			r := statusBudgetTSample(statusBudgetTCaller(t, name, launched, 0), w.in)
+			r := statusBudgetTSample(statusBudgetTCaller(t, name, launched, statusBudgetTRowBound), w.in)
 			switch {
 			case r.panicked != nil:
 				t.Fatalf("the sample panicked: %v", r.panicked)
 			case r.err != nil:
-				t.Fatalf("the sample returned %v with its caller live; want a snapshot", r.err)
+				t.Fatalf("the sample returned %v after %v, under the row's %v bound; want a snapshot", r.err, time.Since(launched), statusBudgetTRowBound)
 			}
 			started := listing.answerStarted()
 			queries, _ := w.port.recorded()
 			samples, _ := w.sampler.recorded()
+			if h := r.snapshot.Shim.Health; h == nil {
+				t.Errorf("the snapshot holds no health document; want the listing's answer %s (answer begun: %v)", tt.body, !started.IsZero())
+			} else if diff := gocmp.Diff(tt.health, statusBudgetTHealthView{OK: h.OK, HasServingVersion: h.HasServingVersion, ServingVersion: h.ServingVersion}); diff != "" {
+				t.Errorf("the snapshot's health document is not the listing's answer %s (-want +got):\n%s", tt.body, diff)
+			}
 			switch {
-			case started.IsZero() || r.snapshot.Shim.Health == nil:
-				t.Fatalf("UNDETERMINED: the listing's health answer was not observed in the snapshot (answer begun: %v; snapshot health present: %v); the identity interval was not decided", !started.IsZero(), r.snapshot.Shim.Health != nil)
+			case started.IsZero():
+				t.Fatalf("the listing never began its health answer; want it to begin %v after the classification's first evidence call", tt.healthAfter)
 			case len(queries) == 0:
-				t.Fatalf("UNDETERMINED: the classification asked for no evidence; the ordering of the health answer after its interval was not established")
+				t.Fatalf("the classification asked for no evidence; want a listener query before the health answer")
 			case !started.After(queries[0].at.Add(tt.budget)):
-				t.Fatalf("UNDETERMINED: the health answer began %v after launch, not after the classification's first evidence call (%v after launch) plus the %v budget; the ordering was not established", started.Sub(launched), queries[0].at.Sub(launched), tt.budget)
+				t.Fatalf("the health answer began %v after launch, not after the classification's first evidence call (%v after launch) plus the %v budget", started.Sub(launched), queries[0].at.Sub(launched), tt.budget)
 			case len(samples) != 1:
-				t.Fatalf("UNDETERMINED: the recorded supervisor was sampled %d times, want once (reading %+v); the identity interval was not decided", len(samples), statusBudgetTViewOf(r.snapshot.Shim))
+				t.Fatalf("the recorded supervisor was sampled %d times; want once (reading %+v)", len(samples), statusBudgetTViewOf(r.snapshot.Shim))
 			}
 			s := samples[0]
-			// A 100 ms budget anchored at or before the identity sample's entry yields a deadline before the bracket's
-			// lower end only while that entry is less than 250 ms less 100 ms after the answer began.
-			ambient, err := strconv.Atoi(statusBudgetTAmbientLong)
-			if err != nil {
-				t.Fatalf("the process environment's value %q is not a number of milliseconds: %v", statusBudgetTAmbientLong, err)
-			}
-			gap, limit := s.entry.Sub(started), tt.budget-time.Duration(ambient)*time.Millisecond
-			if gap < 0 || gap >= limit {
-				t.Fatalf("UNDETERMINED: the identity sample started %v after the listing began its answer; the bracket tells a budget read from the process environment apart only when that gap is in [0, %v)", gap, limit)
-			}
 			earliest, latest := started.Add(tt.budget), s.entry.Add(tt.budget)
+			if s.pid != statusBudgetTPID {
+				t.Errorf("the identity sample asked about process %d; want the recorded supervisor %d", s.pid, statusBudgetTPID)
+			}
+			if s.entry.Before(started) {
+				t.Errorf("the identity sample started %v after launch, before the listing began its answer (%v after launch): it did not wait for the joined health exchange", s.entry.Sub(launched), started.Sub(launched))
+			}
 			switch {
 			case !s.fromCaller:
 				t.Errorf("the identity sample ran under a context that does not derive from the caller's")
