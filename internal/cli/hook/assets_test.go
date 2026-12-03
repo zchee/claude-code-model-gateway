@@ -15,6 +15,7 @@
 package hook
 
 import (
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -62,14 +63,19 @@ func TestPluginAssets(t *testing.T) {
 `),
 		},
 		// Catches a manifest that copies the Node author's author, license, homepage or
-		// repository metadata, another version, or another plugin name.
-		"success: plugin manifest bytes": {
-			check: hookaTExact("plugin/.claude-plugin/plugin.json", `{
-  "name": "model-gateway",
-  "version": "0.57.0",
-  "description": "Use a local model gateway with Claude Code."
-}
-`),
+		// repository metadata, another version or plugin name, a pinned member spelled with an
+		// escape, a member placed before or between the pinned ones, a byte-order mark and a
+		// missing final LF. The description and keywords are free; TestProviderFacts pins the
+		// provider id among the keywords. Holding the whole file to its own two-space rendering
+		// with one element per line is a formatting policy this row adds for the free members.
+		"success: plugin manifest members other than the description and keywords": {
+			check: func(t *testing.T, root string) {
+				const name = "plugin/.claude-plugin/plugin.json"
+				pinned := []hookaTMember{{Name: `"name"`, Value: `"model-gateway"`}, {Name: `"version"`, Value: `"0.57.0"`}}
+				for _, problem := range hookaTManifestProblems(hookaTAsset(t, root, name), pinned, `"description"`, `"keywords"`) {
+					t.Errorf("%s: %s", name, problem)
+				}
+			},
 		},
 		// Catches a hook that promises readiness waiting or runs ensure, a second hook
 		// event such as UserPromptSubmit, a matcher, an unquoted plugin root, and a
@@ -419,44 +425,13 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 				}
 			},
 		},
-		// Catches a skill document that omits Google AI Ultra plan (google-ai),
-		// Gemini 4 -fast Priority PayGo tiers, or Gemini 400 token-limit overflow normalization.
-		"success: skill documents Google AI Ultra plan, Gemini 4 -fast PayGo, and Gemini 400 overflow": {
+		// Catches a skill document that drops a Google AI command, a Google AI client variable or a model
+		// id from its code. Only exact literals in code spans or fenced blocks are checked (the rules are on
+		// hookaTSkillLiteralProblems); the prose around them is reviewed by a person.
+		"success: skill names the Google AI commands, client variables and model ids in code": {
 			check: func(t *testing.T, root string) {
-				prose := hookaTAsset(t, root, hookaTSkillPath)
-				clauses := []struct {
-					label string
-					re    *regexp.Regexp
-				}{
-					{
-						label: "Google AI Ultra plan label and provider",
-						re:    regexp.MustCompile(`Google AI Ultra plan.*` + "`google-ai`" + `|` + "`google-ai`" + `.*Google AI Ultra plan`),
-					},
-					{
-						label: "google-ai sign-in and config-invalid settings",
-						re:    regexp.MustCompile(`google-ai auth login[\s\S]*google-ai auth status[\s\S]*config-invalid[\s\S]*googleAi[\s\S]*CCP_GOOGLE_AI_CLIENT_ID`),
-					},
-					{
-						label: "all five google-ai model rows",
-						re:    regexp.MustCompile(`google-ai/gemini-4-hydrogen[\s\S]*google-ai/gemini-4-carbon[\s\S]*google-ai/gemini-pro-orchestrator-carbon[\s\S]*google-ai/gemini-4-neon[\s\S]*google-ai/gemini-pro-orchestrator-neon`),
-					},
-					{
-						label: "Gemini 4 -fast Priority PayGo tiers",
-						re:    regexp.MustCompile(`claude-gemini-4-\*-fast\[1m\][\s\S]*claude-vertex/gemini-4-\*-fast\[1m\][\s\S]*1,048,576[\s\S]*service_tier`),
-					},
-					{
-						label: "gpt-6.2 ultrafast unmeasured default",
-						re:    regexp.MustCompile(`gpt-6\.2-astra-ultrafast[\s\S]*gpt-6\.2-sol-ultrafast[\s\S]*920,000`),
-					},
-					{
-						label: "Gemini 400 overflow normalization",
-						re:    regexp.MustCompile(`The input token count \(N\) exceeds the maximum number of tokens allowed \(M\)[\s\S]*HTTP 413 ` + "`request_too_large`"),
-					},
-				}
-				for _, c := range clauses {
-					if !c.re.MatchString(prose) {
-						t.Errorf("%s missing %s clause (want pattern /%s/)", hookaTSkillPath, c.label, c.re.String())
-					}
+				for _, problem := range hookaTSkillLiteralProblems(hookaTAsset(t, root, hookaTSkillPath)) {
+					t.Errorf("%s: %s", hookaTSkillPath, problem)
 				}
 			},
 		},
@@ -492,6 +467,60 @@ func hookaTExact(name, want string) func(*testing.T, string) {
 			t.Errorf("%s bytes (-want +got):\n%s", name, diff)
 		}
 	}
+}
+
+// hookaTMember is one top-level member of a JSON object as written: its name and value bytes.
+type hookaTMember struct{ Name, Value string }
+
+// hookaTManifestProblems checks a JSON object file: its leading members are exactly pinned,
+// compared by their name and value bytes as written and in that order; every later member has
+// one of the free names, also as written; no name repeats; and the file is framed as the
+// repository writes JSON: its own two-space rendering with one element per line and a space after
+// each colon, then one LF, with no byte-order mark. It returns each problem found.
+func hookaTManifestProblems(raw string, pinned []hookaTMember, free ...string) []string {
+	var problems []string
+	if strings.HasPrefix(raw, "\xef\xbb\xbf") {
+		problems = append(problems, "the file starts with a byte-order mark")
+	}
+	body, final := strings.CutSuffix(raw, "\n")
+	if !final {
+		problems = append(problems, "the file does not end in an LF")
+	}
+	rendered := jsontext.Value(body)
+	if err := rendered.Indent(jsontext.WithIndent("  "), jsontext.SpaceAfterColon(true)); err != nil {
+		return append(problems, "the file is not one JSON value: "+err.Error())
+	}
+	if diff := gocmp.Diff(strings.TrimRight(string(rendered), "\n"), body); diff != "" {
+		problems = append(problems, "framing against its two-space rendering (-want +got):\n"+diff)
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(body))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
+		return append(problems, fmt.Sprintf("the file is not a JSON object: %v", err))
+	}
+	var members []hookaTMember
+	for dec.PeekKind() != '}' {
+		// ReadValue returns an object name as written, escapes included.
+		key, err := dec.ReadValue()
+		if err != nil {
+			return append(problems, "member name: "+err.Error())
+		}
+		name := string(key)
+		value, err := dec.ReadValue()
+		if err != nil {
+			return append(problems, "member "+name+": "+err.Error())
+		}
+		members = append(members, hookaTMember{Name: name, Value: string(value)})
+	}
+	head := members[:min(len(pinned), len(members))]
+	if diff := gocmp.Diff(pinned, head); diff != "" {
+		problems = append(problems, "leading members as written (-want +got):\n"+diff)
+	}
+	for _, m := range members[len(head):] {
+		if !slices.Contains(free, m.Name) {
+			problems = append(problems, fmt.Sprintf("member %s after the pinned ones is not one of %v", m.Name, free))
+		}
+	}
+	return problems
 }
 
 // hookaTToken is one shell word of a skill file, or a boundary between words: a line

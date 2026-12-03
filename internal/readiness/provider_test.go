@@ -175,7 +175,7 @@ func TestProviderAuthState(t *testing.T) {
 		}
 	})
 
-	t.Run("google_ai_always_invokes_status_without_runner_or_config", func(t *testing.T) {
+	t.Run("google_ai_without_status_runner_is_auth_unknown", func(t *testing.T) {
 		if got := readiness.ProviderAuthState(t.Context(), "google-ai", readiness.ProviderAuthOptions{
 			Lookup:      lookupMap(nil),
 			ConfigDir:   filepath.Join(t.TempDir(), "absent"),
