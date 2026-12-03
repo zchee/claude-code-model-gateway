@@ -23,13 +23,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 )
 
@@ -173,7 +178,10 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readProcCgroup: %v", err)
 	}
-	unitBase := strings.TrimSuffix(filepath.Base(cgPath), ".service")
+	// The peer is this test process, so the observer must expect the unit the
+	// process actually runs in: a transient .scope, a .service or the root
+	// cgroup, depending on how the venue launched the test.
+	unit := rehEvTCgroupUnit(t, cgPath)
 
 	obs := &hostObserver{
 		cfg: observeConfig{
@@ -181,7 +189,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 			evidenceDir: evidenceDir,
 			revision:    rehEvTRevision,
 			stageDir:    stageDir,
-			unit:        unitBase,
+			unit:        strings.TrimSuffix(unit, ".service"),
 			serviceUID:  uint32(os.Geteuid()),
 			serviceGID:  uint32(os.Getegid()),
 		},
@@ -190,7 +198,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 			Recipe: rehEvPrivTRecipe,
 			Filter: rehEvPrivTFilter,
 		},
-		unitService:  unitBase + ".service",
+		unitService:  unit,
 		obsFD:        obsFD,
 		objectsFD:    objectsFD,
 		stageFD:      stageFD,
@@ -220,12 +228,33 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 
+	// fenceSocketBudget bounds each socket exchange of this fixture: the dial
+	// and every read and write on the connection it opens. When it runs out,
+	// the pending call returns an error, the row fails, and the client is
+	// closed before the accept loop and its handlers are joined. It bounds
+	// socket I/O only: a product handler that is stuck inside the observer
+	// still holds the join, and only the test binary's -timeout ends that.
+	const fenceSocketBudget = 30 * time.Second
+
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	go obs.serveSocket(ctx, ln, &wg)
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		obs.serveSocket(ctx, ln, &wg)
+	}()
+	// The accept loop calls wg.Go for every connection it accepts, so it must
+	// have returned before wg.Wait can count every handler, as executeObserve
+	// orders it.
+	joinServe := func() {
+		_ = ln.Close()
+		<-acceptDone
+		wg.Wait()
+	}
+	defer joinServe()
 
-	sendFence := func(conn net.Conn, reader *bufio.Reader, payload any) {
+	sendFence := func(t *testing.T, conn net.Conn, reader *bufio.Reader, payload any) {
 		t.Helper()
 		b, merr := json.Marshal(payload)
 		if merr != nil {
@@ -245,14 +274,20 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 	}
 
 	t.Run("success: valid peer credentials and step-fence sequence", func(t *testing.T) {
-		conn, derr := (&net.Dialer{}).DialContext(t.Context(), "unix", sockPath)
+		dialCtx, cancelDial := context.WithTimeout(t.Context(), fenceSocketBudget)
+		defer cancelDial()
+		conn, derr := (&net.Dialer{}).DialContext(dialCtx, "unix", sockPath)
 		if derr != nil {
 			t.Fatalf("dial: %v", derr)
 		}
 		defer func() { _ = conn.Close() }()
+		deadline, _ := dialCtx.Deadline()
+		if serr := conn.SetDeadline(deadline); serr != nil {
+			t.Fatalf("set connection deadline: %v", serr)
+		}
 		reader := bufio.NewReader(conn)
 
-		sendFence(conn, reader, fenceRequest{
+		sendFence(t, conn, reader, fenceRequest{
 			Op:         "slot_begin",
 			Case:       "hosts",
 			Branch:     "start",
@@ -267,7 +302,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 				"manifest": filepath.Join(jDir, "manifest.json"),
 			},
 		})
-		sendFence(conn, reader, fenceRequest{
+		sendFence(t, conn, reader, fenceRequest{
 			Op:     "step_begin",
 			Case:   "hosts",
 			Branch: "start",
@@ -277,7 +312,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 			Role:   "host",
 			Cwd:    projDir,
 		})
-		sendFence(conn, reader, fenceRequest{
+		sendFence(t, conn, reader, fenceRequest{
 			Op:        "step_end",
 			Case:      "hosts",
 			Branch:    "start",
@@ -297,7 +332,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 				Exit:       new(uint64(0)),
 			}},
 		})
-		sendFence(conn, reader, fenceRequest{
+		sendFence(t, conn, reader, fenceRequest{
 			Op:     "slot_end",
 			Case:   "hosts",
 			Branch: "start",
@@ -305,8 +340,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 		})
 	})
 
-	_ = ln.Close()
-	wg.Wait()
+	joinServe()
 	if err := obs.syncAndCloseStreams(); err != nil {
 		t.Fatalf("syncAndCloseStreams: %v", err)
 	}
@@ -341,16 +375,141 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 		}
 		defer func() { _ = ln2.Close() }()
 		var wg2 sync.WaitGroup
-		go obs2.serveSocket(t.Context(), ln2, &wg2)
-		conn, derr := (&net.Dialer{}).DialContext(t.Context(), "unix", sock2)
-		if derr == nil {
-			_, _ = conn.Read(make([]byte, 1))
-			_ = conn.Close()
+		accept2Done := make(chan struct{})
+		go func() {
+			defer close(accept2Done)
+			obs2.serveSocket(t.Context(), ln2, &wg2)
+		}()
+		joinServe2 := func() {
+			_ = ln2.Close()
+			<-accept2Done
+			wg2.Wait()
 		}
-		_ = ln2.Close()
-		wg2.Wait()
+		defer joinServe2()
+		dialCtx, cancelDial := context.WithTimeout(t.Context(), fenceSocketBudget)
+		defer cancelDial()
+		conn, derr := (&net.Dialer{}).DialContext(dialCtx, "unix", sock2)
+		if derr != nil {
+			t.Fatalf("dial: %v", derr)
+		}
+		defer func() { _ = conn.Close() }()
+		deadline, _ := dialCtx.Deadline()
+		if serr := conn.SetDeadline(deadline); serr != nil {
+			t.Fatalf("set connection deadline: %v", serr)
+		}
+		// The observer refuses the peer before reading anything and closes the
+		// connection, so the client sees end of stream; a timeout or any byte
+		// is a failure.
+		if n, rerr := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(rerr, io.EOF) {
+			t.Fatalf("read after uid refusal = (%d, %v), want (0, EOF)", n, rerr)
+		}
+		_ = conn.Close()
+		joinServe2()
 		if obs2.observerErr == nil {
 			t.Fatal("expected SO_PEERCRED uid mismatch error")
+		}
+	})
+
+	t.Run("error: peer in a sibling cgroup of the same slice is refused", func(t *testing.T) {
+		// The observer expects a unit beside the one this process runs in, as if
+		// it had launched that unit in the same slice. The peer is this process
+		// with the right uid and executable, so only the cgroup check can refuse
+		// it, and the refusal must leave the fence without effect.
+		// The sibling must not be the unit this process runs in, so a collision
+		// with the first name picks the second one.
+		sibling := "rehev-sibling.service"
+		if unit == sibling {
+			sibling = "rehev-sibling-other.service"
+		}
+		parent, _, _ := strings.CutLast(cgPath, "/")
+		obs3 := &hostObserver{
+			cfg: observeConfig{
+				stageDir:   stageDir,
+				serviceUID: uint32(os.Geteuid()),
+				serviceGID: uint32(os.Getegid()),
+			},
+			orig:         privateOriginal{Test: testDigest},
+			unitService:  sibling,
+			stageFD:      stageFD,
+			slotEpochs:   make(map[slotMapKey]uint64),
+			activeSlots:  make(map[slotMapKey]*activeSlotState),
+			lastMainSlot: make(map[cycleKey]*activeSlotState),
+			unitCaptured: true,
+			cgroupRel:    parent + "/" + sibling,
+		}
+		sock3 := filepath.Join(stageDir, "sibling.sock")
+		ln3, lerr := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock3)
+		if lerr != nil {
+			t.Fatalf("listen3: %v", lerr)
+		}
+		defer func() { _ = ln3.Close() }()
+		var wg3 sync.WaitGroup
+		accept3Done := make(chan struct{})
+		go func() {
+			defer close(accept3Done)
+			obs3.serveSocket(t.Context(), ln3, &wg3)
+		}()
+		joinServe3 := func() {
+			_ = ln3.Close()
+			<-accept3Done
+			wg3.Wait()
+		}
+		defer joinServe3()
+
+		dialCtx, cancelDial := context.WithTimeout(t.Context(), fenceSocketBudget)
+		defer cancelDial()
+		conn, derr := (&net.Dialer{}).DialContext(dialCtx, "unix", sock3)
+		if derr != nil {
+			t.Fatalf("dial: %v", derr)
+		}
+		defer func() { _ = conn.Close() }()
+		deadline, _ := dialCtx.Deadline()
+		if serr := conn.SetDeadline(deadline); serr != nil {
+			t.Fatalf("set connection deadline: %v", serr)
+		}
+		b, merr := json.Marshal(fenceRequest{
+			Op:         "slot_begin",
+			Case:       "hosts",
+			Branch:     "start",
+			Slot:       "main",
+			Purpose:    "main",
+			Root:       slotRoot,
+			Home:       slotHome,
+			ProjectDir: projDir,
+			Ports:      []uint16{41001, 41002, 41003, 41004},
+		})
+		if merr != nil {
+			t.Fatalf("marshal fence: %v", merr)
+		}
+		if _, werr := conn.Write(append(b, '\n')); werr != nil {
+			t.Fatalf("write fence: %v", werr)
+		}
+		reply, rerr := bufio.NewReader(conn).ReadBytes('\n')
+		if rerr != nil {
+			t.Fatalf("read reply: %v", rerr)
+		}
+		var resp fenceResponse
+		if uerr := json.Unmarshal(bytes.TrimSuffix(reply, []byte{'\n'}), &resp); uerr != nil {
+			t.Fatalf("decode reply %q: %v", string(reply), uerr)
+		}
+		_ = conn.Close()
+		joinServe3()
+
+		type outcome struct {
+			Reply       fenceResponse
+			ObserverErr string
+			OpenSlots   int
+			SlotEpochs  int
+			MainSlots   int
+		}
+		got := outcome{Reply: resp, OpenSlots: len(obs3.activeSlots), SlotEpochs: len(obs3.slotEpochs), MainSlots: len(obs3.lastMainSlot)}
+		if obs3.observerErr != nil {
+			got.ObserverErr = obs3.observerErr.Error()
+		}
+		wantErr := fmt.Sprintf("peer pid %d cgroup %q outside unit %s", os.Getpid(), cgPath, sibling)
+		want := outcome{Reply: fenceResponse{OK: false, Error: wantErr}, ObserverErr: wantErr}
+		if diff := gocmp.Diff(want, got); diff != "" {
+			t.Fatalf("sibling-cgroup peer outcome mismatch (-want +got):\n%s", diff)
 		}
 	})
 
@@ -361,6 +520,53 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 			t.Fatal("expected error for oversized fence line")
 		}
 	})
+}
+
+// rehEvTCgroupUnit returns the unit name the observer's peer check must expect
+// for a process whose unified cgroup path, as readProcCgroup reports it, is
+// cgPath: the last path element with whatever systemd suffix it carries. The
+// root cgroup "/" has the empty last element.
+func rehEvTCgroupUnit(t *testing.T, cgPath string) string {
+	t.Helper()
+	if !strings.HasPrefix(cgPath, "/") {
+		t.Fatalf("cgroup path %q is not absolute", cgPath)
+	}
+	_, leaf, _ := strings.CutLast(cgPath, "/")
+	return leaf
+}
+
+func TestObserverFixtureCgroupUnit(t *testing.T) {
+	// Each cgroup is the unified ("0::") entry of /proc/self/cgroup for one way
+	// a venue launches the test, the value readProcCgroup returns for it.
+	tests := map[string]struct {
+		cgroup string
+		want   string
+	}{
+		"success: transient scope of a user manager names the scope": {
+			cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/mgw-run-8944-1796305576.scope",
+			want:   "mgw-run-8944-1796305576.scope",
+		},
+		"success: service of the system manager names the service": {
+			cgroup: "/system.slice/mg-rehearsal-1-1.service",
+			want:   "mg-rehearsal-1-1.service",
+		},
+		"success: root cgroup names the empty element": {
+			cgroup: "/",
+			want:   "",
+		},
+		"success: leaf without a systemd suffix is kept whole": {
+			cgroup: "/docker/4f1c2d3e5a6b",
+			want:   "4f1c2d3e5a6b",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := rehEvTCgroupUnit(t, tt.cgroup)
+			if diff := gocmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("rehEvTCgroupUnit(%q) mismatch (-want +got):\n%s", tt.cgroup, diff)
+			}
+		})
+	}
 }
 
 func TestObserverStreamsLoadableByPrivateVerifier(t *testing.T) {
