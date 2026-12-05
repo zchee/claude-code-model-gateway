@@ -135,6 +135,9 @@ var rowProcessRows = map[string]rowProcessRow{
 	"named-plain-llama-window": {resolver: true, run: func(t *testing.T, res *namedResolver) {
 		runNamedPlainRow(t, res, llamaLocalProbe, targetAnswers, 0)
 	}},
+	"named-plain-llama-window-held-answer": {resolver: true, run: func(t *testing.T, res *namedResolver) {
+		runNamedPlainRow(t, res, llamaLocalProbe, targetAnswersHeld, 0)
+	}},
 	"named-plain-studio-models": {resolver: true, run: func(t *testing.T, res *namedResolver) {
 		runNamedPlainRow(t, res, studioLocalProbe, targetAnswers, 0)
 	}},
@@ -146,9 +149,14 @@ var rowProcessRows = map[string]rowProcessRow{
 	}},
 	"named-https-untrusted-certificate": {resolver: true, run: runNamedHTTPSUntrustedRow},
 	"non-ascii-redirect":                {resolver: true, run: runNonASCIIRedirectRow},
-	"scoped-mapped-literal":             {resolver: true, run: runScopedMappedLiteralRow},
-	"named-https-silent-handshake":      {resolver: true, run: runSilentHandshakeRow},
-	"dial-override-nothing":             {run: runDialOverrideNothingRow},
+	"scoped-mapped-literal": {resolver: true, run: func(t *testing.T, res *namedResolver) {
+		runScopedMappedLiteralRow(t, res, holdNone)
+	}},
+	"scoped-mapped-literal-held-answer": {resolver: true, run: func(t *testing.T, res *namedResolver) {
+		runScopedMappedLiteralRow(t, res, holdBeforeSent)
+	}},
+	"named-https-silent-handshake": {resolver: true, run: runSilentHandshakeRow},
+	"dial-override-nothing":        {run: runDialOverrideNothingRow},
 }
 
 // TestProbeNamedRowProcess is the entry of a row process. In a test process runRowProcess did not start it does
@@ -457,6 +465,234 @@ func acceptedConns(srv *peerServer) []*peerConn {
 // the client has read it.
 func awaitSent(srv *peerServer) bool {
 	return waitUntil(abandonWaitLimit, func() bool { return anySent(acceptedConns(srv)) })
+}
+
+// answerHold is where a held answering target stops until the fixture releases it. Held after its answer's write, the
+// target lets the probe read the whole framed answer and return while it has not yet published that answer; held
+// before the write, it lets the fixture take a moment the write is known to follow.
+type answerHold int
+
+const (
+	// holdNone never stops.
+	holdNone answerHold = iota
+	// holdBeforeWrite stops once the target received the request, before it writes the answer.
+	holdBeforeWrite
+	// holdBeforeSent stops after the answer's write succeeded, before the target marks the connection sent.
+	holdBeforeSent
+	// holdBeforeStamp stops after the target marked the connection sent, before it publishes the time its write
+	// completed.
+	holdBeforeStamp
+)
+
+// answerStage is how far an answering target got with the requests it answered.
+type answerStage int32
+
+const (
+	// stageIdle: the target has not begun to answer a request.
+	stageIdle answerStage = iota
+	// stageWriting: the target is writing its answer.
+	stageWriting
+	// stageWritten: the target wrote its answer and has not published it.
+	stageWritten
+	// stagePublished: the target published the outcome of its first answer.
+	stagePublished
+)
+
+func (s answerStage) String() string {
+	switch s {
+	case stageIdle:
+		return "had not begun to answer a request"
+	case stageWriting:
+		return "was still writing its answer"
+	case stageWritten:
+		return "had written its answer and not yet published it"
+	case stagePublished:
+		return "had published its answer's outcome"
+	}
+	return "was at the unknown stage " + strconv.Itoa(int(s))
+}
+
+// answerFinding is what answerEvidence.await found.
+type answerFinding int
+
+const (
+	// answerInTime: the target finished writing its answer by the progress boundary.
+	answerInTime answerFinding = iota
+	// answerLate: the target finished writing its answer after the progress boundary.
+	answerLate
+	// answerMissing: the target's write of its answer failed, or the target had not published the outcome of its
+	// answer when the wait's bound passed.
+	answerMissing
+)
+
+func (f answerFinding) String() string {
+	switch f {
+	case answerInTime:
+		return "in time"
+	case answerLate:
+		return "late"
+	case answerMissing:
+		return "missing"
+	}
+	return "unknown finding " + strconv.Itoa(int(f))
+}
+
+// answerEvidence is the responder of a target that answers with body, and what it publishes about the first answer it
+// wrote. The responder writes the answer as answeringPeer writes it and captures the time the write completed; once the
+// write succeeded it marks the connection sent, and on every path it then publishes, at once, the write's outcome and
+// on success that captured time as answeredAt, by closing published. The probe can read the answer's last byte and
+// return before any of that, because nothing joins the responder's goroutine to the probe's return, so a row reads
+// this evidence only through await. A hold delays the publication only: the time it publishes is the one captured
+// before the hold.
+type answerEvidence struct {
+	body []byte
+	// holdAt is where the responder stops until release is closed; it closes held when it stops there.
+	holdAt   answerHold
+	release  chan struct{}
+	heldOnce sync.Once
+	held     chan struct{}
+	// releaseOnWait is whether await releases the held responder once it found nothing published and begins to wait.
+	releaseOnWait bool
+	releaseOnce   sync.Once
+	// startTimer, when set, starts the bound of await's wait in place of a real timer: it returns the channel that
+	// ends the wait and the timer's stop.
+	startTimer func(d time.Duration) (<-chan time.Time, func() bool)
+
+	stage      atomic.Int32
+	answeredAt atomic.Pointer[time.Time]
+	// waited is whether await found nothing published and waited for the publication.
+	waited atomic.Bool
+
+	publishOnce sync.Once
+	published   chan struct{}
+	// writeErr is the error of the first answer's write; it is written, with answeredAt, before published is closed.
+	writeErr error
+}
+
+// newAnswerEvidence returns the evidence of a target that answers with body, held at holdAt.
+func newAnswerEvidence(body []byte, holdAt answerHold, releaseOnWait bool) *answerEvidence {
+	return &answerEvidence{body: body, holdAt: holdAt, release: make(chan struct{}), held: make(chan struct{}), releaseOnWait: releaseOnWait, published: make(chan struct{})}
+}
+
+// unhold lets a held responder go on. It runs once: from await, from the row before it stops the target, as the first
+// stop of the probe's cleanup, and as a cleanup registered right after the target started, each before the target is
+// joined.
+func (a *answerEvidence) unhold() {
+	a.releaseOnce.Do(func() { close(a.release) })
+}
+
+func (a *answerEvidence) pause(at answerHold) {
+	if a.holdAt != at {
+		return
+	}
+	a.heldOnce.Do(func() { close(a.held) })
+	<-a.release
+}
+
+// awaitHeld reports whether the responder stopped at its hold within limit.
+func (a *answerEvidence) awaitHeld(limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-a.held:
+		return true
+	case <-timer.C:
+		select {
+		case <-a.held:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// respond answers the request on c with the evidence's body and publishes the outcome of the first answer.
+func (a *answerEvidence) respond(_ *peerServer, c *peerConn, _ string) {
+	a.pause(holdBeforeWrite)
+	a.stage.CompareAndSwap(int32(stageIdle), int32(stageWriting))
+	err := writeAnswer(c, a.body)
+	var writtenAt time.Time
+	if err == nil {
+		writtenAt = time.Now()
+		a.stage.CompareAndSwap(int32(stageWriting), int32(stageWritten))
+		a.pause(holdBeforeSent)
+		c.sent.Store(true)
+		a.pause(holdBeforeStamp)
+	}
+	a.publishOnce.Do(func() {
+		a.writeErr = err
+		if err == nil {
+			a.answeredAt.Store(&writtenAt)
+		}
+		a.stage.Store(int32(stagePublished))
+		close(a.published)
+	})
+}
+
+// requireWaitedFor reports a verdict on a held target that found the answer without waiting for its publication, or
+// that returned while the target had not published it.
+func (a *answerEvidence) requireWaitedFor(t *testing.T) {
+	t.Helper()
+	if !a.waited.Load() {
+		t.Error("the verdict found the held target's answer without waiting for its publication")
+	}
+	select {
+	case <-a.published:
+	default:
+		t.Error("the verdict returned while the held target had not published its answer")
+	}
+}
+
+func (a *answerEvidence) timer(d time.Duration) (<-chan time.Time, func() bool) {
+	if a.startTimer != nil {
+		return a.startTimer(d)
+	}
+	timer := time.NewTimer(d)
+	return timer.C, timer.Stop
+}
+
+// await waits, bounded by limit, until the target published the outcome of its first answer, and reports what it found
+// with the reason a row gives for any finding but answerInTime. The answer is in time when the time the target
+// captured as its write completed is not after by, however late the target published it; who names the target and
+// start is the probe's start, from which the reason measures. A target that published no outcome within limit is
+// reported with how far it got, the requests srv parsed and the state the probe of run returned.
+func (a *answerEvidence) await(who string, srv *peerServer, run *probeRun, start, by time.Time, limit time.Duration) (answerFinding, string) {
+	select {
+	case <-a.published:
+	default:
+		a.waited.Store(true)
+		if a.releaseOnWait {
+			a.unhold()
+		}
+		expired, stop := a.timer(limit)
+		defer stop()
+		select {
+		case <-a.published:
+		case <-expired:
+			select {
+			case <-a.published:
+			default:
+				return answerMissing, fmt.Sprintf("%s accepted the probe's connection but never finished writing an answer: %v after the row began to wait for it, it %s; requests it parsed: %q; the probe %s", who, limit, answerStage(a.stage.Load()), srv.requestLog(), probeReturn(run))
+			}
+		}
+	}
+	if a.writeErr != nil {
+		return answerMissing, fmt.Sprintf("%s accepted the probe's connection but never finished writing an answer: its write failed: %v; requests it parsed: %q; the probe %s", who, a.writeErr, srv.requestLog(), probeReturn(run))
+	}
+	if at := a.answeredAt.Load(); at.After(by) {
+		return answerLate, fmt.Sprintf("%s finished writing its answer %v after the probe started, later than %v", who, at.Sub(start), by.Sub(start))
+	}
+	return answerInTime, ""
+}
+
+// probeReturn describes the state the probe of run returned, or that it had not returned.
+func probeReturn(run *probeRun) string {
+	select {
+	case <-run.done:
+		return fmt.Sprintf("returned %+v", run.state)
+	default:
+		return "had not returned"
+	}
 }
 
 // requireAcceptLoop proves, before the probe starts and independently of it, that srv's accept loop serves: a control
@@ -1170,6 +1406,10 @@ type namedTargetAction int
 const (
 	// targetAnswers answers with the probe's measured body.
 	targetAnswers namedTargetAction = iota
+	// targetAnswersHeld answers like targetAnswers, but after marking the connection sent it stops before it publishes
+	// the time its write completed until the row's verdict waits for it, so the probe reads the whole answer and
+	// returns first.
+	targetAnswersHeld
 	// targetCancels ends the caller's context once it has parsed the request, and never answers.
 	targetCancels
 	// targetStalls parses the request and never answers.
@@ -1184,8 +1424,9 @@ const (
 // and reports what it reports for a numeric target: its answer, "canceled" when the caller's context ends during the
 // established exchange with the target, and the timeout naming the first URL at a configured deadline. Whatever the
 // outcome, the probe returns within its bound plus abandonReturnMargin, each server sees exactly its one request and
-// every connection closed by the client within abandonPeerMargin after the probe returned. Each leaf runs in a row
-// process of its own (runRowProcess).
+// every connection closed by the client within abandonPeerMargin after the probe returned. The target's answer counts
+// once the target has published it, which can follow the probe's return: one leaf holds the target after it marked the
+// connection sent until the row waits for the answer. Each leaf runs in a row process of its own (runRowProcess).
 func TestProbeNamedTargetOverPlainHTTP(t *testing.T) {
 	tests := map[string]struct {
 		// row names the leaf's entry in rowProcessRows.
@@ -1193,6 +1434,9 @@ func TestProbeNamedTargetOverPlainHTTP(t *testing.T) {
 	}{
 		"success: llama-server redirected to a named target reads its window and closes both connections": {
 			row: "named-plain-llama-window",
+		},
+		"success: llama-server redirected to a named target that publishes its answer only after the probe returned reads its window and closes both connections": {
+			row: "named-plain-llama-window-held-answer",
 		},
 		"success: LM Studio redirected to a named target reads its models and closes both connections": {
 			row: "named-plain-studio-models",
@@ -1219,24 +1463,27 @@ func runNamedPlainRow(t *testing.T, res *namedResolver, probe localProbe, action
 	clock := &res.clock
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	// parsedAt is when the target parsed the probe's request, answeredAt when it had written its answer and
-	// canceledAt when it ended the caller's context.
-	var parsedAt, answeredAt, canceledAt atomic.Pointer[time.Time]
-	answer := answeringPeer(probe.answer(t))
+	// parsedAt is when the target parsed the probe's request and canceledAt when it ended the caller's context; answer
+	// publishes when the target had written its answer.
+	var parsedAt, canceledAt atomic.Pointer[time.Time]
+	hold := holdNone
+	if action == targetAnswersHeld {
+		hold = holdBeforeStamp
+	}
+	answer := newAnswerEvidence(probe.answer(t), hold, true)
 	target := startPeerServer(t, func(s *peerServer, c *peerConn, path string) {
 		stampOnce(&parsedAt)
 		switch action {
-		case targetAnswers:
-			answer(s, c, path)
-			if c.sent.Load() {
-				stampOnce(&answeredAt)
-			}
+		case targetAnswers, targetAnswersHeld:
+			answer.respond(s, c, path)
 		case targetCancels:
 			stampOnce(&canceledAt)
 			cancel()
 		case targetStalls:
 		}
 	})
+	// Registered right after the target started, so it lets a held target go before the target's own cleanup joins it.
+	t.Cleanup(answer.unhold)
 	control := requireAcceptLoop(t, target)
 	first := startRedirectOrigin(t, namedURL("http", res.name, target.port, "/named-target"))
 	configDir := t.TempDir()
@@ -1248,7 +1495,7 @@ func runNamedPlainRow(t *testing.T, res *namedResolver, probe localProbe, action
 	trace := newProbeTrace(clock)
 	traced := trace.context(ctx)
 	start := time.Now()
-	run := startProbe(t, clock, func() any { return probe.run(traced, first.srv.port, configDir, opts) }, cancel, func() { first.srv.stop(t) }, func() { target.stop(t) })
+	run := startProbe(t, clock, func() any { return probe.run(traced, first.srv.port, configDir, opts) }, answer.unhold, cancel, func() { first.srv.stop(t) }, func() { target.stop(t) })
 	waitLimit := bound + abandonWaitLimit
 	if action == targetCancels {
 		waitLimit = abandonWaitLimit
@@ -1273,13 +1520,12 @@ func runNamedPlainRow(t *testing.T, res *namedResolver, probe localProbe, action
 	}
 	var want any
 	switch action {
-	case targetAnswers:
-		at := answeredAt.Load()
-		switch {
-		case at == nil:
-			undetermined(t, "the named target accepted the probe's connection but never finished writing an answer")
-		case at.After(progressBy):
-			undetermined(t, "the named target finished writing its answer %v after the probe started, later than %v", at.Sub(start), bound/2)
+	case targetAnswers, targetAnswersHeld:
+		if finding, reason := answer.await("the named target", target, run, start, progressBy, abandonWaitLimit); finding != answerInTime {
+			undetermined(t, "%s", reason)
+		}
+		if hold != holdNone {
+			answer.requireWaitedFor(t)
 		}
 		want = probe.answered(first.srv.port)
 	case targetCancels:
@@ -1306,7 +1552,8 @@ func runNamedPlainRow(t *testing.T, res *namedResolver, probe localProbe, action
 	}
 	first.srv.requireClientClosed(t, run)
 	target.requireClientClosed(t, run)
-	// Stopping joins the responders, so what they recorded is complete.
+	// Stopping joins the responders, so what they recorded is complete; a target still held is let go first.
+	answer.unhold()
 	first.srv.stop(t)
 	target.stop(t)
 	if diff := gocmp.Diff([]string{probe.path}, first.srv.requestLog()); diff != "" {
@@ -1772,13 +2019,18 @@ func runNonASCIIRedirectRow(t *testing.T, res *namedResolver) {
 // 127.0.0.1:<port2> only. The literal is numeric: the probe reaches the second engine through the mapped literal's
 // IPv4 address without a lookup, so during the probe the row's resolver receives no question and the probe begins no
 // lookup. It reports the second engine's answer, and both engines see their one request and every connection closed
-// by the client. The leaf runs in a row process of its own (runRowProcess).
+// by the client. The engine's answer counts once the engine has published it, which can follow the probe's return:
+// one leaf holds the engine after its answer's write and before it marks the connection sent until the row waits for
+// the answer. Each leaf runs in a row process of its own (runRowProcess).
 func TestProbeRedirectToScopedMappedLiteralStaysNumeric(t *testing.T) {
 	tests := map[string]struct {
 		row string
 	}{
 		"success: LM Studio redirected to a scoped IPv4-mapped literal reads the IPv4 engine's models without a lookup": {
 			row: "scoped-mapped-literal",
+		},
+		"success: LM Studio redirected to a scoped IPv4-mapped literal whose engine publishes its answer only after the probe returned reads its models without a lookup": {
+			row: "scoped-mapped-literal-held-answer",
 		},
 	}
 	for name, tt := range tests {
@@ -1803,8 +2055,9 @@ func freshZone(t *testing.T) string {
 // literal, each carrying the row's zone: the hosts file, still as the resolver read it, must list neither. A
 // probe-period question or a lookup the probe began is a violation in itself, reported at the verdict and again,
 // labelled, after the fixture has accounted for its work. Its stimulus is the target's accept loop serving a control
-// connection before the probe started and the probe reading the redirect within half its budget.
-func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
+// connection before the probe started and the probe reading the redirect within half its budget. The engine is held
+// at hold once its answer's write succeeded, until the row waits for the answer.
+func runScopedMappedLiteralRow(t *testing.T, res *namedResolver, hold answerHold) {
 	t.Helper()
 	zone := freshZone(t)
 	res.admitHosts(t, "127.0.0.1%"+zone, "::ffff:127.0.0.1%"+zone)
@@ -1816,15 +2069,14 @@ func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
 		res.close(t)
 		res.forbidLookups(t, trace, returnedTick(run), "after the fixture accounted for its work")
 	})
-	var targetParsedAt, answeredAt atomic.Pointer[time.Time]
-	answer := answeringPeer(studioLocalProbe.answer(t))
+	var targetParsedAt atomic.Pointer[time.Time]
+	answer := newAnswerEvidence(studioLocalProbe.answer(t), hold, true)
 	target := startPeerServer(t, func(s *peerServer, c *peerConn, path string) {
 		stampOnce(&targetParsedAt)
-		answer(s, c, path)
-		if c.sent.Load() {
-			stampOnce(&answeredAt)
-		}
+		answer.respond(s, c, path)
 	})
+	// Registered right after the target started, so it lets a held target go before the target's own cleanup joins it.
+	t.Cleanup(answer.unhold)
 	control := requireAcceptLoop(t, target)
 	location := "http://" + net.JoinHostPort("::ffff:127.0.0.1%25"+zone, strconv.Itoa(int(target.port))) + "/mapped-target"
 	// The location must parse as the IPv4-mapped form of 127.0.0.1 with the zone, so the row stays on loopback and a
@@ -1842,7 +2094,7 @@ func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
 	start := time.Now()
 	run = startProbe(t, clock, func() any {
 		return studioLocalProbe.run(traced, first.srv.port, configDir, localprov.ProbeOptions{})
-	}, func() { first.srv.stop(t) }, func() { target.stop(t) })
+	}, answer.unhold, func() { first.srv.stop(t) }, func() { target.stop(t) })
 	waitLimit := localprov.DefaultProbeTimeout + abandonWaitLimit
 	returned := awaitReturn(run, waitLimit)
 
@@ -1867,11 +2119,11 @@ func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
 		violation(t, "the IPv4 engine accepted no connection from the probe, though its accept loop had served a control connection and the probe read the redirect within %v", localprov.DefaultProbeTimeout/2)
 		return
 	}
-	switch at := answeredAt.Load(); {
-	case at == nil:
-		undetermined(t, "the IPv4 engine accepted the probe's connection but never finished writing an answer")
-	case at.After(progressBy):
-		undetermined(t, "the IPv4 engine finished writing its answer %v after the probe started, later than %v", at.Sub(start), localprov.DefaultProbeTimeout/2)
+	if finding, reason := answer.await("the IPv4 engine", target, run, start, progressBy, abandonWaitLimit); finding != answerInTime {
+		undetermined(t, "%s", reason)
+	}
+	if hold != holdNone {
+		answer.requireWaitedFor(t)
 	}
 
 	if diff := gocmp.Diff(studioLocalProbe.answered(first.srv.port), run.state); diff != "" {
@@ -1882,6 +2134,8 @@ func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
 	}
 	first.srv.requireClientClosed(t, run)
 	target.requireClientClosed(t, run)
+	// A target still held is let go before stopping joins it.
+	answer.unhold()
 	first.srv.stop(t)
 	target.stop(t)
 	if diff := gocmp.Diff([]string{studioLocalProbe.path}, first.srv.requestLog()); diff != "" {
@@ -1889,6 +2143,218 @@ func runScopedMappedLiteralRow(t *testing.T, res *namedResolver) {
 	}
 	if diff := gocmp.Diff([]string{"/mapped-target"}, target.requestLog()); diff != "" {
 		violation(t, "requests parsed by the IPv4 engine mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestProbeAnswerEvidenceWaitsForPublication probes, through the default transport, a target on 127.0.0.1 that answers
+// with the probe's measured body and is held: before it writes the answer, or once its answer's write succeeded, before
+// it marks the connection sent or after that and before it publishes the time its write completed. Held after the
+// write, the target lets the probe read the whole framed answer and return while it has published nothing, so a single
+// read of the answer's stamp reports an answer never written. The verdict the redirect rows use waits, bounded, for the
+// publication instead, and judges the time the target captured when its write completed, not when the target published
+// it or the verdict saw it: released when the verdict begins to wait, the answer is found in time, also when a progress
+// boundary passed while the target held a write completed before it; written only after a progress boundary that
+// passed while the target held it before the write, it is found late; never published, the verdict waits exactly its
+// configured bound, which the row's own timer ends, and reports the answer missing with the stage the target reached,
+// that bound, the requests the target parsed and the state the probe returned. The target then sees its one request
+// and the client's close. It runs in the shared test process: it replaces no resolver.
+func TestProbeAnswerEvidenceWaitsForPublication(t *testing.T) {
+	// unpublishedLimit is the verdict's bound in the row whose target publishes nothing while the verdict waits.
+	const unpublishedLimit = 200 * time.Millisecond
+	tests := map[string]struct {
+		probe localProbe
+		hold  answerHold
+		// releaseOnWait is whether the verdict's wait releases a target held after its write; a target held before its
+		// write the row releases once it took the progress boundary.
+		releaseOnWait bool
+		// boundaryWhileHeld takes the progress boundary once the target stopped at its hold and lets the clock pass it
+		// before the target can go on; otherwise the boundary is half the probe's default budget after the probe started.
+		boundaryWhileHeld bool
+		// controlledBound replaces the timer that bounds the verdict's wait by one the row fires itself, once it checked
+		// the bound the verdict asked for and while the target still holds its answer.
+		controlledBound bool
+		// limit bounds the verdict's wait.
+		limit time.Duration
+		want  answerFinding
+	}{
+		"success: LM Studio answer held before the connection is marked sent is found in time once the target publishes it": {
+			probe:         studioLocalProbe,
+			hold:          holdBeforeSent,
+			releaseOnWait: true,
+			limit:         abandonWaitLimit,
+			want:          answerInTime,
+		},
+		"success: llama-server answer held after the connection is marked sent and before its stamp is found in time once the target publishes it": {
+			probe:         llamaLocalProbe,
+			hold:          holdBeforeStamp,
+			releaseOnWait: true,
+			limit:         abandonWaitLimit,
+			want:          answerInTime,
+		},
+		"success: LM Studio answer written before a progress boundary that passed while the target held it is found in time though the verdict sees it published after the boundary": {
+			probe:             studioLocalProbe,
+			hold:              holdBeforeStamp,
+			releaseOnWait:     true,
+			boundaryWhileHeld: true,
+			limit:             abandonWaitLimit,
+			want:              answerInTime,
+		},
+		"error: LM Studio answer whose write the target completes only after the progress boundary is found late": {
+			probe:             studioLocalProbe,
+			hold:              holdBeforeWrite,
+			boundaryWhileHeld: true,
+			limit:             abandonWaitLimit,
+			want:              answerLate,
+		},
+		"error: LM Studio answer the target never publishes ends the wait at its configured bound and reports the written stage, the bound, the requests and the probe's state": {
+			probe:           studioLocalProbe,
+			hold:            holdBeforeSent,
+			controlledBound: true,
+			limit:           unpublishedLimit,
+			want:            answerMissing,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			answer := newAnswerEvidence(tt.probe.answer(t), tt.hold, tt.releaseOnWait)
+			// requested carries the bound the verdict asked its timer for, and fire ends the verdict's wait, when the row
+			// controls that bound. fire is unbuffered: only a verdict still waiting on it receives from it.
+			requested := make(chan time.Duration, 1)
+			fire := make(chan time.Time)
+			if tt.controlledBound {
+				answer.startTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+					select {
+					case requested <- d:
+					default:
+					}
+					return fire, func() bool { return true }
+				}
+			}
+			srv := startPeerServer(t, answer.respond)
+			// Registered right after the target started, so it lets a held target go before the target's own cleanup
+			// joins it.
+			t.Cleanup(answer.unhold)
+			configDir := t.TempDir()
+			var clock eventClock
+			start := time.Now()
+			run := startProbe(t, &clock, func() any { return tt.probe.run(t.Context(), srv.port, configDir, localprov.ProbeOptions{}) }, answer.unhold, func() { srv.stop(t) })
+			// The target stops at its hold only once the probe's request reached it and, held after its write, only once
+			// it captured the time the write completed.
+			if !answer.awaitHeld(abandonWaitLimit) {
+				t.Fatalf("fixture failure: the target had not stopped at its hold %v after the probe started; it %s", abandonWaitLimit, answerStage(answer.stage.Load()))
+			}
+			by := start.Add(localprov.DefaultProbeTimeout / 2)
+			if tt.boundaryWhileHeld {
+				// The target goes on only once the clock passed the boundary: a write it holds was captured before the
+				// boundary, a write it has yet to make is captured after it.
+				by = time.Now()
+				if !waitUntil(abandonWaitLimit, func() bool { return time.Now().After(by) }) {
+					t.Fatalf("fixture failure: the clock had not passed the progress boundary %v after it was taken", abandonWaitLimit)
+				}
+			}
+			if tt.hold == holdBeforeWrite {
+				answer.unhold()
+			}
+			if !run.wait(t, localprov.DefaultProbeTimeout+abandonWaitLimit) {
+				return
+			}
+			if diff := gocmp.Diff(tt.probe.answered(srv.port), run.state); diff != "" {
+				t.Fatalf("probe state mismatch (-want +got):\n%s", diff)
+			}
+			if tt.hold != holdBeforeWrite {
+				// The probe read the whole framed answer and returned while the target was held after its write. What a
+				// single read of the stamp sees here: nothing, so it reports the answer as never written.
+				if at := answer.answeredAt.Load(); at != nil {
+					t.Fatalf("fixture failure: the held target had published its answer, written %v after the probe started, before the verdict", at.Sub(start))
+				}
+			}
+
+			var finding answerFinding
+			var reason string
+			verdictDone := make(chan struct{})
+			go func() {
+				defer close(verdictDone)
+				finding, reason = answer.await("the target", srv, run, start, by, tt.limit)
+			}()
+			// joinVerdict lets a target still held go, which ends even a wait without a bound, and joins the verdict.
+			joinVerdict := func() {
+				answer.unhold()
+				join := time.NewTimer(abandonWaitLimit)
+				defer join.Stop()
+				select {
+				case <-verdictDone:
+				case <-join.C:
+					t.Errorf("fixture failure: the verdict had not returned %v after the target was released", abandonWaitLimit)
+				}
+			}
+			if tt.controlledBound {
+				started := time.NewTimer(abandonWaitLimit)
+				defer started.Stop()
+				select {
+				case d := <-requested:
+					if d != tt.limit {
+						t.Errorf("the verdict bounded its wait by %v, want the configured %v", d, tt.limit)
+					}
+				case <-verdictDone:
+					t.Fatalf("the verdict returned the answer %v before it started the bound of its wait: %q", finding, reason)
+				case <-started.C:
+					joinVerdict()
+					t.Fatalf("the verdict had started no bound for its wait %v after it began", abandonWaitLimit)
+				}
+				taken := time.NewTimer(abandonWaitLimit)
+				defer taken.Stop()
+				select {
+				case fire <- time.Now():
+				case <-verdictDone:
+					t.Fatalf("the verdict returned the answer %v before the bound of its wait expired: %q", finding, reason)
+				case <-taken.C:
+					joinVerdict()
+					t.Fatalf("the verdict started the bound of its wait but had not taken its end %v later", abandonWaitLimit)
+				}
+			}
+			watchdog := time.NewTimer(tt.limit + abandonWaitLimit)
+			defer watchdog.Stop()
+			select {
+			case <-verdictDone:
+			case <-watchdog.C:
+				joinVerdict()
+				t.Fatalf("the verdict's wait had not ended %v after its bound of %v; it ended only once the target was released", abandonWaitLimit, tt.limit)
+			}
+			t.Logf("the verdict found the answer %v: %q", finding, reason)
+
+			if finding != tt.want {
+				t.Errorf("the verdict found the answer %v, want %v; its reason: %q", finding, tt.want, reason)
+			}
+			switch tt.want {
+			case answerInTime:
+				answer.requireWaitedFor(t)
+			case answerLate:
+				if want := "the target finished writing its answer "; !strings.HasPrefix(reason, want) {
+					t.Errorf("the verdict's reason %q does not start with %q", reason, want)
+				}
+			case answerMissing:
+				want := fmt.Sprintf("the target accepted the probe's connection but never finished writing an answer: %v after the row began to wait for it, it had written its answer and not yet published it; requests it parsed: %q; the probe returned %+v", tt.limit, []string{tt.probe.path}, tt.probe.answered(srv.port))
+				if diff := gocmp.Diff(want, reason); diff != "" {
+					t.Errorf("the verdict's reason mismatch (-want +got):\n%s", diff)
+				}
+				select {
+				case <-answer.published:
+					t.Error("fixture failure: the target published its answer while it was held")
+				default:
+				}
+			}
+
+			srv.requireClientClosed(t, run)
+			// Stopping joins the responder, so what it recorded is complete; a target still held is let go first.
+			answer.unhold()
+			srv.stop(t)
+			if diff := gocmp.Diff([]string{tt.probe.path}, srv.requestLog()); diff != "" {
+				t.Errorf("requests parsed by the target mismatch (-want +got):\n%s", diff)
+			}
+			if answer.answeredAt.Load() == nil {
+				t.Error("fixture failure: the released target never published the time its write completed")
+			}
+		})
 	}
 }
 

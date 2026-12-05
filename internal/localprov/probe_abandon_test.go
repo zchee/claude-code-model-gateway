@@ -731,11 +731,20 @@ func tricklingPeer(_ *peerServer, c *peerConn, _ string) {
 	}
 }
 
+// writeAnswer writes on c a status 200 answer whose body is body, framed by its Content-Length, and returns the error
+// of the write that failed, or nil when both the head and the body were written.
+func writeAnswer(c *peerConn, body []byte) error {
+	head := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n"
+	if err := c.write([]byte(head)); err != nil {
+		return err
+	}
+	return c.write(body)
+}
+
 // answeringPeer answers every request with status 200 and body.
 func answeringPeer(body []byte) func(*peerServer, *peerConn, string) {
 	return func(_ *peerServer, c *peerConn, _ string) {
-		head := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n"
-		if c.write([]byte(head)) == nil && c.write(body) == nil {
+		if writeAnswer(c, body) == nil {
 			c.sent.Store(true)
 		}
 	}
