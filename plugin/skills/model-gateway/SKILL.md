@@ -1,6 +1,6 @@
 ---
 name: model-gateway
-description: Set up, sign in, route and diagnose the local Model Gateway that puts Codex, Grok and other claude-code-proxy models in the Claude Code model picker. Use for gateway setup, login, model routing, missing models or failures.
+description: Set up, sign in, route and diagnose the local Model Gateway that puts Codex, Grok, Google AI Ultra plan, Vertex AI and other claude-code-proxy models in the Claude Code model picker. Use for gateway setup, login, model routing, missing models or failures.
 ---
 
 # model-gateway
@@ -250,11 +250,29 @@ Keep the two recovery paths apart:
   ```
 
   If `MODEL_GATEWAY_STATE_DIR` is set, the proxy lives in the `bin` directory under that state directory
-  instead; the stable binary and the Claude settings do not move. For `google-ai` (`Google AI Ultra plan`),
-  `google-ai auth status` exits `2` (`config-invalid`) when a stored sign-in was issued to another OAuth client
-  than the one in use or comes from an older proxy version without DPoP binding, or when `googleAi` in
-  `config.json` or `CCP_GOOGLE_AI_CLIENT_ID`, `CCP_GOOGLE_AI_CLIENT_SECRET`, `CCP_GOOGLE_AI_BASE_URL` or
-  `CCP_GOOGLE_AI_USER_AGENT` is invalid; sign in again with `google-ai auth login` or fix those settings.
+  instead; the stable binary and the Claude settings do not move.
+- **Google AI Ultra plan** (`google-ai`) uses the interactive proxy sign-in above. When the proxy has no
+  sign-in of its own and `CCP_CONFIG_DIR` is unset, it reuses an existing `agy` sign-in.
+  `CCP_GOOGLE_AI_CLIENT_ID` and `CCP_GOOGLE_AI_CLIENT_SECRET`, or `googleAi.clientId` and
+  `googleAi.clientSecret` in the proxy's `config.json`, choose the OAuth client the proxy signs in as. To see
+  the sign-in state and the specific cause of a problem, run the proxy's own status command directly (from the
+  state directory's `bin` when `MODEL_GATEWAY_STATE_DIR` is set, as above):
+
+  ```sh
+  "$HOME/.claude/model-gateway/bin/claude-code-proxy" google-ai auth status
+  ```
+
+  It reads the stored sign-in and sends no request to Google. Exit `0` shows that a sign-in for the OAuth
+  client in use is stored, and nothing more: neither it nor the gateway's `ready` state (`authenticated` in
+  `doctor`) proves that Google accepts the sign-in or that the plan serves a model. Exit `1` means no sign-in
+  is stored: run `google-ai auth login`. Exit `2` means the stored sign-in cannot be used (issued to another
+  OAuth client than the one in use, an older DPoP-bound sign-in, or a credential store that cannot be read) or
+  a `googleAi` setting or one of the `CCP_GOOGLE_AI_*` variables (`CCP_GOOGLE_AI_BASE_URL` and
+  `CCP_GOOGLE_AI_USER_AGENT` included) is invalid, and this command prints which. The gateway reports exit `2`
+  as `config-invalid`, and `doctor` prints only a generic `NOT CONFIGURED (...)` reason that points back to
+  this command. Fix the cause with the proxy: sign in again, or correct its configuration or variables. A
+  status that cannot be started, does not answer within 15 seconds or exits with another code is
+  `auth-unknown` (`status unavailable` in `doctor`), not a missing sign-in.
 - **OpenCode Go** has no sign-in: it needs an API key from `CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY` or
   `opencode.apiKey` in the proxy's `config.json`.
 - **Vertex AI** has no proxy sign-in: it needs Google credentials and a Google Cloud project, set in the
@@ -371,29 +389,52 @@ Clearing: this removes the Codex compaction maximum set above:
 
 ## Supported providers
 
-- **Codex**, through the ChatGPT subscription that `login` signs in.
+- **Codex**, through the ChatGPT subscription that `login` signs in. `gpt-6.2-astra-ultrafast` and
+  `gpt-6.2-sol-ultrafast` have no measured row: like their base ids `gpt-6.2-astra` and `gpt-6.2-sol`, they
+  default to the unmeasured `920,000` (`920k`) Codex window.
 - **Grok**, through the gateway's own Grok backend, which uses the Grok CLI's sign-in, and through any Grok rows
   the proxy lists.
 - **Providers the installed proxy lists**, for example Google AI Ultra plan (`google-ai`), Kimi, Cursor, Muse,
   OpenCode Go, Vertex AI, a local llama-server and LM Studio. Muse rows exist only if the installed proxy
   actually lists them.
-- **Google AI Ultra plan** (`google-ai`, labeled `Google AI Ultra plan`): serves five `google-ai/*` rows, each
-  advertised with a `[1m]` picker alias (for example `claude-google-ai/gemini-4-carbon[1m]`) and guarded by the
-  `synthetic-413` compaction sentry. `google-ai/gemini-4-hydrogen`, `google-ai/gemini-4-carbon` and
+- **Google AI Ultra plan** (provider `google-ai`; its rows carry this label in the picker) serves Gemini on the
+  quota of the user's Google AI Ultra subscription; it is not Vertex AI and bills no Google Cloud project. It
+  needs a claude-code-proxy dev build that has the `google-ai` provider. `setup` compares the numeric version
+  (`x.y.z`) that the installed proxy reports with the one of the latest release it stages, and replaces the
+  installed proxy when the two differ or the installed one reports none. If that release lacks the provider,
+  the replacement removes these rows until a dev build with the provider is installed again; a dev build that
+  reports the release's version number is kept. Sign-in is under "Sign-in versus restart".
+  When the proxy lists them, five ids have measured window policies, each advertised with a `[1m]` picker
+  alias (for example `claude-google-ai/gemini-4-carbon[1m]`) and guarded by the `synthetic-413` compaction
+  sentry. `google-ai/gemini-4-hydrogen`, `google-ai/gemini-4-carbon` and
   `google-ai/gemini-pro-orchestrator-carbon` have a `1,048,576` backend window (`1,000,000` advertised);
   `google-ai/gemini-4-neon` and `google-ai/gemini-pro-orchestrator-neon` have a `512,000` backend and advertised
-  window (the picker spelling still carries `[1m]`). Sign in with
-  `"$HOME/.claude/model-gateway/bin/claude-code-proxy" google-ai auth login`; `google-ai auth status` exits `2`
-  (`config-invalid`) when the stored sign-in cannot be used (different OAuth client or older proxy without DPoP)
-  or when `googleAi` / `CCP_GOOGLE_AI_*` settings are invalid.
-- **Gemini 4 `-fast` Priority PayGo and `-ultrafast` tiers**:
-  - `claude-gemini-4-*-fast[1m]` and `claude-vertex/gemini-4-*-fast[1m]` (for `argon`, `carbon`, `hydrogen` and
-    `neon`) keep their base row's `1,048,576` (`1M`) backend window (`1,000,000` advertised) and share
-    `synthetic-413` compaction sentry state with their matching base model within the same spelling (bare
-    `gemini-4-*` shares with `gemini-4-*-fast`; `vertex/gemini-4-*` shares with `vertex/gemini-4-*-fast`). Select
-    the `-fast` model id directly; `service_tier` does not select `-fast`.
-  - `gpt-6.2-astra-ultrafast` and `gpt-6.2-sol-ultrafast` strip `-ultrafast` to unmeasured base ids
-    (`gpt-6.2-astra` and `gpt-6.2-sol`), so they resolve to the unmeasured `920,000` (`920k`) Codex default.
+  window (the picker spelling still carries `[1m]`). The sentry's default trigger is 40,000 tokens below the
+  backend window: when the usage measured on the previous turn exceeds the trigger, the gateway can refuse the
+  next turn so that Claude Code compacts. `CODEX_GATEWAY_COMPACT_TRIGGER` or a ceiling learned from an earlier
+  overflow refusal can set the trigger lower. No `context-window` flag covers these rows.
+  - claude-code-proxy renamed this provider from `google-ai-plan` to `google-ai` in every spelling, with no
+    alias: the model ids, the proxy commands, the `googleAi` section of the proxy's `config.json` and the
+    `CCP_GOOGLE_AI_*` variables. The gateway knows only the new names. A `google-ai-plan/` row that an older
+    proxy build still lists is forwarded like any unknown proxy row: unmeasured, without the `[1m]` alias, the
+    plan label or a sentry.
+  - The Sidequest catalog slug of the Neon orchestrator changed with its id and is now
+    `google-ai-gemini-pro-orch-9b9435`; repoint a configuration that still names the old slug.
+- **Vertex AI Gemini 4 `-fast` names (Priority PayGo)**: for Gemini 4 Argon, Carbon, Hydrogen and Neon the
+  proxy also lists a `-fast` name, bare and with the `vertex/` prefix. When both spellings are listed, the
+  picker shows only the bare one, such as `claude-gemini-4-carbon-fast[1m]`; the prefixed
+  `claude-vertex/gemini-4-carbon-fast[1m]` is not shown but routes when typed. A `-fast` name has no separate
+  window-policy row: it keeps its model's `1,048,576` backend window (`1,000,000` advertised) and shares the
+  compaction sentry and guard state with its base model within the same spelling, so a session can switch
+  between `claude-gemini-4-carbon[1m]` and its `-fast` name. The bare and `vertex/` spellings keep separate
+  state. On every other Gemini id `-fast` is part of the id and this Priority PayGo convention does not apply:
+  the gateway leaves the suffix intact.
+  - The gateway forwards the `-fast` name unchanged; the proxy, not the gateway, asks Vertex AI for Priority
+    PayGo. When Vertex AI has no priority capacity, it serves and bills the request at the standard tier, and
+    neither the proxy nor the gateway tells the user.
+  - Priority PayGo costs more than the standard tier, so do not pick a `-fast` row for routine work. Google
+    documents it for the `global`, `us` and `eu` locations, and a project with Provisioned Throughput uses that
+    first.
 - **Anthropic** models pass through to api.anthropic.com.
 
 Which rows exist depends on what the installed proxy's live `/v1/models` lists and on the gateway's routing
@@ -473,9 +514,14 @@ reboots, and for `ensure` and the readiness gate) until `start`:
   `first_turn` (shrink the first prompt or use a larger-window model), `continuation` (compact and retry),
   `compaction` (the summary request itself is too big) or `UNVERIFIED`; `refused_by` is `gateway_sentry` or
   `upstream`.
-- Upstream Gemini HTTP 400 errors matching
-  `"The input token count (N) exceeds the maximum number of tokens allowed (M)"` are normalized into the same
-  HTTP 413 `request_too_large` token overflow response with `N` as the upstream token count and `M` as the limit.
+- When the proxy answers a Gemini request with an HTTP 400 and the gateway has not yet sent the reply's status
+  line, the gateway checks the error for a context-length overflow; Gemini's
+  `The input token count (N) exceeds the maximum number of tokens allowed (M)` is one of the wordings it
+  recognizes. A match is answered as the same HTTP 413 `request_too_large`; a 400 without a match is not
+  converted to 413. For this wording Gemini's numbers are not used: the limit is the row's configured window
+  (`1,000,000` for `google-ai/gemini-4-carbon`, `512,000` for `google-ai/gemini-4-neon`), and the count is the
+  previous turn's usage for that session and model when the gateway has one, or null (always null with the
+  sentry disabled).
 - An upload above 64 MiB is a different 413: it is refused at once with an empty body, before any model sees it.
 - Codex turn with no output: claude-code-proxy answers a Codex turn that completed with no text, tool
   call, or thinking as a 503 "Codex completed without producing output". The shim answers it as an empty `end_turn`

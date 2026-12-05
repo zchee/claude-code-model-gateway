@@ -94,7 +94,9 @@ func baseID(id string) string {
 	return id
 }
 
-// WindowModelID returns the ID used to share a window between Codex service tiers.
+// WindowModelID returns the ID whose window and compaction state a model shares: a Codex service-tier ID maps to
+// its base model, and the -fast name of gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen or gemini-4-neon,
+// bare or with the vertex/ prefix, maps to that base in the same spelling.
 func (r Resolver) WindowModelID(id string) string { return cmp.Or(baseID(r.BackendID(id)), "default") }
 
 func (r Resolver) providerPolicy(provider, id string) Model {

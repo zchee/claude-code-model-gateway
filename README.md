@@ -74,14 +74,9 @@ When a home has no active legacy Node plugin installation (or has a committed mi
 
 ## Supported Providers and Models
 
-- **Codex**: routed through `claude-code-proxy` using the ChatGPT subscription signed in via `"$HOME/.claude/model-gateway/bin/model-gateway" login`. Unmeasured `-ultrafast` rows such as `gpt-6.2-astra-ultrafast` and `gpt-6.2-sol-ultrafast` resolve to the unmeasured `920,000` (`920k`) Codex default.
-- **Google AI Ultra plan (`google-ai`)**: sign in via `"$HOME/.claude/model-gateway/bin/claude-code-proxy" google-ai auth login`. Serves five `google-ai/*` models (each advertised with a `[1m]` picker alias such as `claude-google-ai/gemini-4-carbon[1m]` and guarded by `synthetic-413`):
-  - `google-ai/gemini-4-hydrogen` (`1,048,576` backend / `1,000,000` advertised)
-  - `google-ai/gemini-4-carbon` (`1,048,576` backend / `1,000,000` advertised)
-  - `google-ai/gemini-pro-orchestrator-carbon` (`1,048,576` backend / `1,000,000` advertised)
-  - `google-ai/gemini-4-neon` (`512,000` backend / `512,000` advertised)
-  - `google-ai/gemini-pro-orchestrator-neon` (`512,000` backend / `512,000` advertised)
-- **Vertex AI (`vertex`) and Gemini 4 `-fast` Priority PayGo**: uses Google Application Default Credentials and project configuration (`vertex.project` or `CCP_VERTEX_PROJECT` / `GOOGLE_CLOUD_PROJECT`). Priority PayGo rows (`claude-gemini-4-argon-fast[1m]`, `claude-gemini-4-carbon-fast[1m]`, `claude-gemini-4-hydrogen-fast[1m]`, `claude-gemini-4-neon-fast[1m]` and their `claude-vertex/gemini-4-*-fast[1m]` spellings) keep the base `1,048,576` (`1M`) window (`1,000,000` advertised) and share `synthetic-413` compaction sentry state with their matching base model.
+- **Codex**: routed through `claude-code-proxy` using the ChatGPT subscription signed in via `"$HOME/.claude/model-gateway/bin/model-gateway" login`; tier ids and their windows are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
+- **Google AI Ultra plan (`google-ai`)**: needs a `claude-code-proxy` dev build that has the `google-ai` provider; see [its builds, setup and rows](plugin/skills/model-gateway/SKILL.md#supported-providers) and [its sign-in and status](plugin/skills/model-gateway/SKILL.md#sign-in-versus-restart). Running `setup` again can replace that dev build with a release that lacks the provider, which removes these models.
+- **Vertex AI (`vertex`)**: uses Google Application Default Credentials and project configuration (`vertex.project` or `CCP_VERTEX_PROJECT` / `GOOGLE_CLOUD_PROJECT`); the Gemini 4 `-fast` Priority PayGo names are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
 - **Grok (`grok`)**: native Grok message translation and proxy-advertised Grok rows.
 - **Other proxy providers**: Kimi (`kimi`), Cursor (`cursor`), Muse (`muse`), OpenCode Go (`opencode`), local `llama-server` (`local`), and LM Studio (`lmstudio`).
 - **Anthropic**: byte-preserving passthrough to `api.anthropic.com`.
