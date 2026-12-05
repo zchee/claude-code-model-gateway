@@ -20,9 +20,13 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -111,7 +115,12 @@ func TestNoLeaseAfterStopInhibition(t *testing.T) {
 // it requires the supervisor's own reservation of the configured worker port to be in place while no worker has
 // started. The reservation is seen as a connection that the port accepts. Before the supervisor started, a connection
 // to the port must have been refused with ECONNREFUSED; any other outcome of that connect, a success, a reset, a
-// timeout or another error, does not show that nobody listens, and the case fails as undecided. A worker starts only inside the fence, and the case relies on the launch reserving the worker's
+// timeout or another error, does not show that nobody listens. fenceWorkerPort then passes that candidate over and
+// takes another, a bounded number of times, before the supervisor starts; when no candidate was refused the case fails
+// as undecided and names every port it tried. Two rows stage this with listeners the test owns. In one the first
+// candidate is held and the second is a number the fixture confirmed vacant itself, so the fixture must pass over the
+// first, dial the second, log both, and run the stop case unchanged on the second. In the other every candidate is
+// held. A worker starts only inside the fence, and the case relies on the launch reserving the worker's
 // listener before it waits for the fence; a launch whose reservation listens while no worker has started has then
 // reached its fence wait or is about to. A launch that reserves only inside the fence never shows its reservation here,
 // and the case fails as not staged. The Launching hook alone cannot show the wait, since it runs before anything is
@@ -127,15 +136,82 @@ func TestStopInterruptsContestedStartFence(t *testing.T) {
 		contested bool
 		// deadline waits for the report deadline instead of stopping the supervisor.
 		deadline bool
+		// held is how many of the first candidate worker ports are held by a listener this test owns before the
+		// pre-check dials them. With fenceWorkerPortAttempts or more, no candidate is free and the case must end as
+		// undecided before the supervisor starts.
+		held int
 	}{
-		"error: a stop while the launch waits for a contested start fence ends the supervisor within the bound": {contested: true},
-		"error: the report deadline while the launch waits for a contested start fence ends the supervisor":     {contested: true, deadline: true},
-		"success: with the start fence free the launch starts its worker":                                       {},
+		"error: a stop while the launch waits for a contested start fence ends the supervisor within the bound":                                            {contested: true},
+		"error: the report deadline while the launch waits for a contested start fence ends the supervisor":                                                {contested: true, deadline: true},
+		"success: with the start fence free the launch starts its worker":                                                                                  {},
+		"error: with the first candidate worker port held, a stop while the launch waits for a contested start fence ends the supervisor within the bound": {contested: true, held: 1},
+		"error: with every candidate worker port held, the case ends undecided before the supervisor starts and names each port tried":                     {contested: true, held: fenceWorkerPortAttempts},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			workerPort := configuredPort(t)
+			// drawn lists every candidate worker port in the order fenceWorkerPort drew it. The first tc.held are
+			// loopback listeners this test owns, taken from port zero so that they spend no number of the block. In a
+			// row with held candidates the next one is staged: a configuredPort number the fixture confirmed vacant
+			// with fenceVacantPort, and nothing after it is drawn, so the row never depends on what configuredPort
+			// would hand out next. The other rows draw from configuredPort. A draw beyond the fixture's bound fails the
+			// case at once.
+			var drawn []int
+			next := func(t *testing.T) int {
+				t.Helper()
+				if len(drawn) == fenceWorkerPortAttempts {
+					t.Fatalf("the fixture drew candidate worker port %d after its bound of %d: %v", len(drawn)+1, fenceWorkerPortAttempts, drawn)
+				}
+				var port int
+				switch {
+				case len(drawn) < tc.held:
+					port = mustBindForeign(t, 0, false).port
+				case tc.held == 0:
+					port = configuredPort(t)
+				case len(drawn) == tc.held:
+					port = fenceVacantPort(t)
+				default:
+					t.Fatalf("test infrastructure: the staged worker port %d, confirmed vacant, was not refused a connection before the supervisor started: %v; undecided; not a product failure", drawn[tc.held], drawn)
+				}
+				drawn = append(drawn, port)
+				return port
+			}
+			// The rows with held candidates record every connection and every log line of the selection and pass both
+			// through to the real dial and the test's own log; the others use those directly.
+			rec := &fenceRecorder{t: t}
+			dial, logf := fenceDial, t.Logf
+			if tc.held > 0 {
+				dial, logf = rec.dial, rec.logf
+			}
+			var workerPort int
+			var attempts []fenceCandidate
+			if tc.contested {
+				port, tried, err := fenceWorkerPort(t, next, dial, logf)
+				attempts = tried
+				if tc.held >= fenceWorkerPortAttempts {
+					requireFenceCandidatesExhausted(t, drawn, attempts, rec, err)
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				workerPort = port
+			} else {
+				workerPort = configuredPort(t)
+			}
+			if tc.held > 0 {
+				// The fixture passed over every held candidate and took the staged one, on which the real dial was
+				// refused: exactly one draw after the held ones, each dialled once and logged once, in order.
+				if len(drawn) != tc.held+1 || workerPort != drawn[tc.held] {
+					t.Fatalf("the fixture chose worker port %d from the candidates %v; want the staged one drawn after the %d held", workerPort, drawn, tc.held)
+				}
+				want := make([]fenceCandidate, 0, len(drawn))
+				for _, p := range drawn[:tc.held] {
+					want = append(want, fenceCandidate{Port: p, Dial: fenceDialAccepted})
+				}
+				want = append(want, fenceCandidate{Port: workerPort, Dial: fenceDialRefused})
+				requireFenceRecords(t, want, attempts, rec)
+			}
 			var starts atomic.Int32
 			launching := make(chan struct{})
 			signal := sync.OnceFunc(func() { close(launching) })
@@ -153,19 +229,10 @@ func TestStopInterruptsContestedStartFence(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = release() })
 			}
+			// For a contested case the refused connection in fenceWorkerPort was the last action on the worker port
+			// before Run starts; startOwnedShim first listens on its own Unix control socket, which does not touch that
+			// port. A listener found on the worker port later can only be one that came after the refusal.
 			worker := net.JoinHostPort("127.0.0.1", strconv.Itoa(workerPort))
-			if tc.contested {
-				// A listener found on the port later can then only be one that came after this point. Only a refusal shows that
-				// nobody listens: a reset can follow a completed handshake, and a timeout shows nothing.
-				conn, err := fenceDial(t, worker)
-				switch {
-				case err == nil:
-					_ = conn.Close()
-					t.Fatalf("test infrastructure: the configured worker port %d accepts connections before the supervisor started; undecided; not a product failure", workerPort)
-				case !errors.Is(err, syscall.ECONNREFUSED):
-					t.Fatalf("test infrastructure: a connection to the configured worker port %d before the supervisor started ended with %v, not a refusal, so it does not show that nobody listens; undecided; not a product failure", workerPort, err)
-				}
-			}
 			s := startOwnedShim(t, map[string]string{"CODEX_GATEWAY_WORKER_PORT": strconv.Itoa(workerPort)}, withHooks(serveshim.Hooks{
 				Launching: signal,
 				Starting:  func() { starts.Add(1) },
@@ -222,6 +289,261 @@ func fenceDial(t *testing.T, address string) (net.Conn, error) {
 	t.Helper()
 	dialer := net.Dialer{Timeout: time.Second}
 	return dialer.DialContext(t.Context(), "tcp4", address)
+}
+
+// fenceWorkerPortAttempts bounds how many candidate worker ports fenceWorkerPort tries before the case ends as
+// undecided. A candidate is passed over only before the supervisor starts, so the bound never repeats the case's
+// stimulus or its assertions.
+const fenceWorkerPortAttempts = 4
+
+// The outcomes fenceWorkerPort records for a connection to a candidate worker port. Any other outcome is recorded as
+// the error itself.
+const (
+	fenceDialRefused  = "refused"
+	fenceDialAccepted = "accepted"
+)
+
+// fenceCandidate is one candidate worker port and what a connection to it showed before the supervisor started.
+type fenceCandidate struct {
+	Port int
+	Dial string
+}
+
+// fenceWorkerPort draws candidate worker ports from next, at most fenceWorkerPortAttempts of them, connects to each
+// through dial (fenceDial, or a recorder around it), and returns the first on which the connection to 127.0.0.1 was
+// refused with ECONNREFUSED, with every attempt in order; each attempt is also written to logf, the test's own log
+// unless a row records it. Only a refusal shows that nobody listens: a reset can follow a completed handshake, and a
+// timeout shows nothing. Each new candidate is dialled itself; none is used without its own refusal. The refusal is
+// the last thing this does on the worker port, so the caller starts the supervisor next.
+//
+// configuredPort locks its number against cooperating test processes and listens on it once to see that it is free,
+// which leaves three ways for a candidate to accept connections before the supervisor started. A child that another
+// test of this binary forks while that probe listener is open holds a copy of it until the child's exec, and the copy
+// keeps accepting after the probe closed its own; Darwin forks with fork and the parent goes on at once, Linux forks
+// with CLONE_VFORK, which narrows that window without closing it. On Darwin a bind of 127.0.0.1 also succeeds beside
+// another program's wildcard listener on the same port, which then accepts loopback connections; on Linux that bind
+// fails and the number is passed over. And a program can bind the number after the probe.
+//
+// When no candidate was refused it returns an error that ends the case as undecided, naming each port tried and what
+// its connection showed. It stops early, with an error, when the test's context ends.
+func fenceWorkerPort(t *testing.T, next func(*testing.T) int, dial func(*testing.T, string) (net.Conn, error), logf func(format string, args ...any)) (int, []fenceCandidate, error) {
+	t.Helper()
+	var attempts []fenceCandidate
+	for i := range fenceWorkerPortAttempts {
+		port := next(t)
+		conn, err := dial(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		outcome := fenceOutcome(conn, err)
+		attempts = append(attempts, fenceCandidate{Port: port, Dial: outcome})
+		logf("candidate worker port %d (%d of %d) before the supervisor started: connection %s", port, i+1, fenceWorkerPortAttempts, outcome)
+		if outcome == fenceDialRefused {
+			return port, attempts, nil
+		}
+		if err := t.Context().Err(); err != nil {
+			return 0, attempts, fmt.Errorf("test infrastructure: the test ended while it looked for a free worker port: %w; tried %s; undecided; not a product failure", err, fenceTried(attempts))
+		}
+	}
+	return 0, attempts, fmt.Errorf("test infrastructure: no candidate for the configured worker port was refused a connection before the supervisor started, so none shows that nobody listens; tried %s; undecided; not a product failure", fenceTried(attempts))
+}
+
+// fenceOutcome closes conn, if the connection was accepted, and names what the connection showed: fenceDialAccepted,
+// fenceDialRefused for ECONNREFUSED, or the error itself.
+func fenceOutcome(conn net.Conn, err error) string {
+	switch {
+	case err == nil:
+		_ = conn.Close()
+		return fenceDialAccepted
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fenceDialRefused
+	default:
+		return err.Error()
+	}
+}
+
+// fenceVacantAttempts bounds how many configuredPort numbers fenceVacantPort tries before the case fails as test
+// infrastructure.
+const fenceVacantAttempts = 8
+
+// fenceVacantPort returns a configuredPort number that the fixture confirmed nobody holds, for the rows that stage the
+// selection. configuredPort locks the number against cooperating test processes; fenceConfirmVacant then shows that
+// no socket of any program holds it, including a copy of configuredPort's own probe listener in a child that has not
+// reached its exec yet, and a wildcard listener that configuredPort's bind cannot see on Darwin. A number held that way
+// is passed over and logged. Neither step leaves a socket open, so the supervisor can bind the number.
+func fenceVacantPort(t *testing.T) int {
+	t.Helper()
+	var held []int
+	for range fenceVacantAttempts {
+		port := configuredPort(t)
+		err := fenceConfirmVacant(port)
+		if err == nil {
+			return port
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("test infrastructure: confirm that port %d is vacant: %v", port, err)
+		}
+		t.Logf("staged worker port %d is held by another socket; passed over", port)
+		held = append(held, port)
+	}
+	t.Fatalf("test infrastructure: every staged worker port %v was held by another socket; undecided; not a product failure", held)
+	return 0
+}
+
+// fenceConfirmVacant binds a TCP socket that never listens to 127.0.0.1:port, without SO_REUSEADDR, and closes it. The
+// bind fails with EADDRINUSE beside a conflicting IPv4 TCP socket bound to that endpoint, on 127.0.0.1 or the IPv4
+// wildcard address, listening or not, including a dual-stack listener that occupies it; it shows nothing about other
+// sockets. The socket is opened and closed while syscall.ForkLock is held for reading, which keeps out of that span
+// every fork of this process that Go coordinates through syscall.ForkLock, so no child forked that way can hold a copy
+// of it when the supervisor binds the port. Only raw system calls run inside the span: net takes the same lock for
+// reading on Darwin, and a reader that nests while a fork waits for the lock would deadlock.
+func fenceConfirmVacant(port int) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return os.NewSyscallError("socket", err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		return os.NewSyscallError("bind", err)
+	}
+	return nil
+}
+
+// fenceRecorder keeps, in order, every connection fenceWorkerPort made and every line it logged, and passes both
+// through: each dial goes to fenceDial and each line to the test's own log. Its records come from the real dial's
+// result and from the emitted line, not from what fenceWorkerPort returns.
+type fenceRecorder struct {
+	t      *testing.T
+	dialed []fenceCandidate
+	lines  []string
+}
+
+// dial checks that address is 127.0.0.1 with a decimal port from 1 to 65535, then connects through fenceDial and
+// records the port and what the connection showed. Another loopback address is not the fixture's endpoint and fails
+// the test before any connection.
+func (r *fenceRecorder) dial(t *testing.T, address string) (net.Conn, error) {
+	t.Helper()
+	host, port, splitErr := net.SplitHostPort(address)
+	n, atoiErr := strconv.Atoi(port)
+	if splitErr != nil || host != "127.0.0.1" || atoiErr != nil || strconv.Itoa(n) != port || n < 1 || n > 65535 {
+		t.Fatalf("the fixture would dial %q; want 127.0.0.1 with a decimal port from 1 to 65535", address)
+	}
+	conn, err := fenceDial(t, address)
+	outcome := fenceDialAccepted
+	if err != nil {
+		outcome = fenceDialRefused
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			outcome = err.Error()
+		}
+	}
+	r.dialed = append(r.dialed, fenceCandidate{Port: n, Dial: outcome})
+	return conn, err
+}
+
+// logf records the line and writes it to the test's log.
+func (r *fenceRecorder) logf(format string, args ...any) {
+	r.t.Helper()
+	line := fmt.Sprintf(format, args...)
+	r.lines = append(r.lines, line)
+	r.t.Log(line)
+}
+
+// fenceLogLine is the form of one line fenceWorkerPort logs for a candidate.
+var fenceLogLine = regexp.MustCompile(`^candidate worker port ([0-9]+) \([0-9]+ of [0-9]+\) before the supervisor started: connection (.+)$`)
+
+// logged returns the port and outcome each logged line names, in order, and fails the test on a line of another form.
+func (r *fenceRecorder) logged(t *testing.T) []fenceCandidate {
+	t.Helper()
+	got := make([]fenceCandidate, 0, len(r.lines))
+	for _, line := range r.lines {
+		m := fenceLogLine.FindStringSubmatch(line)
+		if m == nil {
+			t.Fatalf("the fixture logged %q, which names no candidate and outcome", line)
+		}
+		port, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("the fixture logged %q: %v", line, err)
+		}
+		got = append(got, fenceCandidate{Port: port, Dial: m[2]})
+	}
+	return got
+}
+
+// requireFenceRecords checks that the candidates fenceWorkerPort returned, the connections it really made and the lines
+// it logged each name the wanted ports and outcomes, in order.
+func requireFenceRecords(t *testing.T, want, attempts []fenceCandidate, rec *fenceRecorder) {
+	t.Helper()
+	if diff := gocmp.Diff(want, attempts); diff != "" {
+		t.Errorf("candidate worker ports the fixture returned as tried (-want +got):\n%s", diff)
+	}
+	if diff := gocmp.Diff(want, rec.dialed); diff != "" {
+		t.Errorf("connections the fixture made to candidate worker ports (-want +got):\n%s", diff)
+	}
+	if diff := gocmp.Diff(want, rec.logged(t)); diff != "" {
+		t.Errorf("candidate worker ports the fixture logged (-want +got):\n%s", diff)
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+// fenceTried names each attempted port with what its connection showed, in order.
+func fenceTried(attempts []fenceCandidate) string {
+	parts := make([]string, 0, len(attempts))
+	for _, a := range attempts {
+		parts = append(parts, fmt.Sprintf("port %d: %s", a.Port, a.Dial))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// requireFenceCandidatesExhausted checks the case whose every candidate worker port is held by a listener the test
+// owns: the fixture drew exactly fenceWorkerPortAttempts distinct candidates, dialled and logged each once with the
+// connection accepted, and returned an error that ends the case as test infrastructure, undecided. The error's list of
+// attempted ports is parsed into complete port and outcome records and must equal those candidates exactly: the same
+// count, ports, outcomes and order. The error's other wording is not pinned.
+func requireFenceCandidatesExhausted(t *testing.T, drawn []int, attempts []fenceCandidate, rec *fenceRecorder, err error) {
+	t.Helper()
+	if len(drawn) != fenceWorkerPortAttempts {
+		t.Fatalf("the fixture drew %d candidate worker ports %v; want exactly its bound of %d", len(drawn), drawn, fenceWorkerPortAttempts)
+	}
+	seen := map[int]bool{}
+	want := make([]fenceCandidate, 0, len(drawn))
+	for _, p := range drawn {
+		if seen[p] {
+			t.Fatalf("the fixture drew candidate worker port %d twice: %v", p, drawn)
+		}
+		seen[p] = true
+		want = append(want, fenceCandidate{Port: p, Dial: "accepted"})
+	}
+	if err == nil {
+		t.Fatalf("the fixture returned a worker port with every candidate held; want the undecided error naming %v", drawn)
+	}
+	requireFenceRecords(t, want, attempts, rec)
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "test infrastructure: ") || !strings.HasSuffix(msg, "; undecided; not a product failure") {
+		t.Errorf("the fixture's error with every candidate held is %q; want it classed as test infrastructure, undecided, not a product failure", msg)
+	}
+	// The list of attempted ports starts after "; tried " and ends before "; undecided; not a product failure". Its
+	// records are separated by ", ", and each is "port <decimal>: <outcome>", where the first ": " ends the port.
+	_, list, ok := strings.Cut(msg, "; tried ")
+	if ok {
+		list, _, ok = strings.Cut(list, "; undecided; not a product failure")
+	}
+	if !ok {
+		t.Fatalf("the fixture's error %q has no list of attempted ports between %q and %q", msg, "; tried ", "; undecided; not a product failure")
+	}
+	var named []fenceCandidate
+	for record := range strings.SplitSeq(list, ", ") {
+		rest, ok := strings.CutPrefix(record, "port ")
+		portText, outcome, found := strings.Cut(rest, ": ")
+		port, atoiErr := strconv.Atoi(portText)
+		if !ok || !found || atoiErr != nil || port < 0 || strconv.Itoa(port) != portText {
+			t.Fatalf("the fixture's error %q lists %q, which is not %q", msg, record, "port <decimal>: <outcome>")
+		}
+		named = append(named, fenceCandidate{Port: port, Dial: outcome})
+	}
+	if diff := gocmp.Diff(want, named); diff != "" {
+		t.Errorf("attempted ports and outcomes the fixture's error %q names (-want +got):\n%s", msg, diff)
+	}
 }
 
 // awaitFenceReservation returns once worker, the configured worker port, accepts a connection while the supervisor runs

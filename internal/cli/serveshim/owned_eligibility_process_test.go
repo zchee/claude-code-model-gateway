@@ -511,6 +511,21 @@ func startOwnedShim(t *testing.T, env map[string]string, wrap func(context.Conte
 		p(state)
 	}
 
+	// Every step that can fail the test comes before the control listener is opened, so that the listener and its
+	// accept loop exist only once the cleanup that closes and joins them is certain to be registered.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(exe, '\'') {
+		t.Fatalf("test executable path %q cannot be quoted for the launcher script", exe)
+	}
+	launcher := filepath.Join(home, "worker-launcher")
+	script := "#!/bin/sh\n" + verFirstTScriptGuard + "exec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
+	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	// sun_path is short; the test's temporary directory can exceed it.
 	sockDir, err := os.MkdirTemp("", "mg-own-")
 	if err != nil {
@@ -574,19 +589,6 @@ func startOwnedShim(t *testing.T, env map[string]string, wrap func(context.Conte
 			}
 		}
 	})
-
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.ContainsRune(exe, '\'') {
-		t.Fatalf("test executable path %q cannot be quoted for the launcher script", exe)
-	}
-	launcher := filepath.Join(home, "worker-launcher")
-	script := "#!/bin/sh\n" + verFirstTScriptGuard + "exec '" + exe + "' -test.run='^TestEndpointEligibility$'\n"
-	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
 
 	overrides := map[string]string{"MODEL_GATEWAY_STATE_DIR": state}
 	maps.Copy(overrides, env)
