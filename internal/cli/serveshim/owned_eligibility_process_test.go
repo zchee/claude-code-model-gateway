@@ -1119,103 +1119,58 @@ func ownedReusePort(_, _ string, c syscall.RawConn) error {
 	return optErr
 }
 
-// configuredPortFirst and configuredPortLast bound the block of loopback port numbers that configuredPort hands out.
-// The block lies below every ephemeral range in use (Linux 32768-60999, macOS 49152-65535 by default), so the system
-// never gives one of its numbers to a socket that binds port zero or connects without binding, and it avoids the
-// gateway's own 18764 and 18765.
-const (
-	configuredPortFirst = 21000
-	configuredPortLast  = 22999
-)
-
-// configuredPorts is the state of configuredPort in this process: the next candidate, as an offset into the block, and
-// how many candidates were tried. Every candidate is tried once per process, so no number is handed out twice.
-var configuredPorts struct {
-	mu      sync.Mutex
-	started bool
-	next    int
-	tried   int
-}
-
 // configuredPort returns a loopback port number for CODEX_GATEWAY_WORKER_PORT, owned by the calling test until it
-// ends. The supervisor binds the number itself, exclusively, so the number is free when this returns and stays
-// unbound until the supervisor's reservation, and again between one generation's end and its replacement's
-// reservation. A number from the ephemeral range could be given in such a gap to a connection or a port-zero listener
-// of a test running in parallel, and the supervisor's correct EADDRINUSE would then fail the case. So the number
-// comes from a block outside the system's ephemeral range, which is read and checked first, and the calling test
-// holds an exclusive lock file for it in the temporary directory. A candidate locked by another process, or already
-// bound by any program when it is probed, is passed over before it is handed out; nothing is retried after that.
-//
-// The guard covers cooperating test processes that share the temporary directory, as every test process of a venue
-// run does: none of them is handed a number another one holds. It does not cover a service that binds the number
-// after the probe, nor a second job on the host with another temporary directory: either can still make the
-// supervisor's correct bind fail, and that failure stays loud, as the case fails rather than passing. A supervisor that
-// does not bind the configured port exclusively is still refused by the occupied-port cases, which bind their foreign
+// ends. The supervisor binds the number itself, exclusively, so the test leaves it unbound until the supervisor's
+// reservation, and again between one generation's end and its replacement's reservation. The number comes from
+// gatewaytest.ReservePort, which every package's process tests share: a block outside the system's ephemeral range, a
+// lock file per number in the temporary directory, and a probe that neither listens nor survives into a child. That
+// keeps every cooperating test process off the number while this test owns it, and shows that no conflicting TCP
+// socket held 127.0.0.1 and the number at the probe. It cannot keep a program that does not use the lock files from
+// binding the number afterwards; the supervisor's bind then fails, and the case fails loudly. A supervisor that does
+// not bind the configured port exclusively is still refused by the occupied-port cases, which bind their foreign
 // listener first and keep it.
-//
-// The lock files are kept on purpose. A lock is released by closing its file; the file is never removed, since a
-// path unlinked while another process holds or is about to lock its inode would let a third process lock a new file
-// of the same name, and two tests would then hold the same number.
 func configuredPort(t *testing.T) int {
 	t.Helper()
-	const size = configuredPortLast - configuredPortFirst + 1
-	configuredPorts.mu.Lock()
-	defer configuredPorts.mu.Unlock()
-	if !configuredPorts.started {
-		checkConfiguredPortBlock(t)
-		var seed [2]byte
-		if _, err := rand.Read(seed[:]); err != nil {
-			t.Fatal(err)
-		}
-		// Test processes start at different candidates, so that they seldom contend for the same lock files.
-		configuredPorts.next = (int(seed[0])<<8 | int(seed[1])) % size
-		configuredPorts.started = true
-	}
-	for configuredPorts.tried < size {
-		port := configuredPortFirst + configuredPorts.next
-		configuredPorts.next = (configuredPorts.next + 1) % size
-		configuredPorts.tried++
-		lock, err := os.OpenFile(filepath.Join(os.TempDir(), "model-gateway-test-port-"+strconv.Itoa(port)+".lock"), os.O_RDWR|os.O_CREATE, 0o600)
-		if err != nil {
-			t.Fatalf("test infrastructure: open the lock file of port %d: %v", port, err)
-		}
-		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			_ = lock.Close()
-			if errors.Is(err, unix.EWOULDBLOCK) {
-				continue
-			}
-			t.Fatalf("test infrastructure: lock port %d: %v", port, err)
-		}
-		f, err := bindForeign(t, port, false)
-		if err != nil {
-			_ = lock.Close()
-			if errors.Is(err, syscall.EADDRINUSE) {
-				continue
-			}
-			t.Fatalf("test infrastructure: probe port %d: %v", port, err)
-		}
-		f.stop()
-		// Closing the file releases the lock. Registered before the cleanup of a supervisor the test starts afterwards,
-		// so it runs after that one: the number stays this test's until its supervisor and every listener on it are
-		// gone.
-		t.Cleanup(func() { _ = lock.Close() })
-		return port
-	}
-	t.Fatalf("test infrastructure: every port from %d to %d is locked by another test or bound", configuredPortFirst, configuredPortLast)
-	return 0
+	return gatewaytest.ReservePort(t, os.TempDir())
 }
 
-// checkConfiguredPortBlock fails the test when the system's ephemeral port range overlaps the block configuredPort
-// hands out, or when that range cannot be read: the system could then give one of the block's numbers to another
-// socket while a test owns it.
-func checkConfiguredPortBlock(t *testing.T) {
-	t.Helper()
-	low, high, err := ephemeralPortRange()
-	if err != nil {
-		t.Fatalf("test infrastructure: read the ephemeral port range: %v", err)
+// TestConfiguredPortReserves checks that the supervisor rows take their worker ports from the arbiter that every
+// package's process tests share: each is a distinct number of the shared block whose lock file, under the shared name
+// in the temporary directory, the calling test holds.
+func TestConfiguredPortReserves(t *testing.T) {
+	tests := map[string]struct {
+		calls int
+	}{
+		"success: each configured port is a distinct number of the shared block whose shared lock file this test holds": {
+			calls: 2,
+		},
 	}
-	if low <= configuredPortLast && configuredPortFirst <= high {
-		t.Fatalf("test infrastructure: the ephemeral port range %d-%d overlaps the test's own ports %d-%d", low, high, configuredPortFirst, configuredPortLast)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			type taken struct {
+				InBlock bool
+				Repeat  bool
+				Lock    string
+			}
+			seen := make(map[int]bool)
+			var got, want []taken
+			for range tc.calls {
+				port := configuredPort(t)
+				lock := "free"
+				if held, err := gatewaytest.PortLockHeld(os.TempDir(), port); err != nil {
+					lock = err.Error()
+				} else if held {
+					lock = "held"
+				}
+				got = append(got, taken{InBlock: gatewaytest.PortBlockFirst <= port && port <= gatewaytest.PortBlockLast, Repeat: seen[port], Lock: lock})
+				seen[port] = true
+				want = append(want, taken{InBlock: true, Lock: "held"})
+				t.Logf("configured port %d", port)
+			}
+			if diff := gocmp.Diff(want, got); diff != "" {
+				t.Errorf("configured ports mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

@@ -363,11 +363,14 @@ func fenceOutcome(conn net.Conn, err error) string {
 // infrastructure.
 const fenceVacantAttempts = 8
 
-// fenceVacantPort returns a configuredPort number that the fixture confirmed nobody holds, for the rows that stage the
-// selection. configuredPort locks the number against cooperating test processes; fenceConfirmVacant then shows that
-// no socket of any program holds it, including a copy of configuredPort's own probe listener in a child that has not
-// reached its exec yet, and a wildcard listener that configuredPort's bind cannot see on Darwin. A number held that way
-// is passed over and logged. Neither step leaves a socket open, so the supervisor can bind the number.
+// fenceVacantPort returns a configuredPort number at which no conflicting TCP socket held 127.0.0.1:port when the
+// fixture last probed it, for the rows that stage the selection. configuredPort locks the number against cooperating
+// test processes and probes it; fenceConfirmVacant probes it once more, with the same exclusive bind on a socket that
+// never listens, right before the row uses it. A number whose endpoint was held at that probe is passed over and
+// logged. The probe shows only that no conflicting TCP socket held 127.0.0.1:port at that instant; a socket of another
+// protocol or on another address may share the number. A program that binds the endpoint afterwards still makes the
+// case fail loudly, as an undecided case or as the supervisor's failed bind, never as a pass. Neither step leaves a
+// socket open, so the supervisor can bind the number.
 func fenceVacantPort(t *testing.T) int {
 	t.Helper()
 	var held []int

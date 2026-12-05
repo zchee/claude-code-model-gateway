@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -259,16 +258,54 @@ func setupMatTCountedSignal(counter *atomic.Int32) func(context.Context, procinf
 	}
 }
 
+// setupMatTFreePort returns a loopback port number that the calling test owns until it ends, for a port that the row
+// binds later or hands to a fixture or a product process that binds it. A number the system handed to a port-zero
+// listener that was then closed could be given in the gap to another test's socket; gatewaytest.ReservePort instead
+// hands out a number outside the ephemeral range that this test holds a lock file for, shared with every other
+// package's process tests. A port that a row needs occupied is bound by its decoy first and kept, not taken from here.
 func setupMatTFreePort(t *testing.T) uint16 {
 	t.Helper()
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("allocate free port: %v", err)
+	return uint16(gatewaytest.ReservePort(t, os.TempDir()))
+}
+
+// TestSetupMatTFreePortReserves checks that the matrix takes its ports from the arbiter that every package's process
+// tests share: each is a distinct number of the shared block whose lock file, under the shared name in the temporary
+// directory, the calling test holds.
+func TestSetupMatTFreePortReserves(t *testing.T) {
+	tests := map[string]struct {
+		calls int
+	}{
+		"success: each port the matrix takes is a distinct number of the shared block whose shared lock file this test holds": {
+			calls: 2,
+		},
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return uint16(port)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			type taken struct {
+				InBlock bool
+				Repeat  bool
+				Lock    string
+			}
+			seen := make(map[uint16]bool)
+			var got, want []taken
+			for range tc.calls {
+				port := setupMatTFreePort(t)
+				lock := "free"
+				if held, err := gatewaytest.PortLockHeld(os.TempDir(), int(port)); err != nil {
+					lock = err.Error()
+				} else if held {
+					lock = "held"
+				}
+				got = append(got, taken{InBlock: gatewaytest.PortBlockFirst <= int(port) && int(port) <= gatewaytest.PortBlockLast, Repeat: seen[port], Lock: lock})
+				seen[port] = true
+				want = append(want, taken{InBlock: true, Lock: "held"})
+				t.Logf("matrix port %d", port)
+			}
+			if diff := gocmp.Diff(want, got); diff != "" {
+				t.Errorf("matrix ports mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func setupMatTPrepareWorld(

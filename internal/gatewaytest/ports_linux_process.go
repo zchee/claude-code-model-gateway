@@ -14,7 +14,7 @@
 
 //go:build process && linux
 
-package serveshim_test
+package gatewaytest
 
 import (
 	"fmt"
