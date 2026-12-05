@@ -222,7 +222,7 @@ func TestRollbackConflicts(t *testing.T) {
 		}
 	})
 
-	t.Run("error: unknown Observe state leaves rollback active without terminal record", func(t *testing.T) {
+	t.Run("error: unknown Observe state leaves the committed journal untouched", func(t *testing.T) {
 		f := engTNewFixture(t, "start")
 		var out, errOut bytes.Buffer
 		if code := migrate.Forward(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
@@ -246,8 +246,8 @@ func TestRollbackConflicts(t *testing.T) {
 			t.Errorf("Stop called when Observe was unknown: %v", f.stopCalls)
 		}
 		_, _, _, state := engTLatestJournal(t, f.opts.StateDir)
-		if state.Phase != "rollback" {
-			t.Errorf("journal phase = %q, want active rollback", state.Phase)
+		if state.Phase != "committed" {
+			t.Errorf("journal phase = %q, want the committed journal unchanged by the refusal", state.Phase)
 		}
 	})
 }
@@ -357,7 +357,7 @@ func TestRestoreIntentReplay(t *testing.T) {
 			"error: ambiguous image refuses and keeps intent pending": {
 				mode:       "ambiguous",
 				wantCode:   1,
-				wantPhase:  "rollback",
+				wantPhase:  "forward",
 				wantPendOp: "publish",
 			},
 		}
@@ -684,7 +684,41 @@ func TestRestoreIntentReplay(t *testing.T) {
 		if err := json.Unmarshal(rawManifest, &manifestDoc); err != nil {
 			t.Fatalf("Unmarshal(manifest): %v", err)
 		}
-		// Run complete rollback once to obtain valid restore plans and events, then truncate right after the second group member's restore intent.
+		// The rollback restores projLocal before regShared, so an interruption at projLocal's restore leaves
+		// regShared with its post-migration bytes and mode: keep them to stage that state below.
+		postInfo, err := os.Lstat(f.regShared)
+		if err != nil {
+			t.Fatalf("Lstat(regShared after Forward): %v", err)
+		}
+		postBytes, err := os.ReadFile(f.regShared)
+		if err != nil {
+			t.Fatalf("ReadFile(regShared after Forward): %v", err)
+		}
+		// After the link pair the rollback restores the user settings, the breadcrumb, the updater, the launcher and
+		// the stable binary, in that order. None of them is opened at the cut, so each still holds the image the
+		// migration left: keep its bytes and mode to stage that state below.
+		type postImage struct {
+			path string
+			data []byte
+			perm os.FileMode
+		}
+		var unopened []postImage
+		for _, p := range []string{f.userSettings, f.breadPath, f.updaterPath, f.launcherPath, f.opts.StableBinary} {
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("Lstat(%s after Forward): %v", p, err)
+			}
+			if !info.Mode().IsRegular() {
+				t.Fatalf("%s after Forward has type %v, want a regular file", p, info.Mode().Type())
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("ReadFile(%s after Forward): %v", p, err)
+			}
+			unopened = append(unopened, postImage{path: p, data: data, perm: info.Mode().Perm()})
+		}
+		// Run complete rollback once to obtain valid restore plans and events, then truncate right after projLocal's
+		// restore intent: after the marker, the rollback restores projLocal first of the two group members.
 		if code := migrate.Rollback(t.Context(), f.opts, f.effects(), &out, &errOut); code != 0 {
 			t.Fatalf("Rollback failed: code=%d stderr=%q", code, errOut.String())
 		}
@@ -720,6 +754,17 @@ func TestRestoreIntentReplay(t *testing.T) {
 			t.Fatalf("Remove(projLocal): %v", err)
 		}
 		engTWriteFile(t, f.projLocal, regBytes, regInfo.Mode().Perm())
+		// regShared, which the interrupted rollback has not opened yet, still holds its post-migration image on an
+		// inode of its own. projLocal was replaced above, so this write does not reach it through a link.
+		engTWriteFile(t, f.regShared, postBytes, postInfo.Mode().Perm())
+		// The full rollback restored the unopened targets; put each back to the migration's image on a new inode.
+		// The breadcrumb and the updater, which the migration created, are absent after the full rollback.
+		for _, img := range unopened {
+			if err := os.Remove(img.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Remove(%s): %v", img.path, err)
+			}
+			engTWriteFile(t, img.path, img.data, img.perm)
+		}
 
 		interrupted := engTTruncateRestoreAtIntent(t, jDir, lines, cutIdx)
 		_ = interrupted
