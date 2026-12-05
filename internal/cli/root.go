@@ -52,6 +52,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/install"
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	engmigrate "github.com/zchee/claude-code-model-gateway/internal/migrate"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
@@ -72,6 +73,9 @@ type Process struct {
 	Exit func(int)
 	// ObserveWorkerStartFence, when non-nil, observes worker start-fence phases for serve-shim.
 	ObserveWorkerStartFence func(serveshim.WorkerStartFencePhase, int)
+	// ObserveMigration, when non-nil, receives every checkpoint of a migrate run in each of its modes. Only code sets
+	// it; no option, environment variable or configuration does.
+	ObserveMigration engmigrate.EffectObserver
 }
 
 // Run dispatches argv, including the executable name, and returns an exit status.
@@ -84,7 +88,7 @@ func Run(argv []string, stdin io.Reader, stdout, stderr io.Writer, lookup func(s
 
 // RunProcess dispatches argv like Run, taking every fact about the running process from p.
 func RunProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Process) int {
-	return runProcess(argv, stdin, stdout, stderr, p, sourceCommands())
+	return RunProcessContext(context.Background(), argv, stdin, stdout, stderr, p)
 }
 
 func run(argv []string, stdin io.Reader, stdout, stderr io.Writer, lookup func(string) (string, bool), home func() (string, error), commands []sourceCommand) int {
@@ -110,6 +114,11 @@ var (
 )
 
 func runProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Process, commands []sourceCommand) int {
+	return runProcessContext(context.Background(), argv, stdin, stdout, stderr, p, commands)
+}
+
+// runProcessContext dispatches argv with ctx as the context of the command it runs.
+func runProcessContext(ctx context.Context, argv []string, stdin io.Reader, stdout, stderr io.Writer, p Process, commands []sourceCommand) int {
 	if p.Lookup == nil {
 		p.Lookup = func(string) (string, bool) { return "", false }
 	}
@@ -163,7 +172,7 @@ func runProcess(argv []string, stdin io.Reader, stdout, stderr io.Writer, p Proc
 	root.SetIn(stdin)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
-	if err := root.Execute(); err != nil {
+	if err := root.ExecuteContext(ctx); err != nil {
 		// A command that returned its own nonzero status has already reported it; that status is the exit status.
 		if status, ok := errors.AsType[statusError](err); ok {
 			return int(status)

@@ -55,6 +55,19 @@ type Effects struct {
 	Start        func(ctx context.Context, generation, journalDir string) error
 	Observe      func(ctx context.Context, generation, journalDir string) (string, procinfo.Record, error)
 	Stop         func(ctx context.Context, expected procinfo.Record) error
+
+	// observer receives the checkpoints of a run; nil reports nothing.
+	observer EffectObserver
+	// frameMode is the Mode of every checkpoint, set by the command that runs.
+	frameMode string
+}
+
+// report delivers one checkpoint to the observer, if there is one, and returns once the observer has returned.
+func (fx Effects) report(op string, item, seq uint64, phase EffectPhase) {
+	if fx.observer == nil {
+		return
+	}
+	fx.observer(EffectFrame{Mode: fx.frameMode, Op: op, Item: item, Seq: seq, Phase: phase})
 }
 
 // Forward applies or resumes a selected end state.
@@ -67,6 +80,7 @@ func Forward(ctx context.Context, o Options, fx Effects, out, errOut io.Writer) 
 		writeRefusal(errOut, fmt.Sprintf("unknown end state %q", o.EndState))
 		return 1
 	}
+	fx.frameMode = o.EndState
 	return forwardPlatform(ctx, o, fx, out, errOut)
 }
 
@@ -76,6 +90,7 @@ func Rollback(ctx context.Context, o Options, fx Effects, out, errOut io.Writer)
 	if !validateCommon(o, fx, errOut) {
 		return 1
 	}
+	fx.frameMode = "rollback"
 	return rollbackPlatform(ctx, o, fx, out, errOut)
 }
 

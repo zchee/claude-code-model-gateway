@@ -181,7 +181,7 @@ func buildMigrateEffects(p Process, opts engmigrate.Options) engmigrate.Effects 
 		Stop: func(ctx context.Context, expected procinfo.Record) error {
 			return stopMigratedGateway(ctx, p, opts, expected)
 		},
-	}
+	}.WithEffectObserver(p.ObserveMigration)
 }
 
 func resolverForMigrateOptions(lookup func(string) (string, bool), o engmigrate.Options) paths.Resolver {
