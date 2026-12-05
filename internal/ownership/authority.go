@@ -72,8 +72,8 @@ type Owner struct {
 	Reason string
 	// Image is the observed executable path of an identified holder, for diagnostics only.
 	Image string
-	// Record is the stored record that classified the holder as Ours, as it was read for that classification; it is
-	// the zero record for every other class.
+	// Record is the stored record that classified the holder as Ours, as it was read for that classification and not
+	// refreshed afterwards; it is the zero record for every other class.
 	Record procinfo.Record
 	// Root is the install root that a Foreign or LegacyNode holder's command line names, as Legacy returned it; it is
 	// empty for every other class.
@@ -123,17 +123,19 @@ var ErrNotOwned = errors.New("process ownership not established")
 // ErrStillRunning nor ErrNotOwned.
 var ErrStillRunning = errors.New("process exit not confirmed")
 
-// Resolve classifies the holder of port against the record name in this state root. It never signals. It reads the
-// record as Store.ReadContext does, under the store's exclusion and within the deadline below, and that read repairs a
-// stale or missing decimal mirror; nothing else is written. Resolve fixes one deadline when it starts: the earlier of
-// the context's deadline and the start plus the budget of NativeProbe, the configured Probe or the shared default.
-// Both inspections, every evidence call and the record's lock wait run under that one deadline; evidence that arrives
-// at or after it proves nothing, and an inconclusive first inspection is retried once while budget is left. A timeout
-// refusal names the time from the start to that deadline, rounded up to whole milliseconds. A request it cannot answer
-// (an invalid state root or record name, port zero) is an error; a cancelled context is reported as an error beside an
+// Resolve classifies the holder of port against the record name in this state root. It never signals the holder it
+// observes; on Darwin the native probe may end a helper command it started itself. It reads the record as
+// Store.ReadContext does, under the store's exclusion and within the deadline below, and so it writes: taking the
+// exclusion creates the record lock file when it is missing, and the read repairs a stale or missing decimal mirror;
+// nothing else is written. ResolveReadOnly answers without writing. Resolve fixes one deadline on entry: the earlier of
+// the context's deadline and the start plus the budget of NativeProbe, the configured Probe or the shared default. Both
+// inspections, every evidence call and the record's lock wait run under that one deadline; evidence that arrives at or
+// after it proves nothing, and an inconclusive first inspection is retried once while budget is left. A timeout refusal
+// names the time from the start to that deadline, rounded up to whole milliseconds. A request it cannot answer (an
+// invalid state root or record name, port zero) is an error; a cancelled context is reported as an error beside an
 // Unknown owner, never beside a definitive one.
 func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner, error) {
-	return a.resolve(ctx, name, port)
+	return a.resolve(ctx, name, port, false)
 }
 
 // Stop ends the process that the record name of this state root names. The stored record, not expected, is the
@@ -172,6 +174,10 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 //   - removing the record of a process that is gone: the error says the process is gone and which signals were
 //     attempted. An error of the removal itself, a partial one that removed the record but not its mirror included,
 //     is reported as that failure and never as a record left intact.
+//
+// A refused stop is not free of writes. Taking the exclusion creates the record lock file when it is missing, and the
+// reading at the start is Store.ReadContext's, which repairs a stale or missing decimal mirror before the stored record
+// is compared with expected: a stop refused at that comparison, or later before any signal, may have written both.
 func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Record) error {
 	return a.stop(ctx, name, expected, false)
 }

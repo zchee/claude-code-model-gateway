@@ -49,11 +49,15 @@ type finding struct {
 	root string
 }
 
-// resolver inspects one port within one deadline, fixed when Resolve starts: the earlier of the caller's deadline and
-// the start plus the authority's probe budget. Every evidence call, the record's lock wait included, runs under ctx,
-// which derives from the caller's context and ends at that deadline.
+// resolver inspects one port within one deadline, fixed on entry to Resolve or ResolveReadOnly: the earlier of the
+// caller's deadline and the start plus the authority's probe budget. Every evidence call, the record's read and its
+// lock wait included, runs under ctx, which derives from the caller's context and ends at that deadline.
 type resolver struct {
 	a Authority
+	// readOnly reads the record as Store.ReadAuthoritativeReadOnly does, without the store's exclusion and writing
+	// nothing, a snapshot as of its last matching look; otherwise, as for Resolve, it is read under the exclusion and
+	// the read repairs the decimal mirror.
+	readOnly bool
 	// caller is the context Resolve was given; its cancellation is reported even after ctx's own deadline has passed.
 	caller   context.Context
 	ctx      context.Context
@@ -64,14 +68,20 @@ type resolver struct {
 	budget time.Duration
 }
 
-func (a Authority) resolve(ctx context.Context, name string, port uint16) (Owner, error) {
+func (a Authority) resolve(ctx context.Context, name string, port uint16, readOnly bool) (Owner, error) {
 	// The start is the first thing taken, so that neither the validation nor a slow configuration lookup moves the
 	// deadline: the time they take is spent from the budget.
 	entry := time.Now()
 	if port == 0 {
 		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of port 0: %w", fs.ErrInvalid)
 	}
-	if err := a.Records.validate(name); err != nil {
+	// The read-only resolution also refuses a NUL byte in the root or the name, at this same point; Resolve keeps the
+	// store's ordinary validation.
+	validate := a.Records.validate
+	if readOnly {
+		validate = a.Records.validateReadOnly
+	}
+	if err := validate(name); err != nil {
 		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of :%d against record %q: %w", port, name, err)
 	}
 	// The configuration is read only once the request is known to be valid. One absolute deadline covers both
@@ -86,7 +96,7 @@ func (a Authority) resolve(ctx context.Context, name string, port uint16) (Owner
 		// The caller's earlier deadline bounds the resolution, and the refusal names that time instead.
 		budget = deadline.Sub(entry)
 	}
-	r := &resolver{a: a, caller: caller, ctx: ctx, name: name, port: port, deadline: deadline, budget: budget}
+	r := &resolver{a: a, readOnly: readOnly, caller: caller, ctx: ctx, name: name, port: port, deadline: deadline, budget: budget}
 	// One inspection, and one retry of an inconclusive answer while budget is left, as the source does
 	// (lib/process-supervision.js:589-596). The retry's Ours counts only for the holder the first inspection saw.
 	first := r.inspect()
@@ -223,13 +233,21 @@ func (r *resolver) unreadable(pid int) finding {
 
 // classify judges a readable holder. Only this root's record naming the holder's number can make it Ours, and a
 // record that names it but contradicts the sample makes it Unknown: a reused number is not another install. Only a
-// Node gateway's command line names an install root, so only it can be Foreign or this install's LegacyNode.
+// Node gateway's command line names an install root, so only it can be Foreign or this install's LegacyNode. The
+// record is read once, and an Ours finding carries that very record, so the record returned is the one judged, as of
+// that read.
 func (r *resolver) classify(id procinfo.Identity) finding {
 	if len(id.Argv) == 0 {
 		return finding{class: Unknown, pid: id.PID, image: id.Image.Path, kind: hiddenCommand}
 	}
 	unknown := finding{class: Unknown, pid: id.PID, image: id.Image.Path, kind: unidentified}
-	record, err := r.a.Records.load(r.ctx, r.name)
+	var record procinfo.Record
+	var err error
+	if r.readOnly {
+		record, err = r.a.Records.ReadAuthoritativeReadOnly(r.ctx, r.name)
+	} else {
+		record, err = r.a.Records.load(r.ctx, r.name)
+	}
 	// Once the budget has expired nothing more is started: not the comparison, and not the Legacy reading, which has
 	// no context and may itself read the file system.
 	if r.expired() {

@@ -55,6 +55,9 @@ func lockWaitEnded(ctx context.Context) error { return fmt.Errorf("%w: %w", errL
 // command that reads or removes. It is held only for the file operations themselves, never while waiting for a
 // process or a network answer, and the kernel releases it when its holder dies. An operation waits for another
 // holder on a timer, never in a blocking system call.
+//
+// ReadAuthoritativeReadOnly is the one operation outside the exclusion: it opens the state root once as well, but
+// takes no lock and writes nothing, and it re-checks what it read instead.
 type Store struct {
 	// Root is the clean absolute state root.
 	Root string
@@ -304,6 +307,11 @@ func (s Store) readEntry(dir *atomicfile.Dir, name string) (procinfo.Record, err
 	if err != nil {
 		return procinfo.Record{}, err
 	}
+	return s.decode(data)
+}
+
+// decode decodes the bytes of an authoritative record and validates the record against the store's root.
+func (s Store) decode(data []byte) (procinfo.Record, error) {
 	var r procinfo.Record
 	if err := json.Unmarshal(data, &r); err != nil {
 		return procinfo.Record{}, err
