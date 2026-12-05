@@ -70,5 +70,6 @@ type EffectObserver func(EffectFrame)
 // WithEffectObserver returns a copy of fx whose Forward and Rollback runs report every checkpoint to observe. A nil
 // observe reports nothing and leaves every run unchanged; Effects without an observer behave the same way.
 func (fx Effects) WithEffectObserver(observe EffectObserver) Effects {
-	return Effects{}
+	fx.observer = observe
+	return fx
 }
