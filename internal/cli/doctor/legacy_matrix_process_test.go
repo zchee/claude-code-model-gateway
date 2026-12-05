@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
-
-	gocmp "github.com/google/go-cmp/cmp"
 )
 
 func docCliTHostsBlockRemedy(hostsFile string) string {
@@ -36,10 +36,14 @@ func docCliTLegacyFileRemedy(file, state, scope string) string {
 
 const docCliTLegacyProcessRemedy = "model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in process env; unset or correct it in your shell before relaunching."
 
+// docLstTHeadHostsUnreadable is the head of the record of a hosts file doctor cannot read.
+const docLstTHeadHostsUnreadable = "model-gateway: ERROR: cannot read hosts file "
+
 // TestDoctorLegacyMatrix verifies all four legacy combinations with otherwise healthy fixtures,
 // unreadable hosts/settings precedence unknown reporting, shadowed and registered-project URLs,
 // non-mistaking of legacy URL for readiness, exit status, and zero writes to hosts, settings,
-// or registry files.
+// or registry files. Each expected stderr record is a whole line, in order; an absent finding
+// is the absence of every record that starts with its head.
 func TestDoctorLegacyMatrix(t *testing.T) {
 	hostsWithBlock := strings.Join([]string{
 		"127.0.0.1 localhost",
@@ -50,16 +54,20 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 	}, "\n")
 
 	tests := map[string]struct {
-		opts          docCliTOptions
-		setup         func(t *testing.T, f *docCliTFixture) (extraTracked, wantErrLines, forbidErrSubstrs []string)
-		wantCode      int
-		wantSubstrs   []string
-		forbidSubstrs []string
+		opts docCliTOptions
+		// setup returns further tracked files, the complete stderr lines in their order, and the heads of the
+		// stderr records that must not be printed at all.
+		setup    func(t *testing.T, f *docCliTFixture) (extraTracked, wantErrLines, forbidErrHeads []string)
+		wantCode int
+		// wantLogLines are complete report lines.
+		wantLogLines []string
+		// forbidErrLines are complete stderr lines that must not be printed.
+		forbidErrLines func(f *docCliTFixture) []string
 	}{
 		"success: neither hosts block nor legacy URL with healthy wiring exits zero": {
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string, []string) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
-				return nil, nil, []string{"Node-managed hosts block", "legacy ANTHROPIC_BASE_URL"}
+				return nil, nil, []string{docLstTHeadHosts, docLstTHeadURL}
 			},
 			wantCode: 0,
 		},
@@ -67,7 +75,7 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 			opts: docCliTOptions{omitHosts: true},
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string, []string) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
-				return nil, nil, []string{"Node-managed hosts block", "cannot read hosts file"}
+				return nil, nil, []string{docLstTHeadHosts, docLstTHeadHostsUnreadable}
 			},
 			wantCode: 0,
 		},
@@ -75,14 +83,14 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 			opts: docCliTOptions{hostsContent: hostsWithBlock},
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string, []string) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
-				return nil, []string{docCliTHostsBlockRemedy(f.hostsFile)}, []string{"legacy ANTHROPIC_BASE_URL"}
+				return nil, []string{docCliTHostsBlockRemedy(f.hostsFile)}, []string{docLstTHeadURL}
 			},
 			wantCode: 1,
 		},
 		"error: legacy URL only triggers independent remedy and exits one": {
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string, []string) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(docCliTLegacyURL), 0o600)
-				return nil, []string{docCliTLegacyFileRemedy(f.localSettingsPath(), "effective", "project")}, []string{"Node-managed hosts block"}
+				return nil, []string{docCliTLegacyFileRemedy(f.localSettingsPath(), "effective", "project")}, []string{docLstTHeadHosts}
 			},
 			wantCode: 1,
 		},
@@ -103,7 +111,7 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
 				return nil, []string{
 					"model-gateway: ERROR: cannot read hosts file " + f.hostsFile + ".",
-				}, []string{"Node-managed hosts block", "legacy ANTHROPIC_BASE_URL"}
+				}, []string{docLstTHeadHosts, docLstTHeadURL}
 			},
 			wantCode: 1,
 		},
@@ -116,9 +124,13 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 				return nil, []string{
 					"model-gateway: ERROR: cannot inspect gateway wiring in " + f.localSettingsPath() + ".",
 					docCliTLegacyFileRemedy(f.sharedSettingsPath(), "precedence unknown", "project"),
-				}, []string{"[effective]"}
+				}, nil
 			},
 			wantCode: 1,
+			// The shared file's URL must not be reported as the effective definition.
+			forbidErrLines: func(f *docCliTFixture) []string {
+				return []string{docCliTLegacyFileRemedy(f.sharedSettingsPath(), "effective", "project")}
+			},
 		},
 		"error: shadowed current and registered-project legacy URLs report separate remedies": {
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string, []string) {
@@ -150,15 +162,15 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(docCliTLegacyURL), 0o600)
 				return nil, []string{docCliTLegacyFileRemedy(f.localSettingsPath(), "effective", "project")}, nil
 			},
-			wantCode:    1,
-			wantSubstrs: []string{"Codex readiness: shim-down"},
+			wantCode:     1,
+			wantLogLines: []string{"Codex readiness: shim-down"},
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			f := docCliTNewFixture(t, tt.opts)
-			extraTracked, wantErrLines, forbidErrSubstrs := tt.setup(t, f)
+			extraTracked, wantErrLines, forbidErrHeads := tt.setup(t, f)
 
 			tracked := append([]string{
 				f.hostsFile,
@@ -175,43 +187,287 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 			}
 			docCliTAssertSnapsUnchanged(t, before)
 
-			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
-			}
 			if got := f.output.String(); got != "" {
 				t.Errorf("unexpected direct output %q, want empty", got)
 			}
 
-			errText := f.errs.String()
-			lastIdx := -1
-			for _, wantLine := range wantErrLines {
-				idx := strings.Index(errText, wantLine+"\n")
-				if idx < 0 {
-					t.Errorf("stderr missing exact line %q\ngot stderr:\n%s", wantLine, errText)
-					continue
-				}
-				if idx <= lastIdx {
-					t.Errorf("stderr line %q out of expected order (idx=%d <= prev=%d)\ngot stderr:\n%s", wantLine, idx, lastIdx, errText)
-				}
-				lastIdx = idx
-			}
-			for _, forbid := range forbidErrSubstrs {
-				if strings.Contains(errText, forbid) {
-					t.Errorf("stderr unexpectedly contained %q\ngot stderr:\n%s", forbid, errText)
+			res := docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}
+			errLines := res.lines(docLstTErr)
+			last := -1
+			for _, want := range wantErrLines {
+				i := slices.Index(errLines, want)
+				switch {
+				case i < 0:
+					t.Errorf("stderr lacks the line %q\ngot stderr:\n%s", want, res.errs)
+				case i <= last:
+					t.Errorf("stderr line %q is out of the expected order (line %d, after line %d)\ngot stderr:\n%s", want, i, last, res.errs)
+				default:
+					last = i
 				}
 			}
+			e := docLstTExpect{code: tt.wantCode}.with(docLstTLog, tt.wantLogLines...)
+			for _, head := range forbidErrHeads {
+				e = e.also(docLstTNone("finding "+strconv.Quote(head), head, docLstTErr))
+			}
+			if tt.forbidErrLines != nil {
+				for _, l := range tt.forbidErrLines(f) {
+					e.absent = append(e.absent, docLstTLine{docLstTErr, l})
+				}
+			}
+			docLstTAssert(t, res, e)
+		})
+	}
+}
 
-			logText := f.log.String()
-			for _, want := range tt.wantSubstrs {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
-				}
+// TestDoctorListenerJournalApplicability walks the doctor's applicability table: each kind of public holder, put on
+// the port as a real process, against each migration history. Only a proven legacy Node listener changes doctor's
+// result: sampled on the very port it holds (the worker port unset or equal to the public port), with no journal or
+// after a completed rollback, it waives the two installed-Go comparisons and only those two; in every other cell it
+// keeps every predicate and adds its legacy diagnostic, every failing line given for it carries a command running its
+// entry point or the offline migration runbook by name, and no line advises a Go-writing command; where both
+// comparisons are not applicable neither gives a verdict, PASS or FAIL. An owned supervisor, another install, an unidentified holder, an
+// inconclusive sample and a vacant port are judged as today, with today's remedies: the source's failure conditions,
+// the legacy findings and the journal diagnostics decide. An unfinished journal is reported with its phase whatever
+// holds the port, an owned supervisor after a completed rollback is reported with that status, and an invalid
+// history fails with its cause and inspect-before-retry advice. Doctor leaves the home unchanged in every cell.
+//
+// The rows with a current version and a listing matching the policy isolate the legacy diagnostics: there only the
+// incompatible Node listener or the invalid history can fail the cell. The cell with an unidentified occupant and no
+// journal is the stock fixture of the other doctor tables with healthy wiring: it passes as those tables expect.
+func TestDoctorListenerJournalApplicability(t *testing.T) {
+	nodeCurrent := func(journal docLstTJournal) docLstTScene {
+		return docLstTScene{kind: docLstTNodeSame, journal: journal, health: docLstTCurrentHealth, models: docLstTMatchingListing}
+	}
+	tests := map[string]struct {
+		scene docLstTScene
+		want  docLstTCell
+	}{
+		"success: legacy node sampled on its own listener with no journal waives only the two go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTNoJournal),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"error: legacy node sampled on its own listener with an unfinished forward journal is incompatible": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTForward),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, journal: docLstTForward},
+		},
+		"error: legacy node sampled on its own listener with an unfinished reverse journal is incompatible": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTReverse),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, journal: docLstTReverse},
+		},
+		"error: legacy node sampled on its own listener after a go commit is unexpected": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTCommitted),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true},
+		},
+		"success: legacy node sampled on its own listener after a completed rollback waives only the two go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTRolledBack),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"error: legacy node sampled on its own listener with an invalid history fails": {
+			scene: docLstTSceneOf(docLstTNodeSame, docLstTInvalid),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, journal: docLstTInvalid},
+		},
+		"success: current legacy node matching the policy with no journal passes": {
+			scene: nodeCurrent(docLstTNoJournal),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"error: current legacy node matching the policy with an unfinished forward journal fails only as incompatible": {
+			scene: nodeCurrent(docLstTForward),
+			want:  docLstTCell{code: 1, node: true, journal: docLstTForward},
+		},
+		"error: current legacy node matching the policy with an unfinished reverse journal fails only as incompatible": {
+			scene: nodeCurrent(docLstTReverse),
+			want:  docLstTCell{code: 1, node: true, journal: docLstTReverse},
+		},
+		"error: current legacy node matching the policy after a go commit fails only as unexpected": {
+			scene: nodeCurrent(docLstTCommitted),
+			want:  docLstTCell{code: 1, node: true},
+		},
+		"success: current legacy node matching the policy after a completed rollback passes": {
+			scene: nodeCurrent(docLstTRolledBack),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"error: current legacy node matching the policy with an invalid history fails only on the history": {
+			scene: nodeCurrent(docLstTInvalid),
+			want:  docLstTCell{code: 1, node: true, journal: docLstTInvalid},
+		},
+		"success: legacy node answering ready without a version waives the version comparison": {
+			scene: docLstTScene{kind: docLstTNodeSame, journal: docLstTNoJournal, health: docLstTVersionlessHealth, models: docLstTMatchingListing},
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"success: legacy node whose worker port is its public port with no journal waives only the two go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSameWorker, docLstTNoJournal),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"success: legacy node whose worker port is its public port after a completed rollback waives only the two go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSameWorker, docLstTRolledBack),
+			want:  docLstTCell{code: 0, node: true, waived: true},
+		},
+		"error: legacy node whose worker port is its public port with an unfinished forward journal is incompatible": {
+			scene: docLstTSceneOf(docLstTNodeSameWorker, docLstTForward),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, journal: docLstTForward},
+		},
+		"error: legacy node with an uncorrelated listing and no journal keeps the go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSplit, docLstTNoJournal),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, splitNote: true},
+		},
+		"error: legacy node with an uncorrelated listing and an unfinished forward journal keeps the go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSplit, docLstTForward),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, splitNote: true, journal: docLstTForward},
+		},
+		"error: legacy node with an uncorrelated listing after a go commit keeps the go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSplit, docLstTCommitted),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, splitNote: true},
+		},
+		"error: legacy node with an uncorrelated listing after a completed rollback keeps the go comparisons": {
+			scene: docLstTSceneOf(docLstTNodeSplit, docLstTRolledBack),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, splitNote: true},
+		},
+		"error: legacy node with an uncorrelated listing and an invalid history fails": {
+			scene: docLstTSceneOf(docLstTNodeSplit, docLstTInvalid),
+			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true, splitNote: true, journal: docLstTInvalid},
+		},
+		"success: ready owned supervisor with no journal passes": {
+			scene: docLstTSceneOf(docLstTGoReady, docLstTNoJournal),
+			want:  docLstTCell{code: 0},
+		},
+		"success: ready owned supervisor with an unfinished forward journal reports it without failing": {
+			scene: docLstTSceneOf(docLstTGoReady, docLstTForward),
+			want:  docLstTCell{code: 0, journal: docLstTForward},
+		},
+		"success: ready owned supervisor after a go commit passes": {
+			scene: docLstTSceneOf(docLstTGoReady, docLstTCommitted),
+			want:  docLstTCell{code: 0},
+		},
+		"success: ready owned supervisor after a completed rollback reports the rollback and passes": {
+			scene: docLstTSceneOf(docLstTGoReady, docLstTRolledBack),
+			want:  docLstTCell{code: 0, rolledBackStatus: true},
+		},
+		"error: ready owned supervisor with an invalid history fails": {
+			scene: docLstTSceneOf(docLstTGoReady, docLstTInvalid),
+			want:  docLstTCell{code: 1, journal: docLstTInvalid},
+		},
+		"error: owned supervisor answering ready without a version fails with today's remedy": {
+			scene: docLstTScene{kind: docLstTGoReady, journal: docLstTNoJournal, health: docLstTVersionlessHealth},
+			want:  docLstTCell{code: 1, versionFail: true, ensure: docLstTEnsureRequired},
+		},
+		"error: stale owned supervisor with no journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStale, docLstTNoJournal),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, ensure: docLstTEnsureRequired},
+		},
+		"error: stale owned supervisor with an unfinished forward journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStale, docLstTForward),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, journal: docLstTForward, ensure: docLstTEnsureRequired},
+		},
+		"error: stale owned supervisor after a go commit fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStale, docLstTCommitted),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, ensure: docLstTEnsureRequired},
+		},
+		"error: stale owned supervisor after a completed rollback reports the rollback and fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStale, docLstTRolledBack),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, rolledBackStatus: true, ensure: docLstTEnsureRequired},
+		},
+		"error: stale owned supervisor with an invalid history fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStale, docLstTInvalid),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, journal: docLstTInvalid, ensure: docLstTEnsureRequired},
+		},
+		"error: starting owned supervisor with no journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStarting, docLstTNoJournal),
+			want:  docLstTCell{code: 1, ensure: docLstTEnsureRequired},
+		},
+		"error: starting owned supervisor with an unfinished forward journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStarting, docLstTForward),
+			want:  docLstTCell{code: 1, journal: docLstTForward, ensure: docLstTEnsureRequired},
+		},
+		"error: starting owned supervisor after a go commit fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStarting, docLstTCommitted),
+			want:  docLstTCell{code: 1, ensure: docLstTEnsureRequired},
+		},
+		"error: starting owned supervisor after a completed rollback reports the rollback and fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStarting, docLstTRolledBack),
+			want:  docLstTCell{code: 1, rolledBackStatus: true, ensure: docLstTEnsureRequired},
+		},
+		"error: starting owned supervisor with an invalid history fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTGoStarting, docLstTInvalid),
+			want:  docLstTCell{code: 1, journal: docLstTInvalid, ensure: docLstTEnsureRequired},
+		},
+		"success: another install on the public port with a ready listing passes as today": {
+			scene: docLstTSceneOf(docLstTForeign, docLstTNoJournal),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"success: another install on the public port with an unfinished forward journal reports it without failing": {
+			scene: docLstTSceneOf(docLstTForeign, docLstTForward),
+			want:  docLstTCell{code: 0, journal: docLstTForward, holderNamed: true},
+		},
+		"success: another install on the public port after a go commit passes as today": {
+			scene: docLstTSceneOf(docLstTForeign, docLstTCommitted),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"success: another install on the public port after a completed rollback passes and is not called node": {
+			scene: docLstTSceneOf(docLstTForeign, docLstTRolledBack),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"error: another install on the public port with an invalid history fails": {
+			scene: docLstTSceneOf(docLstTForeign, docLstTInvalid),
+			want:  docLstTCell{code: 1, journal: docLstTInvalid, holderNamed: true},
+		},
+		"success: unidentified occupant of the stock fixture's public port with healthy wiring passes as today": {
+			scene: docLstTSceneOf(docLstTUnknown, docLstTNoJournal),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"success: unidentified occupant with an unfinished forward journal reports it without failing": {
+			scene: docLstTSceneOf(docLstTUnknown, docLstTForward),
+			want:  docLstTCell{code: 0, journal: docLstTForward, holderNamed: true},
+		},
+		"success: unidentified occupant after a go commit passes as today": {
+			scene: docLstTSceneOf(docLstTUnknown, docLstTCommitted),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"success: unidentified occupant after a completed rollback passes and is not called node": {
+			scene: docLstTSceneOf(docLstTUnknown, docLstTRolledBack),
+			want:  docLstTCell{code: 0, holderNamed: true},
+		},
+		"error: unidentified occupant with an invalid history fails": {
+			scene: docLstTSceneOf(docLstTUnknown, docLstTInvalid),
+			want:  docLstTCell{code: 1, journal: docLstTInvalid, holderNamed: true},
+		},
+		"error: inconclusive sample of a node listener with no journal gets no exemption": {
+			scene: docLstTSceneOf(docLstTInconclusive, docLstTNoJournal),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, ensure: docLstTEnsureRequired},
+		},
+		"error: inconclusive sample of a node listener after a completed rollback gets no exemption": {
+			scene: docLstTSceneOf(docLstTInconclusive, docLstTRolledBack),
+			want:  docLstTCell{code: 1, versionFail: true, policyFail: true, ensure: docLstTEnsureRequired},
+		},
+		"error: vacant public port with no journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTVacant, docLstTNoJournal),
+			want:  docLstTCell{code: 1, ensure: docLstTEnsureRequired},
+		},
+		"error: vacant public port with an unfinished forward journal fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTVacant, docLstTForward),
+			want:  docLstTCell{code: 1, journal: docLstTForward, ensure: docLstTEnsureRequired},
+		},
+		"error: vacant public port after a go commit fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTVacant, docLstTCommitted),
+			want:  docLstTCell{code: 1, ensure: docLstTEnsureRequired},
+		},
+		"error: vacant public port after a completed rollback fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTVacant, docLstTRolledBack),
+			want:  docLstTCell{code: 1, ensure: docLstTEnsureRequired},
+		},
+		"error: vacant public port with an invalid history fails with today's remedy": {
+			scene: docLstTSceneOf(docLstTVacant, docLstTInvalid),
+			want:  docLstTCell{code: 1, journal: docLstTInvalid, ensure: docLstTEnsureRequired},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			w := docLstTArrange(t, tt.scene)
+			res, ok := w.run(t)
+			if !ok {
+				return
 			}
-			for _, forbid := range tt.forbidSubstrs {
-				if strings.Contains(logText, forbid) {
-					t.Errorf("log unexpectedly contained %q\ngot log:\n%s", forbid, logText)
-				}
-			}
+			w.checkCell(t, res, tt.want)
 		})
 	}
 }

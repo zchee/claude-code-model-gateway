@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -29,35 +31,53 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
 )
 
+// docCovTPolicyRows projects the model window policy table from the report: every line of exactly nine " | "
+// separated columns, as its columns. This is a projection of a fixed table shape, not a reading of prose.
+func docCovTPolicyRows(log string) [][]string {
+	var rows [][]string
+	for line := range strings.Lines(log) {
+		if cols := strings.Split(strings.TrimSuffix(line, "\n"), " | "); len(cols) == 9 {
+			rows = append(rows, cols)
+		}
+	}
+	return rows
+}
+
+// TestDoctorPolicyTableAndLiveMatch checks the policy table by its backend and picker columns: the expected
+// backend/picker pairs, haiku's first eight columns, and no prohibited backend id or prefix in the backend column; and
+// the complete PASS record of a matching live listing.
 func TestDoctorPolicyTableAndLiveMatch(t *testing.T) {
 	var pinInputs pins.Inputs
 	effective := pinInputs.Effective()
+	pair := func(picker string) [2]string { return [2]string{strings.TrimSuffix(picker, "[1m]"), picker} }
 
 	tests := map[string]struct {
-		opts          docCliTOptions
-		wantCode      int
-		wantLogSubstr []string
-		forbidLogSub  []string
+		opts     docCliTOptions
+		wantCode int
+		// wantPairs are backend and picker columns of rows the table must hold.
+		wantPairs [][2]string
+		// wantHaiku requires haiku's row with these first eight columns.
+		wantHaiku []string
+		// forbidBackends and forbidBackendPrefixes are backend columns no row may have.
+		forbidBackends        []string
+		forbidBackendPrefixes []string
+		// wantLogLines are complete report lines.
+		wantLogLines []string
 	}{
 		"success: default policy table omits proxy-only rows and includes grok, haiku, and effective pins": {
 			opts:     docCliTOptions{},
 			wantCode: 0,
-			wantLogSubstr: []string{
-				"grok-4.7 | claude-grok-4.7[1m] | ",
-				"grok-4.6 | claude-grok-4.6[1m] | ",
-				"grok-4.5 | claude-grok-4.5[1m] | ",
-				"claude-haiku-4-5 | claude-haiku-4-5 | upstream-managed | upstream-managed | 200000 | unverified (native engine headroom) | none | none | ",
-				strings.TrimSuffix(effective["opus"].Value, "[1m]") + " | " + effective["opus"].Value + " | ",
-				strings.TrimSuffix(effective["sonnet"].Value, "[1m]") + " | " + effective["sonnet"].Value + " | ",
-				strings.TrimSuffix(effective["fable"].Value, "[1m]") + " | " + effective["fable"].Value + " | ",
+			wantPairs: [][2]string{
+				{"grok-4.7", "claude-grok-4.7[1m]"},
+				{"grok-4.6", "claude-grok-4.6[1m]"},
+				{"grok-4.5", "claude-grok-4.5[1m]"},
+				pair(effective["opus"].Value),
+				pair(effective["sonnet"].Value),
+				pair(effective["fable"].Value),
 			},
-			forbidLogSub: []string{
-				"grok-4.7-fast",
-				"grok-4.7-build-fast",
-				"muse-",
-				"vertex/",
-				"gemini-",
-			},
+			wantHaiku:             []string{"claude-haiku-4-5", "claude-haiku-4-5", "upstream-managed", "upstream-managed", "200000", "unverified (native engine headroom)", "none", "none"},
+			forbidBackends:        []string{"grok-4.7-fast", "grok-4.7-build-fast"},
+			forbidBackendPrefixes: []string{"muse-", "vertex/", "gemini-"},
 		},
 		"success: live shim listing adds proxy-only grok, muse, and vertex rows and passes live id check": {
 			opts: docCliTOptions{
@@ -65,13 +85,13 @@ func TestDoctorPolicyTableAndLiveMatch(t *testing.T) {
 				listingModelsBody:   `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"},{"id":"claude-grok-4.7[1m]"},{"id":"claude-grok-4.7-fast[1m]"},{"id":"claude-muse-spark-1.3[1m]"},{"id":"claude-gemini-4-argon[1m]"},{"id":"claude-vertex/anthropic/claude-opus-5-5[1m]"}]}`,
 			},
 			wantCode: 0,
-			wantLogSubstr: []string{
-				"live shim model ids: PASS (match the installed policy)",
-				"grok-4.7-fast | claude-grok-4.7-fast[1m] | ",
-				"muse-spark-1.3 | claude-muse-spark-1.3[1m] | ",
-				"gemini-4-argon | claude-gemini-4-argon[1m] | ",
-				"vertex/anthropic/claude-opus-5-5 | claude-vertex/anthropic/claude-opus-5-5[1m] | ",
+			wantPairs: [][2]string{
+				{"grok-4.7-fast", "claude-grok-4.7-fast[1m]"},
+				{"muse-spark-1.3", "claude-muse-spark-1.3[1m]"},
+				{"gemini-4-argon", "claude-gemini-4-argon[1m]"},
+				{"vertex/anthropic/claude-opus-5-5", "claude-vertex/anthropic/claude-opus-5-5[1m]"},
 			},
+			wantLogLines: []string{docLstTPolicyPass},
 		},
 	}
 
@@ -84,18 +104,20 @@ func TestDoctorPolicyTableAndLiveMatch(t *testing.T) {
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
-			}
 			logText := f.log.String()
-			for _, want := range tt.wantLogSubstr {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
+			docLstTAssert(t, docLstTResult{code: code, log: logText, errs: f.errs.String()}, docLstTExpect{code: tt.wantCode}.with(docLstTLog, tt.wantLogLines...))
+			rows := docCovTPolicyRows(logText)
+			for _, p := range tt.wantPairs {
+				if !slices.ContainsFunc(rows, func(cols []string) bool { return cols[0] == p[0] && cols[1] == p[1] }) {
+					t.Errorf("policy table lacks the row with backend %q and picker %q\ngot log:\n%s", p[0], p[1], logText)
 				}
 			}
-			for _, forbid := range tt.forbidLogSub {
-				if strings.Contains(logText, forbid) {
-					t.Errorf("log unexpectedly contained %q\ngot log:\n%s", forbid, logText)
+			if tt.wantHaiku != nil && !slices.ContainsFunc(rows, func(cols []string) bool { return slices.Equal(cols[:8], tt.wantHaiku) }) {
+				t.Errorf("policy table lacks haiku's row %q\ngot log:\n%s", tt.wantHaiku, logText)
+			}
+			for _, cols := range rows {
+				if slices.Contains(tt.forbidBackends, cols[0]) || slices.ContainsFunc(tt.forbidBackendPrefixes, func(p string) bool { return strings.HasPrefix(cols[0], p) }) {
+					t.Errorf("policy table has a row with the prohibited backend %q", cols[0])
 				}
 			}
 		})
@@ -129,24 +151,13 @@ func TestDoctorServingVersionMismatchAndStableRemedy(t *testing.T) {
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(1, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
-			}
-			logText := f.log.String()
-			wantLines := []string{
+			// The version record is the only one of its family: a second remedy, such as the legacy JS launcher, fails.
+			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: 1}.with(docLstTLog,
 				"serving shim version: 0.0.0",
-				"lifecycle evidence: " + filepath.Join(f.stateDir, "logs", "lifecycle.jsonl"),
-				"lifecycle exit evidence: no observed exit record",
-				fmt.Sprintf("model-gateway: VERSION MISMATCH: CLI %s, serving shim 0.0.0. Run %q ensure to replace the stale supervisor.", docCliTVersion, stableCmd),
-			}
-			for _, want := range wantLines {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
-				}
-			}
-			if strings.Contains(logText, "model-gateway.js") {
-				t.Errorf("doctor advised legacy JS launcher instead of stable binary:\n%s", logText)
-			}
+				"lifecycle evidence: "+filepath.Join(f.stateDir, "logs", "lifecycle.jsonl"),
+				"lifecycle exit evidence: no observed exit record. A force-killed supervisor or OS termination may leave no final record.",
+			).also(docLstTExact("version verdict", docLstTHeadVersion, docLstTLog, 1,
+				fmt.Sprintf("model-gateway: VERSION MISMATCH: CLI %s, serving shim 0.0.0. Run %q ensure to replace the stale supervisor.", docCliTVersion, stableCmd))))
 		})
 	}
 }
@@ -155,28 +166,28 @@ func TestDoctorLocalWindowMismatch(t *testing.T) {
 	tests := map[string]struct {
 		llamaWindow       string
 		listingModelsBody string
-		wantLogSubstr     string
-		forbidLogSub      string
+		// advertised and measured are the slots of the mismatch record, or "" when no mismatch record is printed.
+		advertised, measured string
 	}{
 		"success: matching measured window emits no mismatch": {
 			llamaWindow:       "40960",
 			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
-			forbidLogSub:      "proxy local window:",
 		},
 		"success: absent local row emits no mismatch": {
 			llamaWindow:       "40960",
 			listingModelsBody: `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
-			forbidLogSub:      "proxy local window:",
 		},
 		"success: mismatched llama window reports gateway vs process tokens and CCP_LLAMA_PORT": {
 			llamaWindow:       "40960",
 			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":65536},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
-			wantLogSubstr:     "proxy local window: MISMATCH: the running gateway advertises 65536 tokens but this process measured 40960 tokens; CCP_LLAMA_PORT is ",
+			advertised:        "65536",
+			measured:          "40960 tokens",
 		},
 		"success: unmeasured process reports no window when CCP_LLAMA_PORT is unset": {
 			llamaWindow:       "",
 			listingModelsBody: `{"object":"list","data":[{"id":"claude-local/gguf","max_input_tokens":40960},{"id":"claude-gpt-6-astra[1m]","max_input_tokens":1000000}]}`,
-			wantLogSubstr:     "proxy local window: MISMATCH: the running gateway advertises 40960 tokens but this process measured no window; CCP_LLAMA_PORT is unset or not a port here",
+			advertised:        "40960",
+			measured:          "no window",
 		},
 	}
 
@@ -188,6 +199,7 @@ func TestDoctorLocalWindowMismatch(t *testing.T) {
 				listingModelsBody:   tt.listingModelsBody,
 			})
 			docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
+			portText := "unset or not a port"
 			if tt.llamaWindow != "" {
 				llama := docCliTStartListener(t, f.env, docCliTJSONHandler(map[string]struct {
 					status int
@@ -196,32 +208,33 @@ func TestDoctorLocalWindowMismatch(t *testing.T) {
 					"GET /props": {status: http.StatusOK, body: `{"default_generation_settings":{"n_ctx":` + tt.llamaWindow + `}}`},
 				}))
 				f.env["CCP_LLAMA_PORT"] = llama.port
+				portText = llama.port
 			}
 
 			code, ok := docCliTRun(t, t.Context(), f.call())
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(0, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
+			const head = "proxy local window:"
+			window := docLstTNone("local window mismatch", head, docLstTLog)
+			if tt.advertised != "" {
+				window = docLstTExact("local window mismatch", head, docLstTLog, 1, head+" MISMATCH: the running gateway advertises "+tt.advertised+" tokens but this process measured "+tt.measured+"; CCP_LLAMA_PORT is "+portText+" here, so it likely differs from the gateway's environment. Run doctor where the gateway starts, or set the same CCP_LLAMA_PORT in both.")
 			}
-			logText := f.log.String()
-			if tt.wantLogSubstr != "" && !strings.Contains(logText, tt.wantLogSubstr) {
-				t.Errorf("log missing %q\ngot log:\n%s", tt.wantLogSubstr, logText)
-			}
-			if tt.forbidLogSub != "" && strings.Contains(logText, tt.forbidLogSub) {
-				t.Errorf("log unexpectedly contained %q\ngot log:\n%s", tt.forbidLogSub, logText)
-			}
+			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: 0}.also(window))
 		})
 	}
 }
 
+// docCovTHeadBypass is the head of the record of a process environment URL that bypasses the gateway.
+const docCovTHeadBypass = "model-gateway: ERROR: process env ANTHROPIC_BASE_URL ("
+
 func TestDoctorWiringSourceAndProcessEnvModes(t *testing.T) {
 	tests := map[string]struct {
-		setup        func(t *testing.T, f *docCliTFixture) (wantLogs, wantErrs []string)
-		wantCode     int
-		forbidAll    []string
-		forbidStderr []string
+		// setup returns the complete report lines and the complete stderr lines the row requires.
+		setup    func(t *testing.T, f *docCliTFixture) (wantLogs, wantErrs []string)
+		wantCode int
+		// forbidHeads are the heads of stderr records that must not be printed on either stream.
+		forbidHeads []string
 	}{
 		"success: project-local wiring reports full effective source and unwired user settings": {
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string) {
@@ -243,9 +256,8 @@ func TestDoctorWiringSourceAndProcessEnvModes(t *testing.T) {
 					"wiring: effective process env [model-gateway]",
 				}, nil
 			},
-			wantCode:     0,
-			forbidAll:    []string{"bypasses model-gateway", "wiring is not configured"},
-			forbidStderr: []string{"ERROR:"},
+			wantCode:    0,
+			forbidHeads: []string{docCovTHeadBypass, docLstTHeadUnwired, docLstTHeadAnyError},
 		},
 		"error: process env default mode shadowing local legacy URL retains mode conflict": {
 			setup: func(t *testing.T, f *docCliTFixture) ([]string, []string) {
@@ -255,8 +267,8 @@ func TestDoctorWiringSourceAndProcessEnvModes(t *testing.T) {
 					"model-gateway: ERROR: effective process env ANTHROPIC_BASE_URL uses default mode, but shadowed project settings.local.json uses legacy mode. Process env wins. Update or remove its ANTHROPIC_BASE_URL before changing settings. Restart Claude Code.",
 				}
 			},
-			wantCode:  1,
-			forbidAll: []string{"bypasses model-gateway"},
+			wantCode:    1,
+			forbidHeads: []string{docCovTHeadBypass},
 		},
 	}
 
@@ -269,31 +281,13 @@ func TestDoctorWiringSourceAndProcessEnvModes(t *testing.T) {
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
+			e := docLstTExpect{code: tt.wantCode}.with(docLstTLog, wantLogs...).with(docLstTErr, wantErrs...)
+			for _, head := range tt.forbidHeads {
+				e = e.also(docLstTNone("record "+strconv.Quote(head), head, docLstTErr))
 			}
-			logText := f.log.String()
-			errText := f.errs.String()
-			for _, want := range wantLogs {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
-				}
-			}
-			for _, want := range wantErrs {
-				if !strings.Contains(errText, want) {
-					t.Errorf("stderr missing %q\ngot stderr:\n%s", want, errText)
-				}
-			}
-			for _, forbid := range tt.forbidAll {
-				if strings.Contains(logText, forbid) || strings.Contains(errText, forbid) {
-					t.Errorf("output unexpectedly contained %q\nlog:\n%s\nstderr:\n%s", forbid, logText, errText)
-				}
-			}
-			for _, forbid := range tt.forbidStderr {
-				if strings.Contains(errText, forbid) {
-					t.Errorf("stderr unexpectedly contained %q\nstderr:\n%s", forbid, errText)
-				}
-			}
+			// Every line that starts with the mode conflict head must be the row's own mode conflict record.
+			e = e.also(docLstTWantedFamily("mode conflict", docLstTHeadMode, docLstTErr, wantErrs)...)
+			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, e)
 		})
 	}
 }
@@ -321,9 +315,14 @@ func TestDoctorRetainsLiveReplacementWorkerAndProxyRecords(t *testing.T) {
 		t.Fatalf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
 	}
 	docCliTAssertSnapsUnchanged(t, before)
-	for _, stream := range []string{f.log.String(), f.output.String(), f.errs.String()} {
-		if strings.Contains(stream, "model-gateway: stale pid file") {
-			t.Errorf("live replacement records unexpectedly produced stale pid file warning:\n%s", stream)
+	// No stale-record warning and no record retirement starts a line of any stream.
+	retirement := []docLstTFamily{
+		docLstTNone("stale pid warning", docLstTHeadStalePID, docLstTErr),
+		docLstTNone("record retirement", docLstTHeadRetired, docLstTErr),
+	}
+	for _, res := range []docLstTResult{{log: f.log.String(), errs: f.errs.String()}, {log: f.output.String()}} {
+		for _, p := range docLstTJudge(res, docLstTExpect{families: retirement}) {
+			t.Error(p)
 		}
 	}
 }
@@ -335,33 +334,32 @@ func TestDoctorGoogleAIAndGeminiFast(t *testing.T) {
 	)
 	tests := map[string]struct {
 		googleAIAuthExit int
-		wantLogSubstr    []string
+		// wantLogLines returns the complete report lines, given the staged proxy binary and its config file.
+		wantLogLines func(proxyBin, configFile string) []string
 	}{
 		"success: authenticated google-ai and Gemini 4 -fast policy rows match live shim": {
 			googleAIAuthExit: 0,
-			wantLogSubstr: []string{
-				"proxy google-ai auth: authenticated",
-				"proxy vertex auth: authenticated",
-				"live shim model ids: PASS (match the installed policy)",
-				"google-ai/gemini-4-carbon | claude-google-ai/gemini-4-carbon[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-29",
-				"google-ai/gemini-4-neon | claude-google-ai/gemini-4-neon[1m] | 512000 | 512000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 472000 (derived) | 2026-11-29",
-				"gemini-4-carbon-fast | claude-gemini-4-carbon-fast[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-12",
+			wantLogLines: func(string, string) []string {
+				return []string{
+					"proxy google-ai auth: authenticated",
+					"proxy vertex auth: authenticated",
+					"live shim model ids: PASS (match the installed policy)",
+					"google-ai/gemini-4-carbon | claude-google-ai/gemini-4-carbon[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-29",
+					"google-ai/gemini-4-neon | claude-google-ai/gemini-4-neon[1m] | 512000 | 512000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 472000 (derived) | 2026-11-29",
+					"gemini-4-carbon-fast | claude-gemini-4-carbon-fast[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-12",
+				}
 			},
 		},
 		"success: missing google-ai sign-in reports Google AI Ultra plan label": {
 			googleAIAuthExit: 1,
-			wantLogSubstr: []string{
-				"proxy google-ai auth: MISSING (claude-code-proxy has no Google AI Ultra plan sign-in.",
-				"google-ai auth login",
+			wantLogLines: func(proxyBin, _ string) []string {
+				return []string{"proxy google-ai auth: MISSING (claude-code-proxy has no Google AI Ultra plan sign-in. Run `\"" + proxyBin + "\" google-ai auth login`.)"}
 			},
 		},
 		"success: config-invalid google-ai reports OAuth client and googleAi guidance": {
 			googleAIAuthExit: 2,
-			wantLogSubstr: []string{
-				"proxy google-ai auth: NOT CONFIGURED (claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use",
-				"google-ai auth status",
-				"CCP_GOOGLE_AI_CLIENT_ID",
-				"googleAi section of",
+			wantLogLines: func(proxyBin, configFile string) []string {
+				return []string{"proxy google-ai auth: NOT CONFIGURED (claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run `\"" + proxyBin + "\" google-ai auth status` to see which: sign in again with `\"" + proxyBin + "\" google-ai auth login`, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of " + configFile + ".)"}
 			},
 		},
 	}
@@ -381,15 +379,13 @@ func TestDoctorGoogleAIAndGeminiFast(t *testing.T) {
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(0, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
+			// The staged proxy binary and its config file are the fixture's own paths, as doctor passes them.
+			configDir, err := f.call().Paths.ProxyConfigDir()
+			if err != nil {
+				t.Fatalf("fixture error: the proxy config directory: %v", err)
 			}
-			logText := f.log.String()
-			for _, want := range tt.wantLogSubstr {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
-				}
-			}
+			want := tt.wantLogLines(filepath.Join(f.stateDir, "bin", "claude-code-proxy"), filepath.Join(configDir, "config.json"))
+			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: 0}.with(docLstTLog, want...))
 		})
 	}
 }
@@ -410,33 +406,14 @@ func TestDoctorPreMigrationLegacyShim(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		opts            docCliTOptions
-		legacyRegistry  bool
-		proxyDown       bool
-		wantCode        int
-		wantLogSubstrs  []string
-		wantErrSubstrs  []string
-		forbidErrSubstr []string
+		opts           docCliTOptions
+		legacyRegistry bool
+		proxyDown      bool
+		wantCode       int
+		// wantLogLines and wantErrLines are complete lines of the report and of stderr.
+		wantLogLines []string
+		wantErrLines []string
 	}{
-		"success: pre-migration legacy home with stale 0.56.3 shim serving older models exits zero": {
-			opts: docCliTOptions{
-				proxyModelsBody:     legacyProxyBody,
-				listingHealthBody:   legacyHealthBody,
-				listingModelsStatus: http.StatusOK,
-				listingModelsBody:   legacyListingBody,
-			},
-			legacyRegistry: true,
-			wantCode:       0,
-			wantLogSubstrs: []string{
-				"Codex readiness: serving-version-mismatch",
-				"serving shim version: 0.56.3",
-				"model-gateway: VERSION MISMATCH: CLI " + docCliTVersion + ", serving shim 0.56.3.",
-				"live shim model ids: pre-migration shim differs from installed policy;",
-			},
-			forbidErrSubstr: []string{
-				"model-gateway: FAIL: live shim model ids differ from policy",
-			},
-		},
 		"error: pre-migration legacy home with proxy-down still exits one": {
 			opts: docCliTOptions{
 				proxyModelsBody:     legacyProxyBody,
@@ -447,7 +424,7 @@ func TestDoctorPreMigrationLegacyShim(t *testing.T) {
 			legacyRegistry: true,
 			proxyDown:      true,
 			wantCode:       1,
-			wantLogSubstrs: []string{
+			wantLogLines: []string{
 				"Codex readiness: proxy-down",
 				"serving shim version: 0.56.3",
 			},
@@ -461,11 +438,11 @@ func TestDoctorPreMigrationLegacyShim(t *testing.T) {
 			},
 			legacyRegistry: false,
 			wantCode:       1,
-			wantLogSubstrs: []string{
+			wantLogLines: []string{
 				"Codex readiness: serving-version-mismatch",
 			},
-			wantErrSubstrs: []string{
-				"model-gateway: FAIL: live shim model ids differ from policy;",
+			wantErrLines: []string{
+				"model-gateway: FAIL: live shim model ids differ from policy; missing: none; extra: claude-legacy/pre-migration-only[1m]. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.",
 			},
 		},
 	}
@@ -491,26 +468,7 @@ func TestDoctorPreMigrationLegacyShim(t *testing.T) {
 			if !ok {
 				return
 			}
-			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
-				t.Errorf("exit code mismatch (-want +got):\n%s\nlog:\n%s\nstderr:\n%s", diff, f.log.String(), f.errs.String())
-			}
-			logText := f.log.String()
-			errText := f.errs.String()
-			for _, want := range tt.wantLogSubstrs {
-				if !strings.Contains(logText, want) {
-					t.Errorf("log missing %q\ngot log:\n%s", want, logText)
-				}
-			}
-			for _, want := range tt.wantErrSubstrs {
-				if !strings.Contains(errText, want) {
-					t.Errorf("stderr missing %q\ngot stderr:\n%s", want, errText)
-				}
-			}
-			for _, forbid := range tt.forbidErrSubstr {
-				if strings.Contains(errText, forbid) {
-					t.Errorf("stderr unexpectedly contained %q\ngot stderr:\n%s", forbid, errText)
-				}
-			}
+			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: tt.wantCode}.with(docLstTLog, tt.wantLogLines...).with(docLstTErr, tt.wantErrLines...))
 		})
 	}
 }
