@@ -115,12 +115,17 @@ func parseObserveConfig(args []string) (observeConfig, error) {
 }
 
 func runObserve(args []string, stderr io.Writer) int {
+	return runObserveOutput(args, os.Stdout, stderr)
+}
+
+// runObserveOutput runs the observe command with stdout and stderr as its only public output.
+func runObserveOutput(args []string, stdout, stderr io.Writer) int {
 	cfg, err := parseObserveConfig(args)
 	if err != nil {
 		refuse(stderr, "%v", err)
 		return statusSyntax
 	}
-	if err := executeObserve(context.Background(), cfg); err != nil {
+	if err := executeObserve(context.Background(), cfg, stdout, stderr); err != nil {
 		refuse(stderr, "%v", err)
 		return statusRefused
 	}
@@ -234,7 +239,7 @@ type hostObserver struct {
 	observerErr  error
 }
 
-func executeObserve(ctx context.Context, cfg observeConfig) error {
+func executeObserve(ctx context.Context, cfg observeConfig, stdout, stderr io.Writer) error {
 	obsFD, err := openDirectory(cfg.obsDir)
 	if err != nil {
 		return fmt.Errorf("open observation directory: %w", err)
@@ -313,21 +318,7 @@ func executeObserve(ctx context.Context, cfg observeConfig) error {
 		UID:          cfg.serviceUID,
 	}
 
-	obs := &hostObserver{
-		cfg:          cfg,
-		orig:         orig,
-		unitService:  unitService,
-		obsFD:        obsFD,
-		objectsFD:    objectsFD,
-		stageFD:      stageFD,
-		evidenceFD:   evidenceFD,
-		slotEpochs:   make(map[slotMapKey]uint64),
-		activeSlots:  make(map[slotMapKey]*activeSlotState),
-		lastMainSlot: make(map[cycleKey]*activeSlotState),
-		activeSteps:  make(map[slotMapKey]*activeStepState),
-		objects:      make(map[string]objectMeta),
-		interfaces:   []string{},
-	}
+	obs := newHostObserver(cfg, orig, unitService, obsFD, objectsFD, stageFD, evidenceFD)
 	if err := obs.openStreams(); err != nil {
 		obs.closeStreams()
 		return err
@@ -359,20 +350,14 @@ func executeObserve(ctx context.Context, cfg observeConfig) error {
 	}()
 
 	projBegin := obs.nextTick()
-	rawDigest, filteredDigest, filteredBytes, filteredRows, runErr := obs.runConfinedUnit(runCtx, sockPath)
+	rawDigest, filteredDigest, filteredBytes, filteredRows, runErr := obs.runConfinedUnit(runCtx, sockPath, stdout, stderr)
 	_ = ln.Close()
 	<-acceptDone
 	connWG.Wait()
 	projEnd := obs.nextTick()
 
-	if runErr != nil {
-		return runErr
-	}
-	if obs.observerErr != nil {
-		return obs.observerErr
-	}
-	if !obs.unitCaptured {
-		return errors.New("unit never connected to observer socket")
+	if err := observePostJoinGate(obs, runErr); err != nil {
+		return err
 	}
 
 	preReturnTick := obs.nextTick()
@@ -401,7 +386,44 @@ func executeObserve(ctx context.Context, cfg observeConfig) error {
 		return err
 	}
 
-	return obs.invokeVerify(ctx, filteredDigest)
+	return obs.invokeVerify(ctx, filteredDigest, stdout, stderr)
+}
+
+// observePostJoinGate is the decision executeObserve takes after the accept loop and every connection worker are
+// joined and before anything is published or verified: runErr is the confined unit's result. A non-nil result
+// ends the observation there.
+func observePostJoinGate(obs *hostObserver, runErr error) error {
+	if runErr != nil {
+		return runErr
+	}
+	if obs.observerErr != nil {
+		return obs.observerErr
+	}
+	if !obs.unitCaptured {
+		return errors.New("unit never connected to observer socket")
+	}
+	return nil
+}
+
+// newHostObserver returns the observer executeObserve serves the fence socket with: cfg and orig as executeObserve
+// derived them, the launched unit's exact service name unitService, the four borrowed directory descriptors, empty
+// state maps and no captured unit.
+func newHostObserver(cfg observeConfig, orig privateOriginal, unitService string, obsFD, objectsFD, stageFD, evidenceFD int) *hostObserver {
+	return &hostObserver{
+		cfg:          cfg,
+		orig:         orig,
+		unitService:  unitService,
+		obsFD:        obsFD,
+		objectsFD:    objectsFD,
+		stageFD:      stageFD,
+		evidenceFD:   evidenceFD,
+		slotEpochs:   make(map[slotMapKey]uint64),
+		activeSlots:  make(map[slotMapKey]*activeSlotState),
+		lastMainSlot: make(map[cycleKey]*activeSlotState),
+		activeSteps:  make(map[slotMapKey]*activeStepState),
+		objects:      make(map[string]objectMeta),
+		interfaces:   []string{},
+	}
 }
 
 func ensureOwnedDirMode(dirfd int, mode uint32) error {
@@ -515,7 +537,7 @@ func (o *hostObserver) nextTickLocked() uint64 {
 	return o.tickSeq
 }
 
-func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string) (rawDigest, filteredDigest string, filteredBytes []byte, filteredRows uint64, err error) {
+func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string, pubOut, pubErr io.Writer) (rawDigest, filteredDigest string, filteredBytes []byte, filteredRows uint64, err error) {
 	workspace := os.Getenv("GITHUB_WORKSPACE")
 	if !cleanAbsolute(workspace) {
 		return "", "", nil, 0, errors.New("GITHUB_WORKSPACE is not set")
@@ -553,15 +575,11 @@ func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string) (ra
 		"-test.v=test2json", "-test.timeout=40m", "-test.run=^TestMigrationRehearsal$",
 	}
 
-	cmd := exec.CommandContext(ctx, "systemd-run", unitArgs...)
-	cmd.Stderr = os.Stderr
-	stdout, err := cmd.StdoutPipe()
+	proc, err := observerLaunch(pubErr).start(ctx, launchCommand{Path: "systemd-run", Args: unitArgs})
 	if err != nil {
-		return "", "", nil, 0, fmt.Errorf("open systemd-run stdout pipe: %w", err)
+		return "", "", nil, 0, err
 	}
-	if err := cmd.Start(); err != nil {
-		return "", "", nil, 0, fmt.Errorf("start systemd-run: %w", err)
-	}
+	stdout := proc.stdout()
 
 	rawHash := sha256.New()
 	filteredHash := sha256.New()
@@ -571,7 +589,7 @@ func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string) (ra
 	for {
 		line, rerr := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if perr := processTest2JSONLine(line, &filteredBuf, filteredHash, &filteredRows); perr != nil && parseErr == nil {
+			if perr := processTest2JSONLine(line, &filteredBuf, filteredHash, &filteredRows, pubOut); perr != nil && parseErr == nil {
 				parseErr = perr
 			}
 		}
@@ -584,7 +602,7 @@ func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string) (ra
 		}
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := proc.wait()
 	if waitErr != nil {
 		return "", "", nil, 0, fmt.Errorf("confined rehearsal unit failed: %w", waitErr)
 	}
@@ -594,7 +612,46 @@ func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string) (ra
 	return hex.EncodeToString(rawHash.Sum(nil)), hex.EncodeToString(filteredHash.Sum(nil)), filteredBuf.Bytes(), filteredRows, nil
 }
 
-func processTest2JSONLine(line []byte, out *bytes.Buffer, h hash.Hash, rows *uint64) error {
+// observerLaunch returns the launch runner runConfinedUnit starts the confined unit with; stderr is the public standard
+// error runConfinedUnit was given. Rows replace it for their own duration.
+var observerLaunch = func(stderr io.Writer) launchRunner { return directLaunchRunner{stderr: stderr} }
+
+// directLaunchRunner starts the confined unit as runConfinedUnit always started it: cmd.Path looked up as given, the
+// observer's own environment, and the client's standard error sent to stderr.
+type directLaunchRunner struct {
+	stderr io.Writer
+}
+
+func (r directLaunchRunner) start(ctx context.Context, c launchCommand) (launchProcess, error) {
+	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
+	cmd.Stderr = r.stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("open systemd-run stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start systemd-run: %w", err)
+	}
+	return directLaunchProcess{cmd: cmd, out: stdout}, nil
+}
+
+func (directLaunchRunner) output(context.Context, launchCommand) ([]byte, error) {
+	return nil, errObserveNotImplemented
+}
+
+// directLaunchProcess is a client directLaunchRunner started.
+type directLaunchProcess struct {
+	cmd *exec.Cmd
+	out io.Reader
+}
+
+func (p directLaunchProcess) stdout() io.Reader { return p.out }
+
+func (p directLaunchProcess) wait() error { return p.cmd.Wait() }
+
+func (directLaunchProcess) kill() error { return errObserveNotImplemented }
+
+func processTest2JSONLine(line []byte, out *bytes.Buffer, h hash.Hash, rows *uint64, stdout io.Writer) error {
 	var ev struct {
 		Action  string  `json:"Action"`
 		Package string  `json:"Package"`
@@ -606,7 +663,7 @@ func processTest2JSONLine(line []byte, out *bytes.Buffer, h hash.Hash, rows *uin
 		return err
 	}
 	if ev.Output != "" {
-		_, _ = io.WriteString(os.Stdout, ev.Output)
+		_, _ = io.WriteString(stdout, ev.Output)
 	}
 	switch ev.Action {
 	case "run", "pass", "fail", "skip":
@@ -788,7 +845,7 @@ func (o *hostObserver) ensureUnitIdentityLocked(ctx context.Context, peerPID int
 	}
 
 	var cgSt unix.Stat_t
-	if err := unix.Stat(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(cgPath, "/")), &cgSt); err != nil {
+	if err := unix.Stat(filepath.Join(observerCgroupRoot, strings.TrimPrefix(cgPath, "/")), &cgSt); err != nil {
 		return fmt.Errorf("stat unit cgroup: %w", err)
 	}
 	var nsSt unix.Stat_t
@@ -1216,7 +1273,7 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 }
 
 func (o *hostObserver) readUnitProcsLocked() ([]privateProc, error) {
-	procsFile := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(o.cgroupRel, "/"), "cgroup.procs")
+	procsFile := filepath.Join(observerCgroupRoot, strings.TrimPrefix(o.cgroupRel, "/"), "cgroup.procs")
 	raw, err := os.ReadFile(procsFile)
 	if err != nil {
 		return nil, fmt.Errorf("read cgroup.procs: %w", err)
@@ -1411,7 +1468,7 @@ func (o *hostObserver) probeUnitHealthLocked(ctx context.Context, slot *activeSl
 }
 
 func fetchHealthInNetns(ctx context.Context, netnsFD int, port uint16) ([]byte, string, error) {
-	conn, err := dialInNetns(ctx, netnsFD, port)
+	conn, err := observerHealthDial(ctx, netnsFD, port)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1694,7 +1751,7 @@ func (o *hostObserver) transferCustody() error {
 	return nil
 }
 
-func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) error {
+func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string, stdout, stderr io.Writer) error {
 	workspace := os.Getenv("GITHUB_WORKSPACE")
 	if !cleanAbsolute(workspace) {
 		return errors.New("GITHUB_WORKSPACE is not set")
@@ -1768,8 +1825,8 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string) 
 
 	wrapper := filepath.Join(workspace, "hack", "migration-evidence")
 	cmd := exec.CommandContext(ctx, wrapper, operationVerify, o.cfg.evidenceDir, o.cfg.revision, o.cfg.stageDir)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	cmd.ExtraFiles = []*os.File{obsFile, oracleR}
 	tmpDir := os.Getenv("TMPDIR")
 	if tmpDir == "" {
@@ -2220,7 +2277,7 @@ func sha256StringHex(s string) string {
 }
 
 func readProcCgroup(pid int) (string, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	data, err := readProcEntry(pid, "cgroup")
 	if err != nil {
 		return "", err
 	}
@@ -2233,7 +2290,7 @@ func readProcCgroup(pid int) (string, error) {
 }
 
 func readProcBirthTicks(pid int) (uint64, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	data, err := readProcEntry(pid, "stat")
 	if err != nil {
 		return 0, err
 	}
