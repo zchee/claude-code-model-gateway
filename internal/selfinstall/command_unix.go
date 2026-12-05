@@ -125,15 +125,25 @@ func acquireHomeLock(home, gatewayHome string) (*homeLock, error) {
 	}, nil
 }
 
-// releaseHomeLock marks the lock released and closes its descriptor, dropping the flock.
-func releaseHomeLock(lock *homeLock) {
+// releaseHomeLock marks the lock released, unlocks the flock on the descriptor that took it and then closes that
+// descriptor. A child forked while the lock was held shares the descriptor's open file description, and closing
+// alone would leave the flock held until every reference to that description is closed: the child drops its copy
+// only when it closes it or, the descriptor being close-on-exec, when it executes. The explicit unlock frees the
+// flock at once. A failed unlock is returned with its cause, because the lock may then still be held.
+func releaseHomeLock(lock *homeLock) error {
 	if lock == nil {
-		return
+		return nil
 	}
 	lock.released.Store(true)
-	if lock.file != nil {
-		_ = lock.file.Close()
+	if lock.file == nil {
+		return nil
 	}
+	var unlockErr error
+	if _, err := retryEINTR(func() (int, error) { return 0, unix.Flock(int(lock.file.Fd()), unix.LOCK_UN) }); err != nil {
+		unlockErr = &prefixedPathError{prefix: diagReleasePrefix, err: &fs.PathError{Op: "unlock", Path: lock.home, Err: err}}
+	}
+	_ = lock.file.Close()
+	return unlockErr
 }
 
 // revalidateHomeLock verifies that lock is still active, matches home and gatewayHome, and refers to the same

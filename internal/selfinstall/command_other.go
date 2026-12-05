@@ -37,7 +37,7 @@ func acquireHomeLock(home, _ string) (*homeLock, error) {
 }
 
 // releaseHomeLock is a no-op on non-Unix platforms.
-func releaseHomeLock(*homeLock) {}
+func releaseHomeLock(*homeLock) error { return nil }
 
 // revalidateHomeLock always reports false on non-Unix platforms.
 func revalidateHomeLock(*homeLock, string, string) bool { return false }

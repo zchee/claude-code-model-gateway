@@ -49,6 +49,7 @@ const (
 
 	diagBusyPrefix    = "model-gateway publication is busy at "
 	diagLockPrefix    = "cannot lock model-gateway publication at "
+	diagReleasePrefix = "cannot release model-gateway publication at "
 	diagPublishPrefix = "cannot publish model-gateway command launcher at "
 )
 
@@ -112,8 +113,11 @@ func Eligible(resolver paths.Resolver) (bool, error) {
 	return !legacy, nil
 }
 
-// WithEligibleHome repeats eligibility under the publication lock and holds it through the operation.
-func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation func(context.Context) error) error {
+// WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
+// work must not outlive the call: the release is attempted once the operation and its deferred work have returned, on
+// every path that took the lock, a panic included. A release that fails on a returning path is reported first, joined
+// with the call's own error.
+func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation func(context.Context) error) (err error) {
 	allowed, err := Eligible(resolver)
 	if err != nil {
 		return err
@@ -137,7 +141,11 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		return err
 	}
 	defer func() {
-		releaseHomeLock(lock)
+		// The failed release leads the join: callers format the first message or the first *fs.PathError of the
+		// chain, and the release's diagnostic must survive that formatting beside the call's own error.
+		if releaseErr := releaseHomeLock(lock); releaseErr != nil {
+			err = errors.Join(releaseErr, err)
+		}
 	}()
 
 	allowed, err = Eligible(resolver)
