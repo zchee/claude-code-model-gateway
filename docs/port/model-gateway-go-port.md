@@ -550,9 +550,12 @@ the operator.
 | 5 Commit | mark the journal `committed`. The Go plugin's SessionStart publisher rewrites launchers only when a committed journal exists, so it is inert before commit and after rollback | — |
 
 `migrate --rollback` stops the Go supervisor it started (authenticated stop) and then, per journaled file: if the current
-bytes equal the post-image, restore the pre-image exactly (or delete a file that was absent); else if only gateway-owned
-entries differ from the post-image, restore those entries and keep the other edits; else leave the file and report the
-conflict. The stop marker and the stable binary are restored the same way. Rollback therefore returns the home to the
+bytes equal the post-image, restore the pre-image exactly (or delete a file that was absent); if the file already matches
+its pre-image, leave it; else, for any file but a settings file, leave the file and report the conflict. For an edited
+settings file, compare its `hooks` member with the post-image. Ignore object member order, not array order. If they
+match, restore the pre-image's `hooks` member (or remove it if it was absent) and keep the edits outside `hooks`.
+Otherwise, or if a name inside `hooks` repeats with different values, leave the file untouched and report a conflict.
+The stop marker and the stable binary are restored the same way. Rollback therefore returns the home to the
 state in which `migrate` found it, which is "stopped by the operator": the Node `stop` of the runbook wrote the marker
 before `migrate` ran (`lib/commands.js:2951-2953`), so the marker cannot say whether the gateway was serving before the
 maintenance window, and rollback does not guess. It starts nothing, marks the journal `rolled-back`, and prints the
