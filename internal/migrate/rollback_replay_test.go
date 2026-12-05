@@ -464,8 +464,11 @@ func rbrFacts(fam rbrFamily, col rbrColumn, gen string) []string {
 	case rbrForeignFam:
 		return []string{"foreign"}
 	case rbrProbe:
-		if col == rbrError {
+		switch col {
+		case rbrError:
 			return []string{rbrProbeCause}
+		case rbrUnknown:
+			return []string{"holder identity could not be established"}
 		}
 	}
 	return nil
@@ -1269,6 +1272,9 @@ type rbrWant struct {
 	conflicts, preserved []string
 	// restoreCalls lists, in order, the settings paths RestoreHooks must be called for.
 	restoreCalls []string
+	// anyRestoreCalls leaves the RestoreHooks calls unchecked, for a row whose contract does not say whether the
+	// engine consults RestoreHooks before it keeps a third image.
+	anyRestoreCalls bool
 	// final gives the expected end state of targets that do not end at their pre-migration state.
 	final map[string]rbrFileState
 }
@@ -1342,7 +1348,7 @@ func rbrAssertRolledBack(t *testing.T, h *rbrHome, res rbrResult, prefix []byte,
 	if diff := gocmp.Diff(want.stops, f.stopCalls, cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("Stop calls mismatch (-want +got):\n%s", diff)
 	}
-	if diff := gocmp.Diff(want.restoreCalls, f.restoreCalls, cmpopts.EquateEmpty()); diff != "" {
+	if diff := gocmp.Diff(want.restoreCalls, f.restoreCalls, cmpopts.EquateEmpty()); !want.anyRestoreCalls && diff != "" {
 		t.Errorf("RestoreHooks calls mismatch (-want +got):\n%s", diff)
 	}
 	events := h.events(t)
@@ -2203,7 +2209,11 @@ func TestRollbackKeepsThirdImage(t *testing.T) {
 		"error: open restore of a later link-group member keeps its third image and reports a conflict": {
 			opts: rbrHomeOptions{endState: "keep-stopped", full: true, linkGroup: true},
 			prepare: func(t *testing.T, h *rbrHome) (rbrWant, []string) {
-				return rbrThirdOpenRestore(t, h, h.f.regShared)
+				// The contract requires the third image kept and the conflict recorded; it does not say whether a
+				// third settings image of a later member is first offered to RestoreHooks.
+				want, kept := rbrThirdOpenRestore(t, h, h.f.regShared)
+				want.anyRestoreCalls = true
+				return want, kept
 			},
 		},
 		"error: open restore of a link-group member whose bytes match but whose link is broken records conflicts": {
