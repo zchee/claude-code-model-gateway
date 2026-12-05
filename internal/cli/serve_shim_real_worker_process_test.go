@@ -186,6 +186,8 @@ func TestGatewayFixtureHelper(t *testing.T) {
 
 		cliPLInheritorHelper: cliPLInheritorChild,
 		cliPLCommandHelper:   cliPLCommandChild,
+
+		cli.MigrateInstallLockTakerHelper: cli.MigrateInstallLockTakerChild,
 	})
 }
 
