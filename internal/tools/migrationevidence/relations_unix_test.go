@@ -17,6 +17,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -207,6 +208,27 @@ func evidenceMoreTPendingManifest(t *testing.T, r *rehEvTRows) *rehEvTFileRow {
 		t.Fatalf("the foreign-generation manifest row is not the captured manifest unchanged: %+v", f)
 	}
 	return f
+}
+
+// evVerTIndependentJournals gives the foreign-generation control a pending journal of its own: the second pair of
+// manifest and events digests, each regular and equal before and after. It fails the fixture unless both controls
+// report the captured pair unchanged first, so afterwards the two controls share no digest.
+func evVerTIndependentJournals(t *testing.T, r *rehEvTRows) {
+	t.Helper()
+	captured := map[string]string{"manifest": rehEvTManifest, "events": rehEvTEvents}
+	other := map[string]string{"manifest": rehEvTOtherManifest, "events": rehEvTOtherEvents}
+	for _, step := range []string{"wrong-end-state", "foreign-generation"} {
+		for role, digest := range captured {
+			f := r.fileRow(t, "neither", "start", step, role)
+			if want := rehEvTRegular(digest); f.Result != "unchanged" || !gocmp.Equal(f.Before, want) || !gocmp.Equal(f.After, want) {
+				t.Fatalf("the %s row at neither/start %s is not the captured %s unchanged: %+v", role, step, digest, f)
+			}
+		}
+	}
+	for role, digest := range other {
+		f := r.fileRow(t, "neither", "start", "foreign-generation", role)
+		f.Before, f.After = rehEvTRegular(digest), rehEvTRegular(digest)
+	}
 }
 
 func TestEvidencePublicRelations(t *testing.T) {
@@ -409,6 +431,189 @@ func TestEvidencePublicRelations(t *testing.T) {
 			}
 			if !tt.ok && status == 0 {
 				t.Error("checkPublic = 0, want nonzero")
+			}
+		})
+	}
+}
+
+// evVerTCheckPublic writes files into a fresh fixture and runs checkPublic on it synchronously under the private rows'
+// fail-stop watchdog, so no call outlives the row. It fails the row when any watched directory changed and reports
+// false when the call panicked.
+func evVerTCheckPublic(t *testing.T, files map[string][]byte) (int, bool) {
+	t.Helper()
+	fx := rehEvTNewFixture(t, files)
+	held := fx.hold(t)
+	before := rehEvTObserveAll(t, held)
+	var status int
+	disarm := rehEvPrivTArm()
+	returned := rehEvPrivTRecover(t, "checkPublic", func() { status = checkPublic(fx.target, rehEvTRevision) })
+	disarm()
+	rehEvTUnchanged(t, before, rehEvTObserveAll(t, held))
+	return status, returned
+}
+
+// TestEvidenceVerifierPublicRows holds the end-to-end public rows of the pending controls and of the listener-only
+// control, each a one-change edit of the numbered specimen.
+func TestEvidenceVerifierPublicRows(t *testing.T) {
+	tests := map[string]struct {
+		rows func(t *testing.T, r *rehEvTRows)
+		ok   bool
+	}{
+		// Pending controls with independent journals. Each control starts from its own captured pending start, so the
+		// two report different digests; each must still report both journal roles regular and unchanged.
+
+		// Catches a check that still requires both pending controls to start from the same journal bytes: every
+		// journal image is regular and equal before and after, and the controls share no digest.
+		"success: pending controls start from independent journals with distinct digests": {
+			rows: evVerTIndependentJournals,
+			ok:   true,
+		},
+		// Catches a check that takes the roles a control reports as the roles it must report: the independent second
+		// control reports its manifest but no events row.
+		"error: an independent pending control reports no events row": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				evVerTIndependentJournals(t, r)
+				i := r.fileIndex(t, "neither", "start", "foreign-generation", "events")
+				r.files = slices.Delete(r.files, i, i+1)
+			},
+		},
+		// Catches a check that compares a control's images with each other but not their kind: the independent
+		// second control reports its manifest absent before and after, labelled unchanged.
+		"error: an independent pending control reports its manifest absent": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				evVerTIndependentJournals(t, r)
+				f := r.fileRow(t, "neither", "start", "foreign-generation", "manifest")
+				f.Before, f.After = rehEvTAbsent(), rehEvTAbsent()
+			},
+		},
+		// Catches a check that requires only the image before each control to be regular: the independent second
+		// control's events after-image alone changes to other regular bytes, labelled replaced.
+		"error: an independent pending control changes only its events after-image": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				evVerTIndependentJournals(t, r)
+				f := r.fileRow(t, "neither", "start", "foreign-generation", "events")
+				f.After = rehEvTRegular(rehEvTEvents)
+				f.Result = "replaced"
+			},
+		},
+		// Catches a check that compares only the digests of one control's images: the independent second control's
+		// manifest keeps its bytes but changes mode, labelled replaced.
+		"error: an independent pending control changes its manifest mode": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				evVerTIndependentJournals(t, r)
+				f := r.fileRow(t, "neither", "start", "foreign-generation", "manifest")
+				f.After.Mode = 0o644
+				f.Result = "replaced"
+			},
+		},
+		// Catches a check that compares only the digests of one control's images: the independent second control's
+		// events become a symbolic link with the same digest, labelled replaced.
+		"error: an independent pending control changes its events kind": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				evVerTIndependentJournals(t, r)
+				f := r.fileRow(t, "neither", "start", "foreign-generation", "events")
+				f.After = rehEvTImage{Kind: "symlink", Mode: 0o600, SHA256: new(rehEvTOtherEvents), Link: new("journal/events.jsonl")}
+				f.Result = "replaced"
+			},
+		},
+
+		// The end-to-end positive of the occupied-port control: it reports the occupied listener with exit status 1,
+		// empty stdout, the occupied refusal and no finding, whatever label the specimen gives the control.
+		"success: node-listener-only reports the occupied listener": {
+			rows: func(t *testing.T, r *rehEvTRows) {
+				c := r.caseRow(t, "neither", "start", "node-listener-only")
+				if c.Generation != nil || c.Exit == nil || *c.Exit != 1 || c.Stdout != rehEvTEmpty || c.Stderr != rehEvTOccupied || len(c.Diagnoses) != 0 {
+					t.Fatalf("fixture fault: the listener-only control is not the occupied refusal: %+v", c)
+				}
+				c.Listener = "occupied"
+			},
+			ok: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := rehEvTBasePlan(t).assemble()
+			tt.rows(t, r)
+			status, ok := evVerTCheckPublic(t, r.render(t))
+			if !ok {
+				return
+			}
+			if tt.ok && status != 0 {
+				t.Errorf("checkPublic = %d, want 0", status)
+			}
+			if !tt.ok && status == 0 {
+				t.Error("checkPublic = 0, want nonzero")
+			}
+		})
+	}
+}
+
+// evVerTUnchangedFiles returns one regular file row per role, equal before and after and labelled unchanged, each
+// with its own literal digest.
+func evVerTUnchangedFiles(roles ...string) []*fileRow {
+	rows := make([]*fileRow, 0, len(roles))
+	for i, role := range roles {
+		img := image{Kind: "regular", Mode: 0o600, SHA256: fmt.Sprintf("%064x", i+1)}
+		rows = append(rows, &fileRow{Role: role, Before: img, After: img, Result: "unchanged"})
+	}
+	return rows
+}
+
+// evVerTCell is one independently written case cell of neither/start: a row, its file rows and the step the public
+// check joins them into.
+func evVerTCell(name, listener string) (cycleKey, *step) {
+	exit := uint64(0)
+	r := &caseRow{Case: "neither", Branch: "start", Step: name, Seq: 1, Role: "fixture", Exit: &exit, Stdout: emptyDigestLiteral, Stderr: emptyDigestLiteral, Listener: listener}
+	s := &step{row: r}
+	if name == "node-listener-only" {
+		r.Role = "go"
+		exit = 1
+		r.Stderr = occupiedDigestLiteral
+		s.files = evVerTUnchangedFiles("hosts", "user", "local", "shared", "registered-local", "registered-shared", "process-env")
+	}
+	return cycleKey{name: "neither", branch: "start"}, s
+}
+
+// The digests the cells carry, written out rather than taken from the unit: the empty stream and the occupied-port
+// refusal "model-gateway: migration refused: gateway port is occupied.\n".
+const (
+	emptyDigestLiteral    = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	occupiedDigestLiteral = "c04e315a5a4b7601328d3146a64e84793c48428f1fe50932cbce28045f6d7ea2"
+)
+
+// TestEvidenceListenerCells checks the listener label of single case cells through the two public checks a case row
+// passes on its own, checkCaseRow and checkStep, so each row decides on exactly one label.
+func TestEvidenceListenerCells(t *testing.T) {
+	tests := map[string]struct {
+		step, listener string
+		ok             bool
+	}{
+		// Catches a check that refuses the occupied label at the listener-only control.
+		"success: a listener-only cell reports the occupied listener": {step: "node-listener-only", listener: "occupied", ok: true},
+		// Catches a check that accepts the old Node label at the listener-only control, or aliases occupied to Node
+		// there.
+		"error: a listener-only cell reports the Node listener": {step: "node-listener-only", listener: "node"},
+		// The control of the next row: the same node-start cell with the Node listener it requires.
+		"success: a node-start cell reports the Node listener": {step: "node-start", listener: "node", ok: true},
+		// Catches a check that aliases the occupied label to Node everywhere: a genuine Node start reports occupied.
+		"error: a node-start cell reports the occupied listener": {step: "node-start", listener: "occupied"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			k, s := evVerTCell(tt.step, tt.listener)
+			var err error
+			if !rehEvPrivTRecover(t, "checkCaseRow and checkStep", func() {
+				if err = checkCaseRow(s.row); err == nil {
+					err = checkStep(k, s)
+				}
+			}) {
+				return
+			}
+			if tt.ok && err != nil {
+				t.Errorf("the %s cell with listener %q is refused: %v; want it accepted", tt.step, tt.listener, err)
+			}
+			if !tt.ok && err == nil {
+				t.Errorf("the %s cell with listener %q is accepted; want a refusal", tt.step, tt.listener)
 			}
 		})
 	}

@@ -269,6 +269,31 @@ type privateOracle struct {
 	MinProjectionRows    uint64
 }
 
+// candidateReadBounds bounds the read of each candidate file and names the read that takes its bytes. A zero byte or
+// row bound is no bound: the public reader and the observer pass none.
+type candidateReadBounds struct {
+	// fileBytes is the most bytes one candidate file may hold.
+	fileBytes int64
+	// fileRows is the most lines one candidate file may hold.
+	fileRows int
+	// read takes the next bytes of an opened candidate, as read(2) does.
+	read func(fd int, p []byte) (int, error)
+	// nameID returns the device and inode the name currently has below the directory, without following a link.
+	nameID func(dirfd int, name string) (dev, ino uint64, err error)
+}
+
+// privateVerifyIO is what one verification uses for its file input and its status publication: the bounds and the
+// read of the candidate files, and the descriptor operations that publish the status.
+type privateVerifyIO struct {
+	candidates candidateReadBounds
+	status     privateStatusOps
+}
+
+// defaultPrivateVerifyIO returns the production bounds and the system calls themselves.
+func defaultPrivateVerifyIO() privateVerifyIO {
+	return privateVerifyIO{candidates: defaultCandidateReadBounds(), status: defaultPrivateStatusOps()}
+}
+
 // Private observation file names and collection ceilings.
 const (
 	privateSlotsName       = "slots.jsonl"
@@ -718,7 +743,13 @@ func parsePrivateProjectionRecord(raw []byte) (privateProjectionRecord, error) {
 // verifyFullPrivate validates one closed candidate set against the preopened observation source and independent
 // oracle, writing exclusive 0600 "verified\n" status only after all checks pass. It writes at most one
 // "migration-evidence: <class>\n" line to stderr and never writes to stdout or modifies outside trees.
-func verifyFullPrivate(args []string, source observationSource, oracle privateOracle, _, stderr io.Writer) int {
+func verifyFullPrivate(args []string, source observationSource, oracle privateOracle, stdout, stderr io.Writer) int {
+	return verifyFullPrivateWith(args, source, oracle, defaultPrivateVerifyIO(), stdout, stderr)
+}
+
+// verifyFullPrivateWith is verifyFullPrivate with the candidate read bounds and the status publication operations
+// passed in.
+func verifyFullPrivateWith(args []string, source observationSource, oracle privateOracle, vio privateVerifyIO, _, stderr io.Writer) int {
 	emit := func(code int, class string) int {
 		if stderr != nil {
 			_, _ = io.WriteString(stderr, "migration-evidence: "+class+"\n")
@@ -736,7 +767,7 @@ func verifyFullPrivate(args []string, source observationSource, oracle privateOr
 		return emit(statusRefused, privateClassInvalidSource)
 	}
 
-	evDir, ev, goTestDigest, err := readCandidatesForVerify(inv.evidence, inv.revision)
+	evDir, ev, goTestDigest, err := readCandidatesForVerify(inv.evidence, inv.revision, vio.candidates)
 	if err != nil {
 		return emit(statusRefused, privateClassInvalidCandidates)
 	}
@@ -768,10 +799,10 @@ func verifyFullPrivate(args []string, source observationSource, oracle privateOr
 		return emit(statusRefused, privateClassContainmentMismatch)
 	}
 
-	if err := createPrivateStatusMarker(evDir); err != nil {
+	if err := createPrivateStatusMarkerWith(evDir, vio.status); err != nil {
 		return emit(statusRefused, privateClassStatusPublication)
 	}
-	if err := syncDirectory(evDir); err != nil {
+	if err := syncDirectory(evDir, vio.status); err != nil {
 		return emit(statusRefused, privateClassStatusPublication)
 	}
 	return 0

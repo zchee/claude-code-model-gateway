@@ -23,9 +23,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 )
 
@@ -385,6 +388,502 @@ func TestPrivateVerifierEndToEnd(t *testing.T) {
 			var st unix.Stat_t
 			if err := unix.Stat(filepath.Join(s.fx.evidence, "status"), &st); err != nil {
 				t.Errorf("stat status: %v", err)
+			}
+		})
+	}
+}
+
+// The whole standard error of a verification refused for its candidates and of one refused at the publication.
+const (
+	evVerTCandidatesRefused  = "migration-evidence: invalid candidate set\n"
+	evVerTPublicationRefused = "migration-evidence: status publication failed\n"
+)
+
+// evVerTRun is one call of verifyFullPrivateWith: its status, both streams and every watched directory as observed
+// before and after the call.
+type evVerTRun struct {
+	status         int
+	stdout, stderr string
+	before, after  map[string][]rehEvTEntry
+}
+
+// evVerTVerify runs verifyFullPrivateWith on the specimen with vio on the row's own goroutine, under the private rows'
+// fail-stop watchdog: a call that outlives the ceiling ends the test process, so no call ever outlives the row. It
+// observes the tree only after the call has returned, and reports false when the call panicked.
+func evVerTVerify(t *testing.T, s *privVerTSpecimen, vio privateVerifyIO) (evVerTRun, bool) {
+	t.Helper()
+	held := s.fx.hold(t)
+	run := evVerTRun{before: rehEvTObserveAll(t, held)}
+	var stdout, stderr bytes.Buffer
+	args := []string{"verify", s.fx.evidence, rehEvTRevision, s.stage}
+	disarm := rehEvPrivTArm()
+	returned := rehEvPrivTRecover(t, "verifyFullPrivateWith", func() {
+		run.status = verifyFullPrivateWith(args, s.source, s.oracle, vio, &stdout, &stderr)
+	})
+	disarm()
+	if !returned {
+		return run, false
+	}
+	run.after = rehEvTObserveAll(t, held)
+	run.stdout, run.stderr = stdout.String(), stderr.String()
+	return run, true
+}
+
+// evVerTRefused checks a refusal with the given standard error: status 1, empty stdout and want after the call equal
+// to before, except for the entries edit changes in the expected observation.
+func evVerTRefused(t *testing.T, run evVerTRun, wantStderr string, edit func(expected map[string][]rehEvTEntry)) {
+	t.Helper()
+	if run.status != statusRefused || run.stdout != "" || run.stderr != wantStderr {
+		t.Errorf("status %d, stdout %q, stderr %q; want %d, empty stdout, stderr %q",
+			run.status, run.stdout, run.stderr, statusRefused, wantStderr)
+	}
+	expected := make(map[string][]rehEvTEntry, len(run.before))
+	for dir, entries := range run.before {
+		expected[dir] = slices.Clone(entries)
+	}
+	if edit != nil {
+		edit(expected)
+	}
+	rehEvTUnchanged(t, expected, run.after)
+}
+
+// evVerTPublished checks a clean positive: status 0, no output, and exactly one new entry, the 0600 single-link
+// status file of the test's user holding exactly "verified\n", with every other entry unchanged.
+func evVerTPublished(t *testing.T, s *privVerTSpecimen, run evVerTRun) {
+	t.Helper()
+	if run.status != 0 || run.stdout != "" || run.stderr != "" {
+		t.Errorf("status %d, stdout %q, stderr %q; want 0 and no output", run.status, run.stdout, run.stderr)
+	}
+	written := rehEvTConsumeCreated(t, run.before, run.after, s.fx.evidence, "status")
+	if written == nil {
+		t.Fatal("the status marker was not created")
+	}
+	want := rehEvTEntry{
+		Name: "status", Type: "regular", Perm: 0o600, Nlink: 1, Dev: written.Dev, Ino: written.Ino,
+		UID: uint32(os.Geteuid()), Data: "verified\n",
+	}
+	if diff := gocmp.Diff(want, *written); diff != "" {
+		t.Errorf("the published status (-want +got):\n%s", diff)
+	}
+}
+
+// evVerTSetEntry applies change to the one entry name of dir in an expected observation.
+func evVerTSetEntry(t *testing.T, expected map[string][]rehEvTEntry, dir, name string, change func(*rehEvTEntry)) {
+	t.Helper()
+	for i := range expected[dir] {
+		if expected[dir][i].Name == name {
+			change(&expected[dir][i])
+			return
+		}
+	}
+	t.Fatalf("fixture fault: no entry %s in %s", name, dir)
+}
+
+// evVerTCandidateShape returns the largest byte count and the most lines of any of the six candidates, read from the
+// files in the specimen's evidence directory.
+func evVerTCandidateShape(t *testing.T, s *privVerTSpecimen) (maxBytes int64, maxRows int) {
+	t.Helper()
+	for _, name := range []string{"runner.json", "cases.jsonl", "files.jsonl", "hooks.jsonl", "containment.json", "go-test.jsonl"} {
+		data, err := os.ReadFile(filepath.Join(s.fx.evidence, name))
+		if err != nil {
+			t.Fatalf("fixture fault: read %s: %v", name, err)
+		}
+		maxBytes = max(maxBytes, int64(len(data)))
+		maxRows = max(maxRows, bytes.Count(data, []byte{'\n'}))
+	}
+	if maxBytes < 2 || maxRows < 2 {
+		t.Fatalf("fixture fault: the candidates hold at most %d bytes and %d lines", maxBytes, maxRows)
+	}
+	return maxBytes, maxRows
+}
+
+func TestPrivateVerifierCandidateBounds(t *testing.T) {
+	const target = "cases.jsonl"
+	tests := map[string]struct {
+		// bounds returns the byte and row bound of each candidate from the specimen's largest candidate; without it
+		// the row runs with the production bounds.
+		bounds func(maxBytes int64, maxRows int) (int64, int)
+		// arrange changes the specimen before the call; mutate runs once inside the read of cases.jsonl, right
+		// after its last byte was delivered. Either may be nil.
+		arrange func(t *testing.T, s *privVerTSpecimen)
+		mutate  func(t *testing.T, s *privVerTSpecimen, path string, pinned *rehEvPrivTIdentity) func() error
+		// nameFault makes the name lookup report another inode for cases.jsonl after its read.
+		nameFault bool
+		// expect edits the expected observation after a refusal: the change the row itself made. pinned is the
+		// identity the row pinned for a replacement before it published it.
+		expect func(t *testing.T, s *privVerTSpecimen, pinned rehEvPrivTIdentity, expected map[string][]rehEvTEntry)
+		ok     bool
+	}{
+		// Catches bounds that are off by one: the largest candidate holds exactly the byte bound, and the candidate
+		// with the most lines exactly the row bound.
+		"success: byte and row bounds equal to the largest candidate": {
+			bounds: func(b int64, r int) (int64, int) { return b, r },
+			ok:     true,
+		},
+		// Catches a verification whose only cap on a candidate is the size it had when it was opened.
+		"error: the largest candidate is one byte over the byte bound": {
+			bounds: func(b int64, r int) (int64, int) { return b - 1, r },
+		},
+		// Catches a verification that bounds only the length of a line, not the number of lines.
+		"error: the candidate with the most lines is one row over the row bound": {
+			bounds: func(b int64, r int) (int64, int) { return b, r - 1 },
+		},
+		// Catches a verification that accepts a final record without its line feed.
+		"error: cases.jsonl ends without its final line feed": {
+			arrange: func(t *testing.T, s *privVerTSpecimen) {
+				data, err := os.ReadFile(filepath.Join(s.fx.evidence, target))
+				if err != nil {
+					t.Fatalf("fixture fault: read %s: %v", target, err)
+				}
+				trimmed, ok := bytes.CutSuffix(data, []byte{'\n'})
+				if !ok {
+					t.Fatalf("fixture fault: %s does not end with a line feed", target)
+				}
+				privVerTRewriteFile(t, s.fx.evidence, target, trimmed, s.fx)
+			},
+		},
+		// The control of the interposed rows: the read of cases.jsonl is interposed after its last byte but changes
+		// nothing.
+		"success: an interposed read of cases.jsonl that changes nothing": {
+			mutate: func(*testing.T, *privVerTSpecimen, string, *rehEvPrivTIdentity) func() error {
+				return func() error { return nil }
+			},
+			ok: true,
+		},
+		// Catches a verification without a check after each read: every byte of cases.jsonl was delivered, then its
+		// mode changes before the read that finds its end.
+		"error: the mode of cases.jsonl changes during its read": {
+			mutate: func(_ *testing.T, _ *privVerTSpecimen, path string, _ *rehEvPrivTIdentity) func() error {
+				return func() error { return os.Chmod(path, 0o640) }
+			},
+			expect: func(t *testing.T, s *privVerTSpecimen, _ rehEvPrivTIdentity, expected map[string][]rehEvTEntry) {
+				evVerTSetEntry(t, expected, s.fx.evidence, target, func(e *rehEvTEntry) { e.Perm = 0o640 })
+			},
+		},
+		// Catches the same check when the opened file is cut: every byte was delivered, then cases.jsonl loses its
+		// final line feed before the read that finds its end.
+		"error: cases.jsonl is cut after its last byte is read": {
+			mutate: func(_ *testing.T, _ *privVerTSpecimen, path string, _ *rehEvPrivTIdentity) func() error {
+				return func() error {
+					info, err := os.Stat(path)
+					if err != nil {
+						return err
+					}
+					return os.Truncate(path, info.Size()-1)
+				}
+			},
+			expect: func(t *testing.T, s *privVerTSpecimen, _ rehEvPrivTIdentity, expected map[string][]rehEvTEntry) {
+				evVerTSetEntry(t, expected, s.fx.evidence, target, func(e *rehEvTEntry) {
+					e.Data = strings.TrimSuffix(e.Data, "\n")
+				})
+			},
+		},
+		// Catches a verification that compares the opened file's size, mode and links but not its times: every byte
+		// of cases.jsonl was delivered, then its first byte changes in place, keeping the length, and its modification
+		// time is set to a pinned old time.
+		"error: a same-length change of cases.jsonl with a new modification time during its read": {
+			mutate: func(_ *testing.T, _ *privVerTSpecimen, path string, _ *rehEvPrivTIdentity) func() error {
+				return func() error { return evVerTOverwriteAged(path, ' ') }
+			},
+			expect: func(t *testing.T, s *privVerTSpecimen, _ rehEvPrivTIdentity, expected map[string][]rehEvTEntry) {
+				evVerTSetEntry(t, expected, s.fx.evidence, target, func(e *rehEvTEntry) { e.Data = " " + e.Data[1:] })
+			},
+		},
+		// Catches a verification that checks the opened file but not the name, in isolation: nothing changes on disk,
+		// and only the name lookup of cases.jsonl reports another inode after its stable read.
+		"error: the name lookup of cases.jsonl reports another file after a stable read": {
+			nameFault: true,
+		},
+		// Catches a verification that checks the opened file but not the name it was opened by: every byte of
+		// cases.jsonl was delivered, then a copy with the same bytes and mode replaces the name.
+		"error: the name cases.jsonl is replaced during its read": {
+			mutate: func(t *testing.T, s *privVerTSpecimen, path string, pinned *rehEvPrivTIdentity) func() error {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("fixture fault: read %s: %v", target, err)
+				}
+				scratch := rehEvTRoot(t)
+				return func() error { return evVerTReplaceWithCopy(path, scratch, data, pinned) }
+			},
+			expect: func(t *testing.T, s *privVerTSpecimen, pinned rehEvPrivTIdentity, expected map[string][]rehEvTEntry) {
+				evVerTSetEntry(t, expected, s.fx.evidence, target, func(e *rehEvTEntry) {
+					if pinned.Ino == e.Ino || pinned.Dev != e.Dev {
+						t.Fatalf("fixture fault: the pinned replacement %+v is not another file of the same device as inode %d",
+							pinned, e.Ino)
+					}
+					e.Ino = pinned.Ino
+				})
+			},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := privVerTNewGoldenSpecimen(t)
+			if tt.arrange != nil {
+				tt.arrange(t, s)
+			}
+			vio := defaultPrivateVerifyIO()
+			if tt.bounds != nil {
+				maxBytes, maxRows := evVerTCandidateShape(t, s)
+				vio.candidates.fileBytes, vio.candidates.fileRows = tt.bounds(maxBytes, maxRows)
+			}
+			path := filepath.Join(s.fx.evidence, target)
+			var r *evVerTInterposed
+			var pinned rehEvPrivTIdentity
+			if tt.mutate != nil {
+				id := evVerTIdentity(t, path)
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Fatalf("fixture fault: examine %s: %v", target, err)
+				}
+				r = &evVerTInterposed{target: &id, at: int(info.Size()), mutate: tt.mutate(t, s, path, &pinned)}
+				vio.candidates.read = r.read
+			}
+			lookup := &evVerTNameLookup{}
+			if tt.nameFault {
+				lookup.faulted = target
+			}
+			vio.candidates.nameID = lookup.nameID
+			if tt.ok {
+				s.fx.watch(s.fx.evidence, map[string]int{"status": len("verified\n") + 1})
+			}
+			run, ok := evVerTVerify(t, s, vio)
+			if !ok {
+				return
+			}
+			if r != nil && (!r.mutated || r.err != nil) {
+				t.Fatalf("fixture fault: the interposed change ran %t after %d of %d bytes of %s (err %v)",
+					r.mutated, r.delivered, r.at, target, r.err)
+			}
+			if tt.ok {
+				evVerTPublished(t, s, run)
+				return
+			}
+			evVerTRefused(t, run, evVerTCandidatesRefused, func(expected map[string][]rehEvTEntry) {
+				if tt.expect != nil {
+					tt.expect(t, s, pinned, expected)
+				}
+			})
+		})
+	}
+}
+
+// TestPrivateVerifierCandidateDefaults pins the production bounds of one candidate file during verification, which
+// the rows above replace with bounds measured from the specimen.
+func TestPrivateVerifierCandidateDefaults(t *testing.T) {
+	type bounds struct {
+		FileBytes int64
+		FileRows  int
+	}
+	got := defaultCandidateReadBounds()
+	if diff := gocmp.Diff(bounds{FileBytes: 33554432, FileRows: 65536}, bounds{FileBytes: got.fileBytes, FileRows: got.fileRows}); diff != "" {
+		t.Errorf("production candidate bounds (-want +got):\n%s", diff)
+	}
+	if got.read == nil {
+		t.Error("the production candidate read is nil, want read(2)")
+	}
+}
+
+// evVerTStatusOps records the status publication's descriptor operations in order and fails a chosen one on its first
+// call only. Each record is the operation's name, with "!" appended to the one that was failed. A directory sync is
+// recorded as "syncDir" only when its descriptor is the directory with the identity dir, captured by the row before the
+// call; a sync of any other directory is recorded as "syncDir(other)" and never fails. Its close never closes
+// the status descriptor a second time: a repeated close is recorded and refused, so a wrong body cannot close a
+// descriptor number the process has reused.
+type evVerTStatusOps struct {
+	fail string
+	// dir is the evidence directory's identity, captured independently before the call.
+	dir rehEvPrivTIdentity
+	// atSyncDirFault runs right before the failing directory sync returns.
+	atSyncDirFault func() error
+
+	seq      []string
+	opens    int
+	closes   int
+	markerFD int
+	faultErr error
+}
+
+// record appends op to the sequence, marked when it is the first call of the failed operation, and reports whether
+// this call fails.
+func (o *evVerTStatusOps) record(op string) bool {
+	failing := op == o.fail && !slices.Contains(o.seq, op+"!")
+	if failing {
+		op += "!"
+	}
+	o.seq = append(o.seq, op)
+	return failing
+}
+
+func (o *evVerTStatusOps) ops() privateStatusOps {
+	o.markerFD = -1
+	return privateStatusOps{
+		open: func(dirfd int, name string, flags int, mode uint32) (int, error) {
+			fd, err := unix.Openat(dirfd, name, flags, mode)
+			if name == "status" {
+				o.record("open")
+				o.opens++
+				if err == nil {
+					o.markerFD = fd
+				}
+			}
+			return fd, err
+		},
+		write: func(fd int, p []byte) (int, error) {
+			if o.record("write") {
+				return 0, unix.EIO
+			}
+			return unix.Write(fd, p)
+		},
+		fsync: func(fd int) error {
+			if o.record("fsync") {
+				return unix.EIO
+			}
+			return unix.Fsync(fd)
+		},
+		close: func(fd int) error {
+			if fd != o.markerFD {
+				return unix.Close(fd)
+			}
+			failing := o.record("close")
+			o.closes++
+			if o.closes > 1 {
+				return unix.EBADF
+			}
+			err := unix.Close(fd)
+			if failing && err == nil {
+				return unix.EIO
+			}
+			return err
+		},
+		syncDir: func(dirfd int) error {
+			op := "syncDir"
+			var st unix.Stat_t
+			if err := unix.Fstat(dirfd, &st); err != nil || (rehEvPrivTIdentity{Dev: uint64(st.Dev), Ino: st.Ino}) != o.dir {
+				op = "syncDir(other)"
+			}
+			if o.record(op) {
+				if o.atSyncDirFault != nil {
+					o.faultErr = o.atSyncDirFault()
+				}
+				return unix.EIO
+			}
+			return unix.Fsync(dirfd)
+		},
+	}
+}
+
+func TestPrivateVerifierStatusPublication(t *testing.T) {
+	tests := map[string]struct {
+		// fail names the operation that fails on its first call.
+		fail string
+		// prefix is the exact start of the recorded operations: the publication up to and including the failed
+		// operation, then the close a failure before the close must still make. Later operations (a sync after a
+		// withdrawal) are not fixed. A positive must record exactly prefix.
+		prefix []string
+		// conflict is the content of an entry the directory sync's fault moves over the published status.
+		conflict string
+		ok       bool
+	}{
+		// The control: every operation is the system call itself, recorded, and the status is published once in the
+		// order create, write, file sync, close, directory sync.
+		"success: publication through recorded system calls in order": {
+			prefix: []string{"open", "write", "fsync", "close", "syncDir"},
+			ok:     true,
+		},
+		// Catches a publication that ignores or retries a failed write, or leaves the partial status visible.
+		"error: the marker write fails once": {
+			fail:   "write",
+			prefix: []string{"open", "write!", "close"},
+		},
+		// Catches a publication that ignores a failed sync of the status file or leaves it visible.
+		"error: the marker file sync fails once": {
+			fail:   "fsync",
+			prefix: []string{"open", "write", "fsync!", "close"},
+		},
+		// Catches a publication that ignores a failed close, leaves the status visible or closes the descriptor
+		// number again.
+		"error: the marker close fails once": {
+			fail:   "close",
+			prefix: []string{"open", "write", "fsync", "close!"},
+		},
+		// Catches a publication that ignores a failed sync of the evidence directory, syncs it before the file is
+		// closed, or leaves the status visible.
+		"error: the evidence directory sync fails once": {
+			fail:   "syncDir",
+			prefix: []string{"open", "write", "fsync", "close", "syncDir!"},
+		},
+		// Catches a withdrawal by name: when the directory sync fails, another file has already replaced the
+		// published status. The withdrawal must leave it byte for byte, and the root is not tried again.
+		"error: a conflicting entry replaces the marker before its withdrawal": {
+			fail:     "syncDir",
+			prefix:   []string{"open", "write", "fsync", "close", "syncDir!"},
+			conflict: "conflict\n",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := privVerTNewGoldenSpecimen(t)
+			o := &evVerTStatusOps{fail: tt.fail, dir: evVerTIdentity(t, s.fx.evidence)}
+			var conflictID rehEvPrivTIdentity
+			var conflictTime time.Time
+			if tt.conflict != "" {
+				scratch := rehEvTRoot(t)
+				rehEvTCreate(t, scratch, "conflict", []byte(tt.conflict), 0o640)
+				conflictTime = evVerTAge(t, filepath.Join(scratch, "conflict"))
+				conflictID = evVerTIdentity(t, filepath.Join(scratch, "conflict"))
+				o.atSyncDirFault = func() error {
+					return os.Rename(filepath.Join(scratch, "conflict"), filepath.Join(s.fx.evidence, "status"))
+				}
+			}
+			s.fx.watch(s.fx.evidence, map[string]int{"status": rehEvPrivTMarkerRead})
+			vio := defaultPrivateVerifyIO()
+			vio.status = o.ops()
+			run, ok := evVerTVerify(t, s, vio)
+			if !ok {
+				return
+			}
+			if o.faultErr != nil {
+				t.Fatalf("fixture fault: move the conflicting entry over the status: %v", o.faultErr)
+			}
+			got := o.seq
+			if !tt.ok && len(got) > len(tt.prefix) {
+				got = got[:len(tt.prefix)]
+			}
+			if diff := gocmp.Diff(tt.prefix, got); diff != "" {
+				t.Errorf("the recorded publication operations %q do not start as required (-want +got):\n%s", o.seq, diff)
+			}
+			if slices.Contains(o.seq, "syncDir(other)") {
+				t.Errorf("the recorded publication operations %q sync a directory other than the evidence directory", o.seq)
+			}
+			if o.opens != 1 || o.closes != 1 {
+				t.Errorf("the status entry was opened for creation %d times and its descriptor closed %d times; want "+
+					"exactly once each", o.opens, o.closes)
+			}
+			switch {
+			case tt.ok:
+				evVerTPublished(t, s, run)
+			case tt.conflict != "":
+				if run.status != statusRefused || run.stdout != "" || run.stderr != evVerTPublicationRefused {
+					t.Errorf("status %d, stdout %q, stderr %q; want %d, empty stdout, stderr %q",
+						run.status, run.stdout, run.stderr, statusRefused, evVerTPublicationRefused)
+				}
+				entry := rehEvTConsumeCreated(t, run.before, run.after, s.fx.evidence, "status")
+				if entry == nil {
+					t.Fatal("the conflicting entry is gone from the evidence directory")
+				}
+				want := rehEvTEntry{
+					Name: "status", Type: "regular", Perm: 0o640, Nlink: 1, Dev: conflictID.Dev,
+					Ino: conflictID.Ino, UID: uint32(os.Geteuid()), Data: tt.conflict,
+				}
+				if diff := gocmp.Diff(want, *entry); diff != "" {
+					t.Errorf("the conflicting entry after the call (-want +got):\n%s", diff)
+				}
+				if mt := rehEvPrivTModTime(t, filepath.Join(s.fx.evidence, "status")); !mt.Equal(conflictTime) {
+					t.Errorf("the conflicting entry's modification time is %v, want the unchanged %v", mt, conflictTime)
+				}
+			default:
+				evVerTRefused(t, run, evVerTPublicationRefused, nil)
 			}
 		})
 	}

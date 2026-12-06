@@ -25,10 +25,15 @@ func loadPrivateObservation(observationSource, string) (privateObservation, erro
 	return privateObservation{}, errors.ErrUnsupported
 }
 
-func readCandidatesForVerify(string, string) (*os.File, *evidence, string, error) {
+func readCandidatesForVerify(string, string, candidateReadBounds) (*os.File, *evidence, string, error) {
 	return nil, nil, "", errors.ErrUnsupported
 }
 
-func syncDirectory(*os.File) error {
+func syncDirectory(*os.File, privateStatusOps) error {
 	return errors.ErrUnsupported
+}
+
+// defaultCandidateReadBounds returns no bounds and no read: nothing is verified on these platforms.
+func defaultCandidateReadBounds() candidateReadBounds {
+	return candidateReadBounds{}
 }

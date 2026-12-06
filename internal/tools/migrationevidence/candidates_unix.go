@@ -236,33 +236,63 @@ func listCandidates(dirfd int) error {
 // exists, checks that the file is owned by the effective user, with one link and mode exactly 0600, and streams its
 // lines to add.
 func readCandidate(dirfd int, name string, add func(name string, line int, data []byte) error) error {
-	fd, st, err := openRegularAt(dirfd, name)
+	fd, st, err := openCandidate(dirfd, name)
 	if err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return err
 	}
 	defer func() { _ = unix.Close(fd) }()
+	return readLines(fd, name, st.Size, add)
+}
+
+// readCandidateBounded is readCandidate with the bounds and the read of the file passed in.
+func readCandidateBounded(dirfd int, name string, bounds candidateReadBounds, add func(name string, line int, data []byte) error) error {
+	fd, st, err := openCandidate(dirfd, name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return readLinesBounded(fd, name, st.Size, bounds, add)
+}
+
+// openCandidate opens name through openRegularAt and checks that the file is owned by the effective user, with one
+// link and mode exactly 0600. It returns the open descriptor, which the caller closes, and the file's examination;
+// on a refusal it has closed the descriptor.
+func openCandidate(dirfd int, name string) (int, unix.Stat_t, error) {
+	fd, st, err := openRegularAt(dirfd, name)
+	if err != nil {
+		return -1, st, fmt.Errorf("%s: %w", name, err)
+	}
 	mode := uint32(st.Mode)
 	switch {
 	case st.Uid != uint32(os.Geteuid()):
-		return fmt.Errorf("%s is not owned by the effective user", name)
+		err = fmt.Errorf("%s is not owned by the effective user", name)
 	case uint64(st.Nlink) != 1:
-		return fmt.Errorf("%s has more than one link", name)
+		err = fmt.Errorf("%s has more than one link", name)
 	case mode&0o7777 != 0o600:
-		return fmt.Errorf("%s does not have mode 0600", name)
+		err = fmt.Errorf("%s does not have mode 0600", name)
 	}
-	return readLines(fd, name, st.Size, add)
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, st, err
+	}
+	return fd, st, nil
 }
 
 // readLines streams the file's lines to add without their line feeds. It refuses a line longer than the record bound
 // as soon as the bound is passed, a final line without its line feed, and a file that yields more bytes than its size
 // when it was opened. That size is the only bound on the file's total; no quota is added to it.
 func readLines(fd int, name string, size int64, add func(name string, line int, data []byte) error) error {
+	return readLinesBounded(fd, name, size, candidateReadBounds{read: unix.Read}, add)
+}
+
+// readLinesBounded is readLines with the bounds and the read of the file passed in.
+func readLinesBounded(fd int, name string, size int64, bounds candidateReadBounds, add func(name string, line int, data []byte) error) error {
 	buf := make([]byte, readChunk)
 	var pending []byte
 	var total int64
 	line := 0
 	for {
-		n, err := unix.Read(fd, buf)
+		n, err := bounds.read(fd, buf)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
