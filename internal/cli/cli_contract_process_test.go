@@ -46,6 +46,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/cli"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
@@ -75,6 +76,9 @@ type contractState struct {
 	shimPort     string
 	shimServer   *httptest.Server
 	snaps        map[string][]contractSnap
+	// portOwner is the script's own test. Every port the fixture preselects is reserved under it, so the reservation
+	// lasts until the script's cleanup, the join of the mock shim included, has finished.
+	portOwner testing.TB
 }
 
 type contractMockShimConfig struct {
@@ -156,9 +160,13 @@ func setupContractEnv(env *testscript.Env) error {
 		return err
 	}
 
-	ports, err := reserveEphemeralPorts(4)
-	if err != nil {
-		return err
+	portOwner, ok := env.T().(testing.TB)
+	if !ok {
+		return fmt.Errorf("test infrastructure: the script's test %T cannot own a port reservation", env.T())
+	}
+	ports := make([]int, 4)
+	for i := range ports {
+		ports[i] = reserveContractPort(portOwner)
 	}
 
 	baseVars := []string{
@@ -203,6 +211,7 @@ func setupContractEnv(env *testscript.Env) error {
 		emptyVars:   map[string]bool{},
 		shimCfgPath: filepath.Join(workDir, "mock-shim-cfg.json"),
 		snaps:       map[string][]contractSnap{},
+		portOwner:   portOwner,
 	}
 	env.Values[contractStateKey{}] = st
 	contractInheritSetup(env)
@@ -219,29 +228,16 @@ func setupContractEnv(env *testscript.Env) error {
 	return nil
 }
 
-func reserveEphemeralPorts(n int) ([]int, error) {
-	ports := make([]int, 0, n)
-	held := make([]net.Listener, 0, n)
-	defer func() {
-		for _, ln := range held {
-			_ = ln.Close()
-		}
-	}()
-	var lc net.ListenConfig
-	for len(ports) < n {
-		ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		if port == 80 || port == 18764 || port == 18765 {
-			_ = ln.Close()
-			continue
-		}
-		held = append(held, ln)
-		ports = append(ports, port)
-	}
-	return ports, nil
+// reserveContractPort returns a loopback port number that a script binds later, or hands to a command that must find
+// it vacant. A number the system gave to a port-zero listener that was then closed could be given in the gap to
+// another test's socket, and a vacancy the script relies on would then be held by a process it cannot identify; so
+// the number comes from gatewaytest.ReservePort, under the lock files in the test process's temporary directory that
+// every package's process tests share, not the script's own TMPDIR. owner is the script's test: the reservation is
+// released by its cleanup, which runs after every function the script deferred. A reservation is a lock file, not a
+// socket, so the number stays vacant until something binds it.
+func reserveContractPort(owner testing.TB) int {
+	owner.Helper()
+	return gatewaytest.ReservePort(owner, os.TempDir())
 }
 
 func getState(ts *testscript.TestScript) *contractState {
@@ -850,9 +846,7 @@ func cmdResetShim(ts *testscript.TestScript, neg bool, args []string) {
 	st := getState(ts)
 	st.stopMockShim()
 	removeContractGuardianFiles(ts, st.stateDir)
-	ports, err := reserveEphemeralPorts(1)
-	ts.Check(err)
-	st.setMockShimPort(ts, strconv.Itoa(ports[0]))
+	st.setMockShimPort(ts, strconv.Itoa(reserveContractPort(st.portOwner)))
 }
 
 func cmdWriteSleeperExe(ts *testscript.TestScript, neg bool, args []string) {
