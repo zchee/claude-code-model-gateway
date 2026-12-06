@@ -49,7 +49,9 @@ func pgroupKillAllowed(pid, pgid, selfPGID int) bool {
 	return pid > 1 && pgid > 1 && pgid == pid && pgid != selfPGID
 }
 
-func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd) pgroupRunResult {
+// runCommandWithProcessGroup starts cmd in a process group of its own and waits for it. Once Start returned without
+// error and the cancellation of ctx is armed, it calls each non-nil started on this goroutine, before the wait.
+func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd, started ...func()) pgroupRunResult {
 	origSys := cmd.SysProcAttr
 	origCancel := cmd.Cancel
 	allowGroup := origSys == nil || origSys.Setpgid
@@ -89,6 +91,11 @@ func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd) pgroupRunRes
 		defer close(killDone)
 		guard.kill(true)
 	})
+	for _, notify := range started {
+		if notify != nil {
+			notify()
+		}
+	}
 
 	_ = observeChildExit(pid)
 	canceledByCmd := guard.sweepAndMarkReaped()

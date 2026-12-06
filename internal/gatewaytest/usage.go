@@ -108,7 +108,9 @@ func (s *usageCollectorState) run(cmd *exec.Cmd, limit time.Duration) error {
 	return runBoundedFixture(s.ctx, cmd, limit)
 }
 
-func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duration) error {
+// runBoundedFixture runs cmd in its own process group within limit; it calls each non-nil started once Start returned
+// without error, before the wait.
+func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duration, started ...func()) error {
 	// Cmd retains its original, private context. Enforce the fixture deadline separately.
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
@@ -123,7 +125,7 @@ func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duratio
 	if prepared {
 		cmd.Err = nil
 	}
-	res := runCommandWithProcessGroup(ctx, cmd)
+	res := runCommandWithProcessGroup(ctx, cmd, started...)
 	if !res.started {
 		if prepared {
 			cmd.Err = ErrFixtureNotValidated

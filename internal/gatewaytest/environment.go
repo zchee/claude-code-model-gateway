@@ -278,7 +278,16 @@ func (env Environment) RunFixtureWithin(cmd *exec.Cmd, limit time.Duration) erro
 	return env.runFixture(cmd, nil, limit)
 }
 
-func (env Environment) runFixture(cmd *exec.Cmd, collector *usageCollectorState, limit time.Duration) error {
+// RunFixtureWithinStarted runs a fixture like RunFixtureWithin and calls started, when it is not nil, once cmd's
+// Start returned without error, on the goroutine that runs the fixture and before it waits for the fixture. When the
+// launch is refused or Start fails, started is not called; the call returns instead. A caller that hands cmd
+// descriptors through ExtraFiles closes its own copies only after started ran or the call returned: until then
+// Start may still be reading them. started must not block.
+func (env Environment) RunFixtureWithinStarted(cmd *exec.Cmd, limit time.Duration, started func()) error {
+	return env.runFixture(cmd, nil, limit, started)
+}
+
+func (env Environment) runFixture(cmd *exec.Cmd, collector *usageCollectorState, limit time.Duration, started ...func()) error {
 	if limit <= 0 || limit > maxFixtureTimeout {
 		return ErrInvalidFixtureLimit
 	}
@@ -320,7 +329,7 @@ func (env Environment) runFixture(cmd *exec.Cmd, collector *usageCollectorState,
 		return ErrUsageEndpoint
 	}
 	modernHelper := len(dispatch) > 0 && dispatch[0] == helperSelector
-	run := func() error { return runBoundedFixture(context.Background(), cmd, limit) }
+	run := func() error { return runBoundedFixture(context.Background(), cmd, limit, started...) }
 	legacyEmpty := len(env) == 0 && slices.Equal(dispatch, []string{legacyHelperSelector, "--", emptyLegacyDispatch})
 	if endpoint != "0" && !legacyEmpty {
 		if collector == nil || endpoint != collector.endpoint || !validUsageEndpoint(endpoint) {
