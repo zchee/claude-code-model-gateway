@@ -57,8 +57,10 @@ import (
 // gatewaytest's fixture runner as serve-shim, with this state root's guardian record naming its sampled identity. No
 // row tells the code under test what the holder is.
 //
-// Every child runs through gatewaytest (HelperCommand and RunFixtureWithin), every row gives the call a TMPDIR inside
-// its own home, and every doctor run is bounded by a deadline derived from the end of the holder it samples.
+// Every child runs through gatewaytest (HelperCommand and RunFixtureWithinStarted), every row gives the call a TMPDIR
+// inside its own home, and every doctor run is bounded by a deadline derived from the end of the holder it samples.
+// This process closes a descriptor it handed to a child only after the runner's Start returned: a child's ready report
+// or connection shows that the child has its copy, not that Start is done reading this process's.
 
 const (
 	// docLstTNodeHelper is the dispatch name of the child that holds the public port under a Node gateway's command
@@ -212,11 +214,12 @@ type docLstTNode struct {
 	pid      int
 	launched time.Time
 	// exited is closed by the launcher goroutine once the runner returned; started says whether the runner started
-	// the child, and exitErr is the runner's result.
-	exited  chan struct{}
-	started bool
-	exitErr error
-	release *os.File
+	// the child, and exitErr is the runner's result. startDone is closed by the runner once its Start returned.
+	exited    chan struct{}
+	startDone chan struct{}
+	started   bool
+	exitErr   error
+	release   *os.File
 	// readyW is this process's copy of the ready pipe's write end. It is closed exactly once: when the runner returned,
 	// so that a child that exited without reporting ends the read with a clean end of file, or once the child reported.
 	readyW    *os.File
@@ -273,11 +276,12 @@ func docLstTStartNode(t *testing.T, f *docCliTFixture, script, health, models st
 		t.Fatalf("fixture error: prepare the node listener helper: %v", err)
 	}
 	n := &docLstTNode{
-		port:    strconv.Itoa(tcp.Addr().(*net.TCPAddr).Port),
-		exited:  make(chan struct{}),
-		release: releaseW,
-		readyW:  readyW,
-		parent:  []*os.File{releaseR},
+		port:      strconv.Itoa(tcp.Addr().(*net.TCPAddr).Port),
+		exited:    make(chan struct{}),
+		startDone: make(chan struct{}),
+		release:   releaseW,
+		readyW:    readyW,
+		parent:    []*os.File{releaseR},
 	}
 	if keepParent {
 		n.kept = listener
@@ -288,7 +292,7 @@ func docLstTStartNode(t *testing.T, f *docCliTFixture, script, health, models st
 	cmd.Stdout, cmd.Stderr = &n.stdout, &n.stderr
 	n.launched = time.Now()
 	go func() {
-		n.exitErr = env.RunFixtureWithin(cmd, docLstTHelperLimit)
+		n.exitErr = env.RunFixtureWithinStarted(cmd, docLstTHelperLimit, func() { close(n.startDone) })
 		n.started = cmd.Process != nil
 		// The parent's copy of the write end is closed before completion is published, so the launcher has no step
 		// left once a waiter sees exited closed.
@@ -305,14 +309,28 @@ func docLstTStartNode(t *testing.T, f *docCliTFixture, script, health, models st
 		})
 	}
 	n.pid = pid
-	// The child has its copies now; dropping this process's copies leaves the child the listener's only holder
-	// (unless the row keeps one) and lets the release pipe's end of stream follow the close of releaseW alone.
+	// The child reported, so it has its copies; this process's copies may still be in use by the runner's Start until
+	// it returned. Once it did, dropping them leaves the child the listener's only holder (unless the row keeps one)
+	// and lets the release pipe's end of stream follow the close of releaseW alone.
+	docLstTAwaitStart(n.startDone, n.exited)
 	n.closeParent(t)
 	n.closeReadyW()
 	return n
 }
 
 func (n *docLstTNode) closeReadyW() { n.readyOnce.Do(func() { _ = n.readyW.Close() }) }
+
+// docLstTAwaitStart returns once the runner's Start returned: startDone is closed when it returned without error, and
+// exited once the runner returned, which it does only after any Start it made returned, also when it refused the
+// launch or Start failed. Only then may this process close a descriptor it handed to the holder. A caller waits after
+// the holder reported or connected, so its exec is done and Start returns at once; a runner that never started the
+// holder returns at once too.
+func docLstTAwaitStart(startDone, exited <-chan struct{}) {
+	select {
+	case <-startDone:
+	case <-exited:
+	}
+}
 
 // docLstTStartFailed ends a row whose holder missed the milestone its launch waits for: the helper's ready line or the
 // stand-in's ready report. earlyExit says whether the primary result is the one a holder that exited before the
@@ -486,14 +504,15 @@ type docLstTOwned struct {
 	peer     *gatewaytest.NativePeer
 	launched time.Time
 	// exited is closed by the launcher goroutine once the runner returned; started says whether the runner started
-	// the stand-in, and exitErr is the runner's result.
-	exited   chan struct{}
-	started  bool
-	exitErr  error
-	parent   []*os.File
-	port     string
-	pid      int
-	released bool
+	// the stand-in, and exitErr is the runner's result. startDone is closed by the runner once its Start returned.
+	exited    chan struct{}
+	startDone chan struct{}
+	started   bool
+	exitErr   error
+	parent    []*os.File
+	port      string
+	pid       int
+	released  bool
 }
 
 // docLstTStartOwned stages the native stand-in in a sandbox of its own, outside the fixture's home, runs it through
@@ -544,13 +563,13 @@ func docLstTStartOwned(t *testing.T) *docLstTOwned {
 	if err != nil {
 		t.Fatalf("fixture error: duplicate the listener: %v", err)
 	}
-	h := &docLstTOwned{exited: make(chan struct{}), parent: []*os.File{listener}, port: strconv.Itoa(tcp.Addr().(*net.TCPAddr).Port)}
+	h := &docLstTOwned{exited: make(chan struct{}), startDone: make(chan struct{}), parent: []*os.File{listener}, port: strconv.Itoa(tcp.Addr().(*net.TCPAddr).Port)}
 	// The launch environment names the stand-in's own sandbox and a TMPDIR inside it, and not the image locator.
 	runEnv := gatewaytest.NewEnv(sandbox, nil, nil, map[string]string{"TMPDIR": tmp})
 	cmd := &exec.Cmd{Path: path, Args: []string{path, "serve-shim"}, Dir: sandbox, ExtraFiles: []*os.File{listener}}
 	h.launched = time.Now()
 	go func() {
-		h.exitErr = runEnv.RunFixtureWithin(cmd, docLstTStandInLimit)
+		h.exitErr = runEnv.RunFixtureWithinStarted(cmd, docLstTStandInLimit, func() { close(h.startDone) })
 		h.started = cmd.Process != nil
 		close(h.exited)
 	}()
@@ -575,7 +594,9 @@ func docLstTStartOwned(t *testing.T) *docLstTOwned {
 		t.Fatalf("%s accept the stand-in: %v", docLstTFixtureError, err)
 	}
 	h.peer = peer
-	// The stand-in connected, so it holds its copy of the listener now; this process drops its own.
+	// The stand-in connected, so it holds its copy of the listener now; this process drops its own once the runner's
+	// Start, which may still be reading it, returned.
+	docLstTAwaitStart(h.startDone, h.exited)
 	h.closeParent(t)
 	// The identity and the admission of an accepted peer are not milestones a started holder can miss by exiting:
 	// their failures are fixture errors of their own, whatever the stand-in does afterwards.

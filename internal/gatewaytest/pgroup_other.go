@@ -27,12 +27,19 @@ type pgroupRunResult struct {
 	err           error
 }
 
-func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd) pgroupRunResult {
+// runCommandWithProcessGroup starts cmd and waits for it. Once Start returned without error and the cancellation of
+// ctx is armed, it calls each non-nil started on this goroutine, before the wait.
+func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd, started ...func()) pgroupRunResult {
 	if err := cmd.Start(); err != nil {
 		return pgroupRunResult{err: err}
 	}
 	process := cmd.Process
 	stop := context.AfterFunc(ctx, func() { _ = process.Kill() })
+	for _, notify := range started {
+		if notify != nil {
+			notify()
+		}
+	}
 	err := cmd.Wait()
 	_ = stop()
 	return pgroupRunResult{started: true, err: err}
