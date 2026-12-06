@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -174,6 +175,7 @@ func TestNativeInstallerProtocol(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			ctx := installerRowContext(t)
 			ctrl, err := PrepareNativeInstaller(env)
 			if err != nil {
 				t.Fatalf("PrepareNativeInstaller: %v", err)
@@ -185,67 +187,255 @@ func TestNativeInstallerProtocol(t *testing.T) {
 			}()
 			ctrl.SetPlan(tc.variant, tc.plan)
 
-			work := t.TempDir()
-			if err := os.Chmod(work, 0o700); err != nil {
-				t.Fatal(err)
+			want := runInstallerProtocolChild(t, env, ctrl, tc.variant, tc.name, tc.plan)
+			if err := checkInstallerProtocolSession(ctx, ctrl, want); err != nil {
+				t.Error(err)
 			}
-			data, err := NativeInstallerBytes(env, tc.variant)
-			if err != nil {
-				t.Fatal(err)
-			}
-			binPath, fd3, id := writeInstallerCopy(t, work, tc.name, data)
-			inherited, err := NativeParentNonCLOEXECFDs(4)
-			if err != nil {
-				t.Fatalf("NativeParentNonCLOEXECFDs: %v", err)
-			}
-			dirInfo, err := os.Stat(work)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dirID, ok := identityOf(dirInfo)
-			if !ok {
-				t.Fatal("missing directory identity")
+		})
+	}
+}
+
+// installerProtocolWant is what a TestNativeInstallerProtocol row expects of the one session its child recorded.
+type installerProtocolWant struct {
+	variant NativeVariant
+	// image is the copied variant image, which the child executes and also holds as fd 3.
+	image nativeFileIdentity
+	// dir is the child's private working directory.
+	dir nativeFileIdentity
+	// inherited lists this process's descriptors at or above 4 without close-on-exec when the child was started.
+	inherited []uint32
+}
+
+// runInstallerProtocolChild runs one invocation of variant, copied as name into a private working directory, under
+// ctrl, and checks what the reaped child returned against plan: a natural exit with the plan's status and no signal,
+// the plan's stdout bytes and the diagnostics the plan asks for. It returns what ctrl must have recorded of that child.
+func runInstallerProtocolChild(t *testing.T, env Environment, ctrl *NativeInstallerController, variant NativeVariant, name string, plan NativeInstallerPlan) installerProtocolWant {
+	work := t.TempDir()
+	if err := os.Chmod(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := NativeInstallerBytes(env, variant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binPath, fd3, id := writeInstallerCopy(t, work, name, data)
+	inherited, err := NativeParentNonCLOEXECFDs(4)
+	if err != nil {
+		t.Fatalf("NativeParentNonCLOEXECFDs: %v", err)
+	}
+	dirInfo, err := os.Stat(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirID, ok := identityOf(dirInfo)
+	if !ok {
+		t.Fatal("missing directory identity")
+	}
+
+	stdout, stderr, code, sig := runInstallerInvocation(t, work, binPath, fd3, []string{"model-gateway", "version"}, []string{NativeInstallerTokenKey + "=" + ctrl.Token()})
+	if sig != 0 || code != int(plan.ExitCode) {
+		t.Fatalf("exit = (%d, sig %v); want (%d, 0)", code, sig, plan.ExitCode)
+	}
+	if stdout != string(plan.Stdout) {
+		t.Errorf("stdout len=%d; want len=%d", len(stdout), len(plan.Stdout))
+	}
+	wantErr := "fixture diagnostics\n"
+	if plan.NoDiag {
+		wantErr = ""
+	}
+	if stderr != wantErr {
+		t.Errorf("stderr = %q; want %q", stderr, wantErr)
+	}
+	return installerProtocolWant{variant: variant, image: id, dir: dirID, inherited: inherited}
+}
+
+// checkInstallerProtocolSession checks what ctrl recorded of the one child of a TestNativeInstallerProtocol row once
+// that child has been reaped. A child reaped with its plan's natural exit proves that its session was recorded and
+// that the controller wrote the final RECEIVED, not that the controller has gone on to mark the session ended, which
+// it does only after that write. So the check first joins the recorded sessions with Drain, bounded by ctx, and reads
+// the controller's failures and the event only after the join; a join that ends with ctx is the join's own error. The
+// join proves that the session's handler ended, not that it ended correctly: every field is checked, Ended included.
+func checkInstallerProtocolSession(ctx context.Context, ctrl *NativeInstallerController, want installerProtocolWant) error {
+	events, err := ctrl.Drain(ctx)
+	if err != nil {
+		return fmt.Errorf("join of the recorded sessions: %w", err)
+	}
+	var errs []error
+	if fails := ctrl.Failures(); len(fails) != 0 {
+		errs = append(errs, fmt.Errorf("unexpected controller failures: %v", fails))
+	}
+	if len(events) != 1 {
+		return errors.Join(append(errs, fmt.Errorf("events count = %d; want 1", len(events)))...)
+	}
+	ev := events[0]
+	if ev.Variant != want.variant || ev.Refusal != "" || !ev.ArgsOK || ev.AmbientSet {
+		errs = append(errs, fmt.Errorf("unexpected invocation header: %+v", ev))
+	}
+	if !ev.HasFD3 || ev.FD3Dev != want.image.dev || ev.FD3Ino != want.image.ino {
+		errs = append(errs, fmt.Errorf("fd3 = (%v %d:%d); want (%d:%d)", ev.HasFD3, ev.FD3Dev, ev.FD3Ino, want.image.dev, want.image.ino))
+	}
+	if !ev.HasExe || ev.ExeDev != want.image.dev || ev.ExeIno != want.image.ino {
+		errs = append(errs, fmt.Errorf("exe = (%v %d:%d); want (%d:%d)", ev.HasExe, ev.ExeDev, ev.ExeIno, want.image.dev, want.image.ino))
+	}
+	if !ev.HasCwd || ev.CwdMode != 0o700 || ev.CwdUID != uint32(os.Geteuid()) || ev.CwdDev != want.dir.dev || ev.CwdIno != want.dir.ino {
+		errs = append(errs, fmt.Errorf("cwd = %+v; want mode 0700 uid %d dir %d:%d", ev, os.Geteuid(), want.dir.dev, want.dir.ino))
+	}
+	if err := NativeCheckOpenFDs(ev.OpenFDs, ev.FDOverflow, want.inherited); err != nil {
+		errs = append(errs, fmt.Errorf("unexpected open descriptors: %w", err))
+	}
+	if !ev.Ready || !ev.Printed || !ev.Ended || ev.Completed {
+		errs = append(errs, fmt.Errorf("lifecycle flags = (ready=%v printed=%v ended=%v completed=%v)", ev.Ready, ev.Printed, ev.Ended, ev.Completed))
+	}
+	return errors.Join(errs...)
+}
+
+// TestNativeInstallerProtocolJoin is a control of how TestNativeInstallerProtocol observes its child's session, not a
+// replay of the native handshake. Each row stages a session in a controller of its own, recorded as servePeer records
+// one and in the state servePeer leaves it between writing the final RECEIVED and marking it ended, which is the state
+// a reaped variant C child of that test can leave behind. The row then runs that test's own check,
+// checkInstallerProtocolSession, and decides itself when the session ends, so the order does not depend on the
+// scheduler: the check must take its cut while the session is unfinished, must not return before the session ends or
+// its context does, must report a canceled join as the join's error, and must read the controller's failures and the
+// event only after the join. A session whose handler ended without marking it ended, and a cut that holds no session,
+// must still fail the checks they failed before the join existed.
+func TestNativeInstallerProtocolJoin(t *testing.T) {
+	want := installerProtocolWant{
+		variant: NativeVariantC,
+		image:   nativeFileIdentity{dev: 7, ino: 11},
+		dir:     nativeFileIdentity{dev: 7, ino: 13},
+	}
+	// acked is the recorded event of a variant C child that the controller has answered with the final RECEIVED and
+	// not yet marked ended: everything else matches want.
+	acked := NativeInstallerEvent{
+		Variant: NativeVariantC,
+		ArgsOK:  true,
+		Argc:    2,
+		HasFD3:  true,
+		FD3Dev:  want.image.dev,
+		FD3Ino:  want.image.ino,
+		HasExe:  true,
+		ExeDev:  want.image.dev,
+		ExeIno:  want.image.ino,
+		HasCwd:  true,
+		CwdMode: 0o700,
+		CwdUID:  uint32(os.Geteuid()),
+		CwdDev:  want.dir.dev,
+		CwdIno:  want.dir.ino,
+		OpenFDs: []uint32{0, 1, 2, 3},
+		Ready:   true,
+		Printed: true,
+	}
+	errCanceled := errors.New("the row canceled the check while the session was unfinished")
+	errLate := errors.New("a failure recorded after the join took its cut")
+	tests := map[string]struct {
+		// recorded stages one session; without it the check's cut holds no session.
+		recorded bool
+		// handlerEnded ends the staged session's handler before the check runs, without marking the session ended.
+		handlerEnded bool
+		// cancel cancels the check's context while the session is unfinished, instead of ending the session.
+		cancel bool
+		// late is recorded as a controller failure after the check took its cut and before the session ends.
+		late error
+		// want is the check's exact error text, empty for none.
+		want string
+	}{
+		"success: the check joins a session still unfinished when its child was reaped and reads it ended": {
+			recorded: true,
+		},
+		"error: a join canceled while the session is unfinished is reported as the join's error": {
+			recorded: true,
+			cancel:   true,
+			want:     "join of the recorded sessions: drain installer sessions: " + errCanceled.Error(),
+		},
+		"error: a controller failure recorded after the join took its cut is reported": {
+			recorded: true,
+			late:     errLate,
+			want:     "unexpected controller failures: [" + errLate.Error() + "]",
+		},
+		"error: a session whose handler ended without marking it ended fails the lifecycle check": {
+			recorded:     true,
+			handlerEnded: true,
+			want:         "lifecycle flags = (ready=true printed=true ended=false completed=false)",
+		},
+		"error: a join of a cut without sessions fails the event count": {
+			want: "events count = 0; want 1",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := installerRowContext(t)
+			ctrl := &NativeInstallerController{}
+			cut := make(chan struct{})
+			ctrl.mu.Lock()
+			ctrl.afterCut = sync.OnceFunc(func() { close(cut) })
+			ctrl.mu.Unlock()
+
+			// finish ends an unfinished session the way servePeer does after the final RECEIVED: it marks the
+			// session ended and only then ends its handler. A session whose handler already ended is never marked.
+			finish := func() {}
+			if tt.recorded {
+				ev := acked
+				ev.OpenFDs = slices.Clone(acked.OpenFDs)
+				sess := &installerSession{eof: make(chan struct{}), ev: ev}
+				ctrl.recordSession(sess)
+				if tt.handlerEnded {
+					close(sess.eof)
+				} else {
+					finish = sync.OnceFunc(func() {
+						sess.markEnded()
+						close(sess.eof)
+					})
+				}
 			}
 
-			stdout, stderr, code, sig := runInstallerInvocation(t, work, binPath, fd3, []string{"model-gateway", "version"}, []string{NativeInstallerTokenKey + "=" + ctrl.Token()})
-			if sig != 0 || code != int(tc.plan.ExitCode) {
-				t.Fatalf("exit = (%d, sig %v); want (%d, 0)", code, sig, tc.plan.ExitCode)
+			checkCtx, cancelCheck := context.WithCancelCause(ctx)
+			result := make(chan error, 1)
+			checked := make(chan struct{})
+			go func() {
+				defer close(checked)
+				result <- checkInstallerProtocolSession(checkCtx, ctrl, want)
+			}()
+			// The check ends once the session ends or its context does; the cleanup does both and joins it on every
+			// path.
+			t.Cleanup(func() {
+				finish()
+				cancelCheck(nil)
+				<-checked
+			})
+
+			if tt.recorded && !tt.handlerEnded {
+				select {
+				case <-cut:
+				case err := <-result:
+					t.Fatalf("the check returned before it joined the unfinished session: %v", err)
+				case <-ctx.Done():
+					t.Fatalf("row deadline: the check never took its cut: %v", context.Cause(ctx))
+				}
 			}
-			if stdout != string(tc.plan.Stdout) {
-				t.Errorf("stdout len=%d; want len=%d", len(stdout), len(tc.plan.Stdout))
+			if tt.late != nil {
+				ctrl.recordFailure(tt.late)
 			}
-			wantErr := "fixture diagnostics\n"
-			if tc.plan.NoDiag {
-				wantErr = ""
+			// The session is still unfinished here, so a canceled check can end only by its context.
+			if tt.cancel {
+				cancelCheck(errCanceled)
+			} else {
+				finish()
 			}
-			if stderr != wantErr {
-				t.Errorf("stderr = %q; want %q", stderr, wantErr)
+			var got error
+			select {
+			case got = <-result:
+			case <-ctx.Done():
+				t.Fatalf("row deadline: the check never returned: %v", context.Cause(ctx))
 			}
-			if fails := ctrl.Failures(); len(fails) != 0 {
-				t.Errorf("unexpected controller failures: %v", fails)
+			var gotText string
+			if got != nil {
+				gotText = got.Error()
 			}
-			events := ctrl.Events()
-			if len(events) != 1 {
-				t.Fatalf("events count = %d; want 1", len(events))
+			if diff := gocmp.Diff(tt.want, gotText); diff != "" {
+				t.Errorf("check error text (-want +got):\n%s", diff)
 			}
-			ev := events[0]
-			if ev.Variant != tc.variant || ev.Refusal != "" || !ev.ArgsOK || ev.AmbientSet {
-				t.Errorf("unexpected invocation header: %+v", ev)
-			}
-			if !ev.HasFD3 || ev.FD3Dev != id.dev || ev.FD3Ino != id.ino {
-				t.Errorf("fd3 = (%v %d:%d); want (%d:%d)", ev.HasFD3, ev.FD3Dev, ev.FD3Ino, id.dev, id.ino)
-			}
-			if !ev.HasExe || ev.ExeDev != id.dev || ev.ExeIno != id.ino {
-				t.Errorf("exe = (%v %d:%d); want (%d:%d)", ev.HasExe, ev.ExeDev, ev.ExeIno, id.dev, id.ino)
-			}
-			if !ev.HasCwd || ev.CwdMode != 0o700 || ev.CwdUID != uint32(os.Geteuid()) || ev.CwdDev != dirID.dev || ev.CwdIno != dirID.ino {
-				t.Errorf("cwd = %+v; want mode 0700 uid %d dir %d:%d", ev, os.Geteuid(), dirID.dev, dirID.ino)
-			}
-			if err := NativeCheckOpenFDs(ev.OpenFDs, ev.FDOverflow, inherited); err != nil {
-				t.Errorf("unexpected open descriptors: %v", err)
-			}
-			if !ev.Ready || !ev.Printed || !ev.Ended || ev.Completed {
-				t.Errorf("lifecycle flags = (ready=%v printed=%v ended=%v completed=%v)", ev.Ready, ev.Printed, ev.Ended, ev.Completed)
+			if tt.cancel && !errors.Is(got, errCanceled) {
+				t.Errorf("check error = %v; want the join's error caused by %v", got, errCanceled)
 			}
 		})
 	}
