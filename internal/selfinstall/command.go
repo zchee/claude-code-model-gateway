@@ -274,6 +274,37 @@ func inspectLauncher(path string, goImage, nodeImage []byte) (bool, error) {
 	}
 }
 
+// RecognizeLauncher reads the launcher at path as inspectLauncher does, without following a link, and says what it
+// holds: "node" for the pinned Node plugin image of its role, "trampoline" for the published Go launcher, "unknown" for
+// any other bytes, and "" when nothing is there. The role is the file name, model-gateway.js or update.js; any other
+// name is an error. It changes nothing, and eligibility does not use it.
+func RecognizeLauncher(path string) (string, error) {
+	role, nodeImage := 0, nodeCommandLauncherImage
+	switch filepath.Base(path) {
+	case commandLauncherName:
+	case updateLauncherName:
+		role, nodeImage = 1, nodeUpdateLauncherImage
+	default:
+		return "", &fs.PathError{Op: "recognize", Path: path, Err: errors.New("not a launcher name")}
+	}
+	goImages, err := PublisherFiles(Publication{Home: "/", Version: "0.0.0"})
+	if err != nil || len(goImages) < 2 {
+		return "", &fs.PathError{Op: "recognize", Path: path, Err: cmp.Or(err, errors.New("missing renderer images"))}
+	}
+	data, found, err := readBoundedRegular(path, launcherReadLimit)
+	switch {
+	case err != nil:
+		return "", ensurePathError("recognize", path, err)
+	case !found:
+		return "", nil
+	case bytes.Equal(data, goImages[role].Data):
+		return "trampoline", nil
+	case bytes.Equal(data, nodeImage):
+		return "node", nil
+	}
+	return "unknown", nil
+}
+
 // inspectRegistryJSON strictly validates an installed_plugins.json payload and reports whether the exact legacy
 // plugin key holds at least one entry.
 func inspectRegistryJSON(data []byte) (bool, error) {
