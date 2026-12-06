@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -838,13 +838,291 @@ def drain(unit: str) -> None:
         raise RuntimeError(f"{unit}: cannot verify empty inactive scope")
 
 
-def reservation(path: Path) -> tuple[list[str], tuple[int, int] | None]:
+def parse_props(text: str) -> dict[str, str]:
+    """Parse systemctl show output; a line without "=" or a repeated property is refused."""
+    props: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key in props:
+            raise ValueError(f"malformed or repeated unit property: {line!r}")
+        props[key] = value
+    return props
+
+
+def show(unit: str, *names: str) -> dict[str, str]:
+    """Read several systemd properties of the unit in one query."""
+    flags = [arg for name in names for arg in ("-p", name)]
+    return parse_props(manager("show", *flags, "--", unit))
+
+
+CGROUP_RE = re.compile(r"(?:/(?!\.\.?(?:/|$))[A-Za-z0-9_.@:-]+)+")
+
+
+def canonical_cgroup(cgroup: str, unit: str) -> bool:
+    """The one grammar a recorded cgroup must meet before it is stored, probed or trusted.
+
+    An absolute path of components from [A-Za-z0-9_.@:-], none of them "." or
+    "..", whose final component is the exact scope name of the unit.
+    """
+    return CGROUP_RE.fullmatch(cgroup) is not None and cgroup.rsplit("/", 1)[1] == unit
+
+
+def registration_record(
+    unit: str, launcher: tuple[int, int], cgroup: str | None
+) -> str:
+    """The reservation that names the launcher; a containment leaf's also names its cgroup."""
+    record = f"unit={unit}\nlauncher_pid={launcher[0]}\nlauncher_start={launcher[1]}\n"
+    return record if cgroup is None else f"{record}cgroup={cgroup}\n"
+
+
+def register(
+    path: Path,
+    unit: str,
+    launcher: tuple[int, int],
+    leaf: bool,
+    release: Callable[[], object],
+) -> None:
+    """Persist the launcher's registration, then send the one-way launch release.
+
+    A containment leaf's registration already carries cgroup=unrecorded, so a
+    record that a launched leaf leaves behind is never recoverable by a guessed
+    path. If the write fails, the release is never sent.
+    """
+    write_atomic(
+        path, registration_record(unit, launcher, "unrecorded" if leaf else None)
+    )
+    release()
+
+
+def capture_cgroup(
+    path: Path,
+    unit: str,
+    launcher: tuple[int, int],
+    query: Callable[..., dict[str, str]] = show,
+) -> tuple[str, bool]:
+    """Record a containment leaf's cgroup once its unit is active.
+
+    Returns the recorded cgroup and whether capturing is over. A failed query or
+    a unit not yet active changes nothing and is retried. The first valid active
+    ControlGroup atomically replaces only the cgroup of the registration and
+    keeps the launcher identity; an invalid one leaves the registration
+    unrecorded, is reported, and is never probed as a path.
+    """
+    try:
+        props = query(unit, "ActiveState", "ControlGroup")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "", False
+    if props.get("ActiveState") != "active":
+        return "", False
+    cgroup = props.get("ControlGroup", "")
+    if not canonical_cgroup(cgroup, unit):
+        print(
+            f"remote: active ControlGroup {cgroup!r} of {unit} is not a canonical "
+            "cgroup of that unit; the reservation stays unrecorded",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "", True
+    write_atomic(path, registration_record(unit, launcher, cgroup))
+    return cgroup, True
+
+
+def observe_group(
+    cgroup: str,
+    stat: Callable[[Path], object] = os.stat,
+    read: Callable[[Path], str] = Path.read_text,
+) -> tuple[str, str]:
+    """Observe the recorded cgroup after the drain, without guessing.
+
+    Returns ("absent", "") only when an explicit stat of the cgroup directory
+    fails with file-not-found, ("events", text) with the text of its readable
+    cgroup.events, and ("unknown", reason) for anything else: another stat
+    error, or a present cgroup whose cgroup.events cannot be read.
+    """
+    group = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
+    try:
+        stat(group)
+    except FileNotFoundError:
+        return "absent", ""
+    except OSError as exc:
+        return "unknown", f"stat: {exc}"
+    try:
+        return "events", read(group / "cgroup.events")
+    except OSError as exc:
+        return "unknown", f"cgroup.events: {exc}"
+
+
+def disposal_proof(
+    unit: str, cgroup: str, props: Mapping[str, str] | None, group: tuple[str, str]
+) -> str:
+    """Decide the disposal attestation of a containment leaf's run.
+
+    A pure function of the unit's parsed properties (None when the query
+    failed) and the observation of the cgroup recorded while the unit was
+    active. The unit must be in a complete, recognized end state: LoadState
+    loaded or, once collected, not-found, each with ActiveState inactive. The
+    recorded cgroup must be absent or its cgroup.events report populated 0.
+    A missing or noncanonical record, a missing or repeated field, an unknown
+    state, LoadState error, a failed query or an uncertain path gives no
+    attestation.
+    """
+    if not canonical_cgroup(cgroup, unit) or props is None:
+        return ""
+    state = {
+        ("loaded", "inactive"): "inactive",
+        ("not-found", "inactive"): "unloaded",
+    }.get((props.get("LoadState", ""), props.get("ActiveState", "")))
+    if state is None:
+        return ""
+    kind, text = group
+    if kind == "absent":
+        found = "absent"
+    elif kind == "events":
+        fields = [line.split() for line in text.splitlines()]
+        if any(len(pair) != 2 for pair in fields):
+            return ""
+        events = {key: value for key, value in fields}
+        if len(events) != len(fields) or events.get("populated") != "0":
+            return ""
+        found = "populated-0"
+    else:
+        return ""
+    return f"unit={unit} cgroup={cgroup} state={state} group={found}"
+
+
+def disposal(
+    unit: str,
+    cgroup: str,
+    query: Callable[..., dict[str, str]] = show,
+    observe: Callable[[str], tuple[str, str]] = observe_group,
+) -> str:
+    """Attest the end of the exact cgroup recorded while the unit was active.
+
+    The attestation names the unit, that cgroup and what was found after the
+    drain: the unit inactive or unloaded, and the recorded cgroup absent or its
+    cgroup.events reporting populated 0; disposal_proof decides it.
+    """
+    if not canonical_cgroup(cgroup, unit):
+        return ""
+    props: dict[str, str] | None
+    try:
+        props = query(unit, "ActiveState", "LoadState")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        props = None
+    return disposal_proof(unit, cgroup, props, observe(cgroup))
+
+
+def settle_leaf(path: Path, unit: str, recorded: str, attested: str) -> bool:
+    """Print a containment leaf's attestation, or keep its venue reserved.
+
+    Without an attestation the reservation is replaced by one that names the
+    unit and the cgroup recorded while it was active ("unrecorded" when none
+    was), which only a recovery that proves the end of that same cgroup
+    clears. Returns whether the reservation is kept.
+    """
+    if attested:
+        print(f"remote: disposal {attested}", flush=True)
+        return False
+    write_atomic(path, f"unit={unit}\ncgroup={recorded or 'unrecorded'}\n")
+    print(
+        f"remote: disposal of {unit} not proved; reservation kept with "
+        f"cgroup={recorded or 'unrecorded'} until recovery proves its end",
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
+
+
+def recover_kept(
+    unit: str, cgroup: str, prove: Callable[[str, str], str] = disposal
+) -> str:
+    """Prove the end of the cgroup a kept reservation recorded, or refuse.
+
+    Only the recorded cgroup counts; a guessed path never does, and a
+    reservation without a recorded cgroup is cleared only with a fresh or
+    destroyed venue boundary.
+    """
+    proof = prove(unit, cgroup)
+    if not proof:
+        raise RuntimeError(
+            f"{unit}: the end of the recorded cgroup {cgroup} is not proved; "
+            "the reservation stays until it is, or the venue boundary is destroyed"
+        )
+    return proof
+
+
+def recover_record(
+    units: list[str],
+    launcher: tuple[int, int] | None,
+    cgroup: str | None,
+    stop: Callable[[int, int], None] = stop_launcher,
+    drain_unit: Callable[[str], None] = drain,
+    prove: Callable[[str, str], str] = disposal,
+) -> str:
+    """Recover a reservation: stop its launcher, drain its units, then prove its cgroup.
+
+    A record without a cgroup recovers exactly as before. A containment leaf's
+    record, registered or settled, clears only after proof of the end of the
+    exact recorded cgroup; recover_kept raises otherwise, and the reservation
+    stays. Returns the proof, or "" for a record without a cgroup.
+    """
+    if launcher:
+        stop(*launcher)
+    for unit in units:
+        drain_unit(unit)
+    if cgroup is None:
+        return ""
+    return recover_kept(units[0], cgroup, prove)
+
+
+def outcome_record(unit: str, code: int) -> str:
+    """The typed outcome line of a run."""
+    label = {0: "pass", 1: "failure", 2: "usage", 124: "timeout"}.get(
+        code, "no-verdict"
+    )
+    return f"unit={unit} class={label} status={code}"
+
+
+def conclude_leaf(
+    path: Path, unit: str, recorded: str, attested: str, status: int
+) -> int:
+    """Settle a containment leaf's run: its attestation, outcome and reservation.
+
+    Without an attestation the reservation is kept for the recorded cgroup and
+    the outcome is no verdict (status 97); with one, the outcome keeps the run's
+    status and the reservation is released after the outcome is written.
+    """
+    kept = settle_leaf(path, unit, recorded, attested)
+    if kept:
+        status = 97
+    record = outcome_record(unit, status)
+    write_atomic(path.with_name("last-outcome"), record + "\n")
+    if not kept:
+        path.unlink()
+    print(f"remote: {record}", flush=True)
+    return status
+
+
+def reservation(
+    path: Path,
+) -> tuple[list[str], tuple[int, int] | None, str | None]:
     """Accept only complete current or known legacy records."""
     pairs = [line.split("=", 1) for line in path.read_text().splitlines()]
     fields = dict(pairs)
     if not fields or len(fields) != len(pairs):
         raise ValueError("empty or duplicate fields in reservation")
     keys = set(fields)
+    # A containment leaf's reservation, registered (with its launcher) or settled:
+    # the unit and the cgroup recorded while it was active, or "unrecorded".
+    cgroup = None
+    if keys in (
+        {"unit", "cgroup"},
+        {"unit", "launcher_pid", "launcher_start", "cgroup"},
+    ):
+        cgroup = fields.pop("cgroup")
+        if cgroup != "unrecorded" and not canonical_cgroup(cgroup, fields["unit"]):
+            raise ValueError("invalid recorded cgroup in reservation")
+        keys = set(fields)
     launcher = None
     if keys == {"unit", "launcher_pid", "launcher_start"}:
         launcher = int(fields.pop("launcher_pid")), int(fields.pop("launcher_start"))
@@ -855,17 +1133,16 @@ def reservation(path: Path) -> tuple[list[str], tuple[int, int] | None]:
     units = list(fields.values())
     if not all(re.fullmatch(r"mgw-[A-Za-z0-9_-]+\.scope", unit) for unit in units):
         raise ValueError("invalid scope name in reservation")
-    return units, launcher
+    return units, launcher, cgroup
 
 
 def inspect_record(path: Path, recover: bool) -> None:
     """Describe or verify the reservation without ever clearing it."""
-    units, launcher = reservation(path)
+    units, launcher, cgroup = reservation(path)
     if recover:
-        if launcher:
-            stop_launcher(*launcher)
-        for unit in units:
-            drain(unit)
+        proof = recover_record(units, launcher, cgroup)
+        if proof:
+            print(f"remote: recovery proved {proof}")
         return
     parts: list[str] = []
     if launcher:
@@ -879,6 +1156,8 @@ def inspect_record(path: Path, recover: bool) -> None:
             )
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             parts.append(f"unit={unit} state=cannot-tell ({exc})")
+    if cgroup is not None:
+        parts.append(f"kept for recorded cgroup={cgroup}")
     print("; ".join(parts))
 
 
@@ -935,6 +1214,13 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
         "import os,sys; fd=int(sys.argv[1]); token=os.read(fd,1); os.close(fd); "
         "sys.exit(70) if token!=b'G' else os.execvp(sys.argv[2],sys.argv[2:])"
     )
+    # A containment leaf's run records the exact cgroup of its unit while the
+    # unit is active and attests the end of that cgroup after the drain.
+    leaf_run = control == "run" and [g for g in goals if "=" not in g] == [
+        "test-containment-leaf"
+    ]
+    recorded = ""
+    capturing = leaf_run
     capture = ""
     if control == "run" and "conformance" in goals:
         try:
@@ -978,11 +1264,9 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
         proc = identity(child.pid)
         if proc is None:
             raise RuntimeError("launcher exited before registration")
-        write_atomic(
-            path,
-            f"unit={unit}\nlauncher_pid={child.pid}\nlauncher_start={proc[1]}\n",
+        register(
+            path, unit, (child.pid, proc[1]), leaf_run, lambda: os.write(release, b"G")
         )
-        os.write(release, b"G")
         released = True
     finally:
         os.close(release)
@@ -992,6 +1276,9 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 pass
     while child.poll() is None and not interrupted:
+        if capturing:
+            recorded, captured = capture_cgroup(path, unit, (child.pid, proc[1]))
+            capturing = not captured
         if control != "run" and ready.is_file():
             port = int(ready.read_text())
             with socket.create_connection(("127.0.0.1", port), timeout=1):
@@ -1031,6 +1318,7 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
         print(f"remote: launcher exited; port {port} still bound; members={leftover}")
     # Step 1: verified drain before staging or publishing any export.
     drain(unit)
+    attested = disposal(unit, recorded) if leaf_run else ""
     if port is not None:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
@@ -1143,15 +1431,12 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
             shutil.rmtree(stage, ignore_errors=True)
             stage = None
 
-        def outcome_record(code: int) -> str:
-            label = {0: "pass", 1: "failure", 2: "usage", 124: "timeout"}.get(
-                code, "no-verdict"
-            )
-            return f"unit={unit} class={label} status={code}"
-
         # Step 3: write the typed outcome BEFORE the single rename commit point.
-        # Failure here raises before rename and leaves no export.
-        record = outcome_record(status)
+        # Failure here raises before rename and leaves no export. A containment
+        # leaf's run has no export; it settles its outcome and reservation here.
+        if leaf_run:
+            return conclude_leaf(path, unit, recorded, attested, status)
+        record = outcome_record(unit, status)
         write_atomic(path.with_name("last-outcome"), record + "\n")
 
         # Step 4 (single commit point): publish the verified export with one rename.
@@ -1160,7 +1445,7 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
                 shutil.rmtree(stage, ignore_errors=True)
                 stage = None
                 status = 128 + interrupted
-                record = outcome_record(status)
+                record = outcome_record(unit, status)
                 write_atomic(path.with_name("last-outcome"), record + "\n")
             else:
                 pending = stage
@@ -1176,7 +1461,7 @@ def run(path: Path, unit: str, limit: int, args: list[str]) -> int:
                     shutil.rmtree(pending, ignore_errors=True)
                     stage = None
                     status = 70
-                    record = outcome_record(status)
+                    record = outcome_record(unit, status)
                     write_atomic(path.with_name("last-outcome"), record + "\n")
     finally:
         if stage is not None:

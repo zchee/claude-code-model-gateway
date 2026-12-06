@@ -102,9 +102,9 @@ func checkTree(root string, targets []build.Context) error {
 			return nil
 		}
 		var issues []error
-		// Rehearsal tests are only ever built together with the process tag,
-		// so there is no set with the rehearsal tag alone. Each set reports at
-		// most one target, and a failing set never stops the next one.
+		// Rehearsal and containment tests are only ever built together with the
+		// process tag, so there is no set with either tag alone. Each set reports
+		// at most one target, and a failing set never stops the next one.
 		for _, set := range []struct {
 			label string
 			tags  []string
@@ -112,6 +112,7 @@ func checkTree(root string, targets []build.Context) error {
 			{"default", nil},
 			{"process", []string{"process"}},
 			{"process,rehearsal", []string{"process", "rehearsal"}},
+			{"process,containment", []string{"process", "containment"}},
 		} {
 		platforms:
 			for _, ctx := range targets {

@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+# Copyright 2026 The claude-code-model-gateway Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runs the tests that start real processes inside a real containment (build tag
+# "containment", always together with "process" on Linux). A containment whose
+# end is unproven can leave a process of the test behind, so each of these
+# leaves runs alone, as its own go test process, in its own run boundary, and no
+# leaf starts before the boundary of the previous one was verified destroyed.
+#
+#   containment-leaves --check
+#       Static checks and offline controls only; starts no test and no venue
+#       run: the leaf list below against the tagged test files, their build
+#       constraint, the make target, the marker and incomplete texts, the
+#       containment tag set in the lint and format legs and in the venue's
+#       negative control, the argument forms hack/remote accepts and refuses
+#       for a leaf run, the verdicts this script gives on canned test and venue
+#       outputs, and the venue owner's disposal decision on canned properties
+#       and path observations (hack/conformance-owner-controls.py).
+#   containment-leaves leaf NAME
+#       Inside one venue run scope (make test-containment-leaf LEAF=NAME): runs
+#       the one leaf NAME and prints one verdict line, pass, fail or no-verdict.
+#       A fail needs go test's ordinary failure exit status 1 and, at the end of
+#       its output, the completed failure summary of the gatewaytest package
+#       itself; a signal exit, a fatal error, a panic or a timeout has no
+#       verdict, even after the leaf's FAIL line.
+#       Exit 0 pass, 1 fail, 3 no verdict, 2 refused.
+#   containment-leaves venue [NAME...]
+#       Outside, with VENUE_HOST set: one hack/remote run per leaf, serially.
+#       A leaf's verdict stands only when the run reported exactly one reserved
+#       unit, one launch and one verdict of the leaf in that unit, one owner
+#       result for it that agrees with the verdict and with the transport's exit
+#       status, and one disposal attestation for the exact cgroup the leaf was
+#       launched in; the venue must show no reservation left. Exit 0 when every
+#       leaf passed, 1 when every run had a verdict and one failed, 3 at the
+#       first run without a verdict, which also stops the leaves after it and
+#       names the reservation the venue keeps, or says that the venue state must
+#       be inspected when it cannot be read.
+
+set -euo pipefail
+
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+pkg=./internal/gatewaytest/
+importpath=$(awk '$1 == "module" {print $2 "/internal/gatewaytest"; exit}' "$root/go.mod")
+tags=process,containment
+constraint='//go:build process && containment && linux'
+timeout=3m
+target='test-containment-leaf'
+marker='gatewaytest: NO VERDICT: real containment cleanup unproven; the test binary stops and its run boundary must be destroyed'
+
+# NAME|Test function|subtest name|incomplete text, one line per leaf. The incomplete text is the exact error text of a
+# leaf's incomplete teardown: its presence makes that leaf's run no verdict. "-" means none: the reserved-wait leaf
+# reaches the incomplete outcome by design and reports it inside real failures, so the text must not erase its red.
+leaves='kill-scope|TestMigrationCrashKillScope|success: the held child alone is killed and a descendant holding its output bounds the drain|kill-scope teardown incomplete, no verdict
+reserved-wait|TestMigrationCrashReservedWait|error: a containment end on the pre-confirm branch leaves the reserved child to its own waiter|-'
+
+fail() { printf 'containment-leaves: %s\n' "$*" >&2; exit 2; }
+
+lookup() {
+    local line
+    while IFS= read -r line; do
+        if [[ ${line%%|*} == "$1" ]]; then printf '%s\n' "${line#*|}"; return 0; fi
+    done <<< "$leaves"
+    return 1
+}
+
+names() {
+    local line
+    while IFS= read -r line; do printf '%s\n' "${line%%|*}"; done <<< "$leaves"
+}
+
+# hack/remote, the one way this script reaches the venue.
+remote() { "$root/hack/remote" "$@"; }
+
+# Tagged test files: the Go files of this checkout, tracked or new but not ignored, outside testdata and hidden or
+# underscore directories, whose build constraint names the containment tag.
+tagged_files() {
+    local file sources=()
+    while IFS= read -r -d '' file; do
+        [[ /$file =~ /(testdata|vendor|[._][^/]*)/ || ! -f $root/$file ]] || sources+=("$root/$file")
+    done < <(git -C "$root" ls-files -z --cached --others --exclude-standard -- '*.go')
+    (( ${#sources[@]} > 0 )) || return 0
+    grep -lE '^//go:build (.*[^A-Za-z0-9_])?containment([^A-Za-z0-9_]|$)' -- "${sources[@]}" | LC_ALL=C sort || :
+}
+
+check_mode() {
+    local status=0 name test sub sentinel file files=() seen=()
+    bad() { printf 'check: %s\n' "$*" >&2; status=1; }
+    git -C "$root" rev-parse --is-inside-work-tree > /dev/null 2>&1 || bad 'the checkout is not a git work tree, so its files cannot be listed'
+    mapfile -t files < <(tagged_files)
+    (( ${#files[@]} > 0 )) || bad 'no test file carries the containment tag'
+    for file in "${files[@]}"; do
+        [[ $file == *_process_test.go ]] || bad "${file#"$root"/}: a containment file must be a process test file"
+        grep -Fxq -- "$constraint" "$file" || bad "${file#"$root"/}: build constraint is not exactly: $constraint"
+        [[ $(grep -c '^//go:build ' "$file") == 1 ]] || bad "${file#"$root"/}: more than one build constraint"
+    done
+    while IFS='|' read -r name test sub sentinel; do
+        [[ $name =~ ^[a-z][a-z0-9-]*$ ]] || bad "leaf name $name is not a lowercase slug"
+        for seen_name in "${seen[@]}"; do [[ $seen_name != "$name" ]] || bad "leaf name $name is listed twice"; done
+        seen+=("$name")
+        [[ $sub != */* ]] || bad "leaf $name: a subtest name with / cannot be anchored"
+        grep -Fqx -- "func $test(t *testing.T) {" "${files[@]}" || bad "leaf $name: no func $test in the containment files"
+        grep -Fq -- "\"$sub\": {" "${files[@]}" || bad "leaf $name: no table key \"$sub\" in the containment files"
+        [[ $sentinel == - ]] || grep -rFq --include='*_test.go' -- "errors.New(\"$sentinel\")" "$root/internal/gatewaytest" ||
+            bad "leaf $name: the incomplete text is not an error of the gatewaytest tests: $sentinel"
+    done <<< "$leaves"
+    # Every test function and table key of the containment files is listed.
+    while IFS= read -r test; do
+        grep -Fq -- "|$test|" <<< "$leaves" || bad "test $test in the containment files is not listed"
+    done < <(sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T) {$/\1/p' "${files[@]}")
+    while IFS= read -r sub; do
+        grep -Fq -- "|$sub|" <<< "$leaves" || bad "table key \"$sub\" in the containment files is not listed"
+    done < <(sed -En 's/^[[:space:]]*"((success|error): [^"]*)": \{$/\1/p' "${files[@]}")
+    # The marker this script searches for is the harness's constant, byte for byte.
+    grep -rFq --include='*.go' -- "const ContainmentUnprovenMarker = \"$marker\"" "$root/internal/gatewaytest" ||
+        bad 'the marker differs from gatewaytest.ContainmentUnprovenMarker'
+    # The make target exists, is phony (hack/remote runs only phony goals) and runs this script's leaf mode.
+    awk -v goal="$target" '$1==".PHONY:" {for(i=2;i<=NF;i++) if($i==goal) found=1} END {exit !found}' "$root/Makefile" ||
+        bad "make target $target is not on a .PHONY line"
+    grep -Fq './hack/containment-leaves leaf' < <(awk -v goal="$target:" '$1==goal {getline; print; exit}' "$root/Makefile") ||
+        bad "make target $target does not run ./hack/containment-leaves leaf"
+    tag_legs || status=1
+    control_family || status=1
+    remote_forms || status=1
+    controls || status=1
+    owner_controls || status=1
+    transport_budget || status=1
+    (( status == 0 )) && printf 'check: %d containment leaves listed and matched: %s\n' "$(names | wc -l | tr -d ' ')" "$(names | tr '\n' ' ')"
+    return "$status"
+}
+
+# The tag set of these leaves in the repository's permanent checks: both modernize legs and the lint leg of the
+# Makefile, and the sets lintvenue checks for a guarded TestMain.
+tag_legs() {
+    local status=0
+    leg() { printf 'check: %s\n' "$*" >&2; status=1; }
+    recipe() { awk -v rule="$1:" '$1==rule {on=1; next} on && !/^\t/ {on=0} on' "$root/Makefile"; }
+    grep -Fxq "override fmt_containment_flags := GOFLAGS='-mod=readonly -tags=$tags'" "$root/Makefile" ||
+        leg "the Makefile does not define fmt_containment_flags for the $tags build"
+    # shellcheck disable=SC2016 # a Make variable reference, matched literally.
+    grep -Fq '$(fmt_containment_flags) modernize -fix -test --' < <(recipe fmt) ||
+        leg "make fmt has no modernize rewrite of the $tags build"
+    # shellcheck disable=SC2016 # a Make variable reference, matched literally.
+    grep -Fq 'check env $(fmt_containment_flags) modernize -fix -diff -test --' < <(recipe fmt-check) ||
+        leg "make fmt-check has no modernize check of the $tags build"
+    grep -Fxq $'\tgolangci-lint run --build-tags '"$tags" < <(recipe lint) ||
+        leg "make lint has no golangci-lint run of the $tags build"
+    grep -Fq '{"process,containment", []string{"process", "containment"}},' "$root/internal/tools/lintvenue/main.go" ||
+        leg "lintvenue does not check the $tags set"
+    return "$status"
+}
+
+# The tag set of these leaves in the venue's negative control: hack/remote builds the control package with it, with
+# and without coverage, and expects the sentinel of exactly that tag set; the control package has one sentinel for it,
+# outside the rehearsal build, and the process sentinel is not built with it.
+control_family() {
+    local status=0 ctl=$root/internal/venue/testdata/control line family
+    fam() { printf 'check: %s\n' "$*" >&2; status=1; }
+    line=$(grep -E '^[[:space:]]*local -a variants=\(' "$root/hack/remote" || :)
+    line=${line#*\(}
+    for family in process-containment process-containment-cover; do
+        [[ " ${line%\)*} " == *" $family "* ]] || fam "hack/remote's negative control has no $family family"
+    done
+    # shellcheck disable=SC2016 # a shell variable reference, matched literally.
+    grep -Fxq '        if [[ $tag == process-containment ]]; then tag=process,containment; fi' "$root/hack/remote" ||
+        fam "hack/remote's negative control does not build and check the containment family with the tag set $tags"
+    grep -Fxq '//go:build process && containment && !rehearsal' "$ctl/containment_test.go" ||
+        fam "the control package's containment sentinel is not built exactly for process with containment and not rehearsal"
+    grep -Fxq '	writeSentinel(t, "process,containment")' "$ctl/containment_test.go" ||
+        fam "the control package's containment sentinel does not write the tag set $tags"
+    grep -Fxq '//go:build process && !rehearsal && !containment' "$ctl/process_test.go" ||
+        fam "the control package's process sentinel is not built exactly for process without rehearsal and containment"
+    return "$status"
+}
+
+# The venue owner's disposal decision for a leaf run, on canned properties, injected path observations and a temporary
+# reservation file (hack/conformance-owner-controls.py); no systemd manager, cgroup file system or venue is reached.
+owner_controls() {
+    python3 -I -B "$root/hack/conformance-owner-controls.py"
+}
+
+# The bytes of the one remote argument hack/remote sends, computed by its own assembly and byte count (remote_command,
+# command_bytes, within_budget) for the longest admitted forms of a leaf run, status, provision with a recovery unit and
+# deprovision, each with a full commit; the ceiling's exact accounting of the terminating NUL; and hack/remote's own
+# local refusal, before any host is resolved, of a command over the ceiling, with the recovery-specific diagnostic for
+# provision. VENUE_HOST is unset throughout, so no form can reach ssh.
+transport_budget() (
+    local status=0 dir form out rc bytes longest=0 pad scope=mgw-run-4194304-9999999999.scope
+    local commit=0123456789abcdef0123456789abcdef01234567 over='over the 126976-byte ceiling of one remote argument; nothing was sent'
+    local recovery='recovery of a kept reservation cannot be sent this way'
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/containment-budget.XXXXXXXX")
+    # shellcheck disable=SC2064 # the path is fixed now.
+    trap "rm -rf -- $(printf %q "$dir")" EXIT
+    budget() { printf 'check: transport budget: %s\n' "$*" >&2; status=1; }
+    # measure TREE FORM... prints the bytes of FORM's argument and whether hack/remote's guard admits it.
+    measure() {
+        # shellcheck disable=SC2016 # the program runs in the child bash, which expands it.
+        env -u VENUE_HOST COMMIT="$commit" bash -c 'set -euo pipefail; root=$1; shift; source "$root/hack/remote"
+            remote_parse_args "$@"; shift; remote_program; remote_command "$op" "$scope_limit" "$COMMIT" "$@"
+            printf "%s %s\n" "$(command_bytes "$cmd")" "$(within_budget "$op" "$cmd" 2>/dev/null && echo admitted || echo refused)"' \
+            measure "$@"
+    }
+    for form in "run test-containment-leaf LEAF=kill-scope" "run test-containment-leaf LEAF=reserved-wait" status "provision $scope" deprovision; do
+        # shellcheck disable=SC2086 # the form is split into its arguments on purpose.
+        out=$(measure "$root" $form) || { budget "$form: hack/remote did not assemble it"; continue; }
+        bytes=${out%% *}
+        printf 'check: transport %s: %s of %s bytes\n' "$form" "$bytes" 126976
+        if [[ $out != "$bytes admitted" ]] || (( bytes > 126976 )); then budget "$form: $bytes bytes, ${out#* }"; fi
+        (( bytes > longest )) && longest=$bytes
+    done
+    # The ceiling counts the terminating NUL: 126975 bytes are admitted, 126976 are not.
+    for form in 126975:0 126976:1; do
+        rc=0
+        # shellcheck disable=SC2016 # the program runs in the child bash, which expands it.
+        env -u VENUE_HOST bash -c 'source "$1/hack/remote"; within_budget run "$(printf "%*s" "$2" "")"' budget "$root" "${form%:*}" 2> /dev/null || rc=$?
+        [[ $rc == "${form#*:}" ]] || budget "a command of ${form%:*} bytes: guard exit $rc, want ${form#*:}"
+    done
+    # A failed or malformed byte count is refused locally, never read as a small command: a counter that fails after
+    # printing a number; one that succeeds with nothing a number can be read from; one whose two fields would join into
+    # 12; one with a leading zero, which bash arithmetic reads as octal (65536); and counts at and beyond the largest
+    # value of bash arithmetic, which wrap (to a negative number on adding the NUL, and to 1 on reading).
+    for form in 'echo 5; return 1' ':' 'echo many' 'echo 1 2' 'echo 0200000' 'echo 9223372036854775807' 'echo 18446744073709551617'; do
+        rc=0
+        # shellcheck disable=SC2016 # the program runs in the child bash, which expands it.
+        out=$(env -u VENUE_HOST bash -c 'source "$1/hack/remote"; eval "wc() { $2; }"; within_budget deprovision x' budget "$root" "$form" 2>&1) || rc=$?
+        [[ $rc == 1 && $out == *'the size of the deprovision command could not be counted; nothing was sent; recovery of a kept reservation is not sent'* ]] ||
+            budget "a byte counter that runs '$form': guard exit $rc ($out), want the local refusal"
+    done
+    # The program and the caller are captured once: a source that changes after the early guard does not reach the
+    # command rebuilt for sending, which differs from the guarded one only in the commit field.
+    mkdir -p "$dir/stale/hack"
+    cp -- "$root/hack/remote" "$root/hack/venue-check" "$root/hack/conformance-transport.py" "$root/hack/conformance-owner.py" "$dir/stale/hack/"
+    # shellcheck disable=SC2016 # the program runs in the child bash, which expands it.
+    out=$(env -u VENUE_HOST bash -c 'set -euo pipefail; root=$1; commit=$2; source "$root/hack/remote"
+        remote_program; remote_command run 600 "$commit" test-containment-leaf LEAF=reserved-wait; first=$cmd
+        printf "# grown after the guard\n" >> "$root/hack/conformance-owner.py"
+        remote_command run 600 dirty test-containment-leaf LEAF=reserved-wait
+        if [[ $cmd == "${first/ "$commit" / dirty }" ]]; then echo same; else echo changed; fi' stale "$dir/stale" "$commit" 2>&1) ||
+        budget "the stale-source control did not run ($out)"
+    [[ $out == same ]] || budget "the command rebuilt after a source change is not the guarded one with the commit field changed ($out)"
+    # hack/remote itself: the current forms pass its guard and stop at the missing VENUE_HOST; with the owner program
+    # grown just past the ceiling, it refuses locally with the diagnostic, and for provision with the recovery one.
+    for form in "run test-containment-leaf LEAF=reserved-wait" "provision $scope"; do
+        rc=0
+        # shellcheck disable=SC2086 # the form is split into its arguments on purpose.
+        out=$(env -u VENUE_HOST "$root/hack/remote" $form 2>&1) || rc=$?
+        [[ $rc == 2 && $out == *'set VENUE_HOST'* ]] || budget "hack/remote $form: exit $rc ($out), want the VENUE_HOST refusal after the guard"
+    done
+    mkdir -p "$dir/tree/hack"
+    cp -- "$root/Makefile" "$dir/tree/"
+    cp -- "$root/hack/remote" "$root/hack/venue-check" "$root/hack/conformance-transport.py" "$root/hack/conformance-owner.py" "$dir/tree/hack/"
+    pad=$(( (126976 - longest) * 3 / 4 + 768 ))
+    { printf '# '; printf '%*s' "$pad" '' | tr ' ' x; printf '\n'; } >> "$dir/tree/hack/conformance-owner.py"
+    out=$(measure "$dir/tree" run test-containment-leaf LEAF=reserved-wait) || budget 'the grown tree: hack/remote did not assemble it'
+    (( ${out%% *} > 126976 && ${out%% *} < 131072 )) || budget "the grown tree's command is ${out%% *} bytes, want between the ceiling and 131072"
+    for form in "run test-containment-leaf LEAF=reserved-wait" "provision $scope" deprovision; do
+        rc=0
+        # shellcheck disable=SC2086 # the form is split into its arguments on purpose.
+        out=$(env -u VENUE_HOST "$dir/tree/hack/remote" $form 2>&1) || rc=$?
+        [[ $rc == 2 && $out == *"$over"* ]] || budget "grown hack/remote $form: exit $rc ($out), want the local refusal"
+        if [[ $form == provision* || $form == deprovision ]]; then
+            [[ $out == *"$recovery"* ]] || budget "grown hack/remote $form: no recovery diagnostic ($out)"
+        else
+            [[ $out != *"$recovery"* ]] || budget "grown hack/remote $form: the recovery diagnostic for a run ($out)"
+        fi
+    done
+    return "$status"
+)
+
+# The argument forms hack/remote's own parser accepts and refuses for a leaf run, read from hack/remote itself: the
+# leaf goal is accepted only as the sole goal with exactly one selector naming a listed leaf, in either order.
+remote_forms() {
+    local status=0 name rc out
+    form() {
+        local want=$1 msg=$2; shift 2
+        rc=0
+        out=$(bash -c 'set -euo pipefail; source "$1"; shift; remote_parse_args "$@"' remote-forms "$root/hack/remote" "$@" 2>&1) || rc=$?
+        if [[ $rc != "$want" ]] || [[ -n $msg && $out != *"$msg"* ]]; then
+            printf 'check: hack/remote %s: exit %s (%s), want %s%s\n' "$*" "$rc" "$out" "$want" "${msg:+ with: $msg}" >&2
+            status=1
+        fi
+    }
+    while IFS= read -r name; do
+        form 0 '' run "$target" "LEAF=$name"
+        form 0 '' run "LEAF=$name" "$target"
+    done < <(names)
+    form 2 'requires exactly one LEAF selector and no other goal' run "$target"
+    form 2 'requires exactly one LEAF selector and no other goal' run "$target" LEAF=kill-scope LEAF=kill-scope
+    form 2 'requires exactly one LEAF selector and no other goal' run "$target" LEAF=kill-scope LEAF=reserved-wait
+    form 2 'invalid make target' run "$target" LEAF=kill-scope PHASE=phase-1
+    form 2 'BENCH_PROBE requires exactly one goal' run "$target" LEAF=kill-scope BENCH_PROBE=half-close
+    form 2 'LEAF requires the goal test-containment-leaf' run test LEAF=kill-scope
+    form 2 'requires exactly one LEAF selector and no other goal' run "$target" test LEAF=kill-scope
+    form 2 'requires exactly one LEAF selector and no other goal' run LEAF=kill-scope test "$target"
+    form 2 'requires exactly one LEAF selector and no other goal' run conformance "$target" LEAF=kill-scope
+    form 2 'requires exactly one LEAF selector and no other goal' run bench "$target" LEAF=kill-scope
+    form 2 'requires exactly one LEAF selector and no other goal' run "$target" "$target" LEAF=kill-scope
+    form 2 'invalid containment leaf' run "$target" LEAF=kill-scope-x
+    form 2 'invalid containment leaf' run "$target" LEAF=
+    form 2 'invalid containment leaf' run "$target" LEAF=KILL-SCOPE
+    form 2 'invalid make target' run "$target" NAME=kill-scope
+    # Forms of other goals keep their behaviour.
+    form 0 '' run bench BENCH_PROBE=half-close
+    form 0 '' run test-process
+    form 2 'invalid make target' run test NAME=value
+    return "$status"
+}
+
+# re_quote prints $1 with every regular expression operator escaped.
+re_quote() {
+    local s=$1 out='' ch i
+    for (( i = 0; i < ${#s}; i++ )); do
+        ch=${s:i:1}
+        case $ch in
+            '['|']'|"\\"|'.'|'^'|'$'|'|'|'?'|'*'|'+'|'('|')'|'{'|'}') out+="\\$ch" ;;
+            *) out+=$ch ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# The process numbers of this script and its ancestors, read from procfs without starting a process.
+ancestors() {
+    local pid=$BASHPID line rest
+    while (( pid > 1 )); do
+        printf '%s\n' "$pid"
+        read -r line < "/proc/$pid/stat" || return 1
+        rest=${line##*) }
+        rest=${rest#* }
+        pid=${rest%% *}
+    done
+}
+
+# Members of the cgroup at $1 that are neither this script nor one of its ancestors.
+strangers() {
+    local cg=$1 member anc=() list=() out=()
+    mapfile -t list < "/sys/fs/cgroup$cg/cgroup.procs" || return 1
+    mapfile -t anc < <(ancestors)
+    for member in "${list[@]}"; do
+        [[ " ${anc[*]} " == *" $member "* ]] || out+=("$member")
+    done
+    printf '%s\n' "${out[@]}"
+}
+
+# terminal_summary LOG succeeds when LOG ends with go test's ordered, completed failure summary of the gatewaytest
+# package: the testing package's FAIL line, then the go command's FAIL line for exactly that import path, then at most
+# the go command's aggregate FAIL line. Another package's line, a line after the summary or a missing part fails.
+terminal_summary() {
+    local log=$1 lines=() end pkgline
+    pkgline="^FAIL"$'\t'"$(re_quote "$importpath")"$'\t''[0-9]+\.[0-9]+s$'
+    mapfile -t lines < "$log"
+    end=${#lines[@]}
+    if (( end >= 2 )) && [[ ${lines[end-1]} == FAIL && ${lines[end-2]} =~ $pkgline ]]; then end=$((end - 1)); fi
+    (( end >= 2 )) && [[ ${lines[end-1]} =~ $pkgline && ${lines[end-2]} == FAIL ]]
+}
+
+# classify_leaf LOG RC TEST SUB INCOMPLETE prints "VERDICT REASON" for one leaf's go test output LOG and its exit
+# status RC. The marker, a NO VERDICT guard, the leaf's incomplete text, any panic (a timeout included) and any
+# abnormal end the go command reports (the test binary's fatal error or signal, or its kill for running too long) are
+# no verdict; pass and fail need the leaf to have run exactly once and its own result line to agree with RC. A fail
+# needs go test's ordinary failure exit status 1 and the completed failure summary: the testing package's own FAIL
+# line, then the go command's FAIL line for the package.
+classify_leaf() {
+    local log=$1 rc=$2 test=$3 sub=$4 incomplete=$5 rewritten runs
+    rewritten=${sub// /_}
+    if grep -Fq -- "$marker" "$log"; then echo 'no-verdict marker'; return; fi
+    if grep -Fq 'NO VERDICT' "$log"; then echo 'no-verdict guard'; return; fi
+    if [[ $incomplete != - ]] && grep -Fq -- "$incomplete" "$log"; then echo 'no-verdict incomplete'; return; fi
+    if grep -Eq '^panic: ' "$log"; then echo 'no-verdict panic'; return; fi
+    if grep -Eq '^(fatal error: |signal: |\*\*\* Test killed)' "$log"; then echo 'no-verdict abnormal-end'; return; fi
+    runs=$(grep -cFx -- "=== RUN   $test/$rewritten" "$log" || :)
+    [[ $runs == 1 ]] || { echo "no-verdict leaf-ran-$runs-times"; return; }
+    if (( rc == 0 )) && grep -Eq -- "^[[:space:]]*--- PASS: $(re_quote "$test/$rewritten") \(" "$log"; then
+        echo 'pass go-test-0'; return
+    fi
+    if grep -Eq -- "^[[:space:]]*--- FAIL: $(re_quote "$test/$rewritten") \(" "$log"; then
+        (( rc == 1 )) || { echo "no-verdict abnormal-exit-$rc"; return; }
+        terminal_summary "$log" || { echo 'no-verdict incomplete-failure-summary'; return; }
+        echo "fail go-test-$rc"; return
+    fi
+    echo "no-verdict unclassified-go-test-$rc"
+}
+
+verdict() {
+    printf 'containment-leaves: leaf=%s unit=%s verdict=%s reason=%s\n' "$name" "$unit" "$1" "$2"
+    case $1 in pass) exit 0 ;; fail) exit 1 ;; *) exit 3 ;; esac
+}
+
+leaf_mode() {
+    name=$1
+    local entry test sub incomplete rewritten pattern cg line others log rc result
+    entry=$(lookup "$name") || fail "unknown leaf $name; known: $(names | tr '\n' ' ')"
+    IFS='|' read -r test sub incomplete <<< "$entry"
+    [[ $(uname -s) == Linux ]] || fail 'containment leaves run only on Linux'
+    unit=${CONFORMANCE_VENUE_UNIT:-}
+    [[ ${CONFORMANCE_VENUE_SCOPED:-} == 1 && $unit =~ ^mgw-run-[0-9]+-[0-9]+\.scope$ ]] ||
+        fail 'not inside a venue run scope: a containment leaf runs only in its own run boundary'
+    read -r line < /proc/self/cgroup
+    [[ $line == 0::/* ]] || fail "no unified cgroup: $line"
+    cg=${line#0::}
+    [[ $cg == */"$unit" ]] || fail "cgroup $cg is not the run scope $unit"
+    printf 'containment-leaves: leaf=%s unit=%s cgroup=%s started=%s\n' "$name" "$unit" "$cg" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    others=$(strangers "$cg") || verdict no-verdict 'scope-membership-unreadable'
+    [[ -z $others ]] || verdict no-verdict "boundary-shared:$(tr '\n' ',' <<< "$others")"
+    rewritten=${sub// /_}
+    pattern="^$test\$/^$(re_quote "$rewritten")\$"
+    log=$(mktemp "${TMPDIR:-/tmp}/containment-leaf.XXXXXXXX")
+    rc=0
+    go -C "$root" test -tags "$tags" -count=1 -timeout "$timeout" -v -run "$pattern" "$pkg" > "$log" 2>&1 || rc=$?
+    cat -- "$log"
+    others=$(strangers "$cg") || verdict no-verdict 'scope-membership-unreadable'
+    if grep -Fq -- "$marker" "$log"; then verdict no-verdict marker; fi
+    [[ -z $others ]] || verdict no-verdict "leaked:$(tr '\n' ',' <<< "$others")"
+    result=$(classify_leaf "$log" "$rc" "$test" "$sub" "$incomplete")
+    verdict "${result%% *}" "${result#* }"
+}
+
+# is_free STATE succeeds when the hack/remote status output STATE reports the lock free and no reservation.
+is_free() { grep -Fxq 'lock: free' <<< "$1" && grep -Fxq 'reservation: absent' <<< "$1"; }
+
+# report_state STATE RC prints what the hack/remote status output STATE, with exit status RC, says about the venue: the
+# reservation it keeps (only for an explicit reservation record), an unavailable reason whose status did not report a
+# reservation together with the instruction to inspect the unknown state, that none is kept (only from a successful
+# query), or that the venue state must be inspected.
+# Free-looking text from a failed query is never taken as proof that nothing is kept.
+report_state() {
+    local line
+    line=$(grep -m 1 '^venue: unavailable (' <<< "$1" || :)
+    if [[ $line == 'venue: unavailable (reservation: '* ]]; then
+        printf 'containment-leaves: retained reservation: %s\n' "${line#venue: }"
+    elif [[ -n $line ]]; then
+        printf 'containment-leaves: the venue is %s, and its status did not report a reservation; inspect its unknown state with hack/remote status before any reuse\n' "${line#venue: }"
+    elif [[ $2 == 0 ]] && is_free "$1"; then
+        printf 'containment-leaves: no reservation is retained\n'
+    else
+        printf 'containment-leaves: the venue state cannot be read; inspect it with hack/remote status before any reuse\n'
+    fi
+}
+
+# retained prints, after a run without a verdict, what the venue's state says about its reservation.
+retained() {
+    local state rc=0
+    state=$(remote status 2>&1) || rc=$?
+    report_state "$state" "$rc"
+}
+
+# A venue state line printed by hack/remote status.
+venue_free() {
+    local state
+    state=$(remote status 2>&1) || { printf '%s\n' "$state" >&2; return 1; }
+    is_free "$state"
+}
+
+# classify_venue LOG RC NAME prints "VERDICT UNIT REASON" for the output LOG of one hack/remote run of leaf NAME and
+# the transport's exit status RC. A pass or a fail needs exactly one reserved unit; exactly one launch line and one
+# verdict line of NAME in that unit; exactly one owner result for that unit, whose status is RC and whose class agrees
+# with the verdict (pass with pass and status 0, fail with failure and status 1); exactly one disposal attestation for
+# that unit whose cgroup is the cgroup the leaf was launched in; and no leftover members the owner had to clean up.
+classify_venue() {
+    local log=$1 rc=$2 name=$3 line unit='' reserved=0 launches=0 verdicts=0 records=0 attests=0 leftovers=0
+    local launch='' said='' record='' attest='' cg leafverdict class status
+    while IFS= read -r line; do
+        case $line in
+            'remote: reserved '*) reserved=$((reserved + 1)); unit=${line#remote: reserved } ;;
+            'containment-leaves: leaf='*' cgroup='*) launches=$((launches + 1)); launch=$line ;;
+            'containment-leaves: leaf='*' verdict='*) verdicts=$((verdicts + 1)); said=$line ;;
+            'remote: unit='*) records=$((records + 1)); record=$line ;;
+            'remote: disposal '*) attests=$((attests + 1)); attest=$line ;;
+            'remote: cleaned up leftover scope members'*) leftovers=1 ;;
+        esac
+    done < "$log"
+    [[ $reserved == 1 && $unit =~ ^mgw-run-[0-9]+-[0-9]+\.scope$ ]] || { echo "no-verdict - reserved-units-$reserved"; return; }
+    [[ $launches == 1 ]] || { echo "no-verdict $unit leaf-launches-$launches"; return; }
+    [[ $launch =~ ^containment-leaves:\ leaf=([^ ]+)\ unit=([^ ]+)\ cgroup=(/[^ ]+)\ started= ]] &&
+        [[ ${BASH_REMATCH[1]} == "$name" && ${BASH_REMATCH[2]} == "$unit" && ${BASH_REMATCH[3]} == */"$unit" ]] ||
+        { echo "no-verdict $unit launch-not-of-this-leaf-and-unit"; return; }
+    cg=${BASH_REMATCH[3]}
+    [[ $verdicts == 1 ]] || { echo "no-verdict $unit leaf-verdicts-$verdicts"; return; }
+    [[ $said =~ ^containment-leaves:\ leaf=([^ ]+)\ unit=([^ ]+)\ verdict=(pass|fail|no-verdict)\ reason= ]] &&
+        [[ ${BASH_REMATCH[1]} == "$name" && ${BASH_REMATCH[2]} == "$unit" ]] ||
+        { echo "no-verdict $unit verdict-not-of-this-leaf-and-unit"; return; }
+    leafverdict=${BASH_REMATCH[3]}
+    [[ $leafverdict != no-verdict ]] || { echo "no-verdict $unit leaf:${said#*reason=}"; return; }
+    [[ $records == 1 ]] || { echo "no-verdict $unit owner-results-$records"; return; }
+    [[ $record =~ ^remote:\ unit=([^ ]+)\ class=([a-z-]+)\ status=([0-9]+)$ && ${BASH_REMATCH[1]} == "$unit" ]] ||
+        { echo "no-verdict $unit owner-result-not-of-this-unit"; return; }
+    class=${BASH_REMATCH[2]} status=${BASH_REMATCH[3]}
+    [[ $status == "$rc" ]] || { echo "no-verdict $unit transport-exit-$rc-differs-from-owner-status-$status"; return; }
+    [[ $attests == 1 ]] || { echo "no-verdict $unit disposal-attestations-$attests"; return; }
+    [[ $attest =~ ^remote:\ disposal\ unit=([^ ]+)\ cgroup=(/[^ ]+)\ state=(inactive|unloaded)\ group=(absent|populated-0)$ ]] &&
+        [[ ${BASH_REMATCH[1]} == "$unit" ]] || { echo "no-verdict $unit disposal-not-of-this-unit"; return; }
+    [[ ${BASH_REMATCH[2]} == "$cg" ]] || { echo "no-verdict $unit disposal-of-another-cgroup"; return; }
+    [[ $leftovers == 0 ]] || { echo "no-verdict $unit owner-cleaned-leftovers"; return; }
+    case $leafverdict:$class:$status in
+        pass:pass:0 | fail:failure:1) echo "$leafverdict $unit owner-$class-$status" ;;
+        *) echo "no-verdict $unit leaf-$leafverdict-but-owner-$class-$status" ;;
+    esac
+}
+
+venue_mode() {
+    local selected=() n log rc result verdict unit reason state state_rc red=0
+    [[ -n ${VENUE_HOST:-} ]] || fail 'set VENUE_HOST to the approved SSH destination'
+    if (( $# == 0 )); then mapfile -t selected < <(names); else selected=("$@"); fi
+    for n in "${selected[@]}"; do lookup "$n" > /dev/null || fail "unknown leaf $n; known: $(names | tr '\n' ' ')"; done
+    log=$(mktemp "${TMPDIR:-/tmp}/containment-leaves.XXXXXXXX")
+    # shellcheck disable=SC2064 # the path is fixed now; the local is gone when the trap runs.
+    trap "rm -f -- $(printf %q "$log")" EXIT
+    for n in "${selected[@]}"; do
+        # One observation of the venue decides whether the run starts and, if not, what it keeps.
+        state_rc=0
+        state=$(remote status 2>&1) || state_rc=$?
+        if (( state_rc != 0 )) || ! is_free "$state"; then
+            printf '%s\n' "$state" >&2
+            printf 'containment-leaves: leaf=%s NO VERDICT: the venue is not free before the run; nothing started\n' "$n"
+            report_state "$state" "$state_rc"
+            exit 3
+        fi
+        printf 'containment-leaves: leaf=%s run started=%s\n' "$n" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+        rc=0
+        remote run "$target" "LEAF=$n" > "$log" 2>&1 || rc=$?
+        cat -- "$log"
+        result=$(classify_venue "$log" "$rc" "$n")
+        read -r verdict unit reason <<< "$result"
+        if [[ $verdict != no-verdict ]] && ! venue_free; then verdict=no-verdict reason=reservation-or-lock-remains; fi
+        case $verdict in
+            pass) printf 'containment-leaves: leaf=%s unit=%s verdict=pass; boundary drained (%s)\n' "$n" "$unit" "$reason" ;;
+            fail) printf 'containment-leaves: leaf=%s unit=%s verdict=fail; boundary drained (%s)\n' "$n" "$unit" "$reason"; red=1 ;;
+            *) printf 'containment-leaves: leaf=%s unit=%s NO VERDICT (%s); the run is discarded and later leaves are not started\n' "$n" "$unit" "$reason"; retained; exit 3 ;;
+        esac
+    done
+    (( red == 0 )) || exit 1
+}
+
+# Offline controls: the verdicts classify_leaf gives on canned go test outputs, and the verdicts and exit statuses
+# venue_mode gives when hack/remote is replaced by canned venue outputs. Nothing runs a test or reaches a venue.
+controls() (
+    local status=0 dir ks rw kst kss rwt rws unit cgroup gopkg=$importpath
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/containment-controls.XXXXXXXX")
+    # shellcheck disable=SC2064 # the path is fixed now.
+    trap "rm -rf -- $(printf %q "$dir")" EXIT
+    IFS='|' read -r kst kss ks <<< "$(lookup kill-scope)"
+    IFS='|' read -r rwt rws rw <<< "$(lookup reserved-wait)"
+    unit=mgw-run-4242-1700000000.scope
+    cgroup=/user.slice/user-1000.slice/user@1000.service/app.slice/$unit
+    # gotest TEST SUB RESULT BODY... writes a go test -v output of one leaf whose result line is RESULT (PASS or FAIL),
+    # with the testing package's summary and the go command's lines for the package; $after holds lines printed after
+    # the summary and before the go command's line for the package.
+    gotest() {
+        local test=$1 sub=${2// /_} result=$3; shift 3
+        printf '=== RUN   %s\n=== RUN   %s/%s\n' "$test" "$test" "$sub"
+        printf '%s\n' "$@"
+        printf -- '--- %s: %s (1.00s)\n    --- %s: %s/%s (1.00s)\n%s\n' "$result" "$test" "$result" "$test" "$sub" "$result"
+        if [[ -n ${after:-} ]]; then printf '%s\n' "$after"; fi
+        if [[ $result == PASS ]]; then printf 'ok  \t%s\t1.234s\n' "$gopkg"; else printf 'FAIL\t%s\t1.234s\nFAIL\n' "$gopkg"; fi
+    }
+    leaf_control() {
+        local label=$1 want=$2 rc=$3 test=$4 sub=$5 incomplete=$6 got
+        got=$(classify_leaf "$dir/leaf.log" "$rc" "$test" "$sub" "$incomplete")
+        [[ $got == "$want" ]] || { printf 'check: control %s: classify_leaf = %s, want %s\n' "$label" "$got" "$want" >&2; status=1; }
+    }
+    gotest "$kst" "$kss" PASS > "$dir/leaf.log"
+    leaf_control 'clean pass' 'pass go-test-0' 0 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' > "$dir/leaf.log"
+    leaf_control 'real red' 'fail go-test-1' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" PASS > "$dir/leaf.log"
+    leaf_control 'pass line with a failing exit' 'no-verdict unclassified-go-test-1' 1 "$kst" "$kss" "$ks"
+    { printf '=== RUN   %s\n=== RUN   %s/%s\n' "$kst" "$kst" "${kss// /_}"; printf '%s\n' 'gatewaytest: containment report {Children:[] Survivors:[] Proven:false}, error: <nil>' "$marker" 'FAIL	github.com/zchee/claude-code-model-gateway/internal/gatewaytest	1.234s'; } > "$dir/leaf.log"
+    leaf_control 'marker' 'no-verdict marker' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL '    row: NO VERDICT: children [] of 4242, want exactly the one descendant' > "$dir/leaf.log"
+    leaf_control 'guard' 'no-verdict guard' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL "    row: $ks: the Kill was not joined within 30s after the containment end" > "$dir/leaf.log"
+    leaf_control 'lowercase incomplete' 'no-verdict incomplete' 1 "$kst" "$kss" "$ks"
+    gotest "$rwt" "$rws" FAIL "    WithContainment = $ks: the Kill did not return; want containment ended while a reserved child's own wait was outstanding" > "$dir/leaf.log"
+    leaf_control 'incomplete text inside a reserved-wait red' 'fail go-test-1' 1 "$rwt" "$rws" "$rw"
+    gotest "$kst" "$kss" FAIL 'panic: test timed out after 3m0s' '	running tests:' > "$dir/leaf.log"
+    leaf_control 'timeout panic' 'no-verdict panic' 2 "$kst" "$kss" "$ks"
+    # Abnormal ends after the leaf's own FAIL line. Each output is a complete ordinary red but for the one abnormality,
+    # so each control isolates one guard: the panic control has the ordinary exit status 1.
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' 'panic: close of closed channel [recovered]' > "$dir/leaf.log"
+    leaf_control 'panic with the ordinary failure exit' 'no-verdict panic' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' > "$dir/leaf.log"
+    leaf_control 'red followed by a signal exit of go test' 'no-verdict abnormal-exit-137' 137 "$kst" "$kss" "$ks"
+    after='fatal error: concurrent map writes' gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' > "$dir/leaf.log"
+    leaf_control 'red followed by a fatal error' 'no-verdict abnormal-end' 1 "$kst" "$kss" "$ks"
+    after='signal: killed' gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' > "$dir/leaf.log"
+    leaf_control 'red followed by a signal of the test binary' 'no-verdict abnormal-end' 1 "$kst" "$kss" "$ks"
+    after='*** Test killed: ran too long (4m0s).' gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' > "$dir/leaf.log"
+    leaf_control 'red followed by the kill of a test that ran too long' 'no-verdict abnormal-end' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' | sed '/^FAIL$/,$d' > "$dir/leaf.log"
+    leaf_control 'red without the completed failure summary' 'no-verdict incomplete-failure-summary' 1 "$kst" "$kss" "$ks"
+    # The summary is the gatewaytest package's own, and the last thing in the output.
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' | sed "s#^FAIL\t$gopkg\t#FAIL\tgithub.com/zchee/claude-code-model-gateway/internal/other\t#" > "$dir/leaf.log"
+    leaf_control "red with another package's summary" 'no-verdict incomplete-failure-summary' 1 "$kst" "$kss" "$ks"
+    { gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate'; printf 'ok  \tgithub.com/zchee/claude-code-model-gateway/internal/other\t0.100s\n'; } > "$dir/leaf.log"
+    leaf_control 'red with a line after its summary' 'no-verdict incomplete-failure-summary' 1 "$kst" "$kss" "$ks"
+    gotest "$kst" "$kss" FAIL '    row: Kill = status 0x9 deliberate false, <nil>; want SIGKILL, deliberate' | sed '$d' > "$dir/leaf.log"
+    leaf_control 'red without the aggregate trailer' 'fail go-test-1' 1 "$kst" "$kss" "$ks"
+    # venue_case LABEL WANT-EXIT WANT-LINE LEAF... runs venue_mode over the canned outputs $dir/<leaf>.out with
+    # exit status $dir/<leaf>.rc, and requires its exit status and, when WANT-LINE is set, that line in its output.
+    venue_case() {
+        local label=$1 want=$2 line=$3 rc=0 out; shift 3
+        out=$(
+            remote() {
+                case $1 in
+                    status)
+                        if [[ -f $dir/status.before ]]; then cat -- "$dir/status.before"; return "$(< "$dir/status.before.rc")"; fi
+                        if [[ -f $dir/started && -f $dir/status.after ]]; then cat -- "$dir/status.after"; return 97; fi
+                        printf 'lock: free\nreservation: absent\n' ;;
+                    run) printf 'started %s\n' "${3#LEAF=}" >> "$dir/started"; cat -- "$dir/${3#LEAF=}.out"; return "$(< "$dir/${3#LEAF=}.rc")" ;;
+                esac
+            }
+            VENUE_HOST=control venue_mode "$@" 2>&1
+        ) || rc=$?
+        if [[ $rc != "$want" ]] || [[ -n $line && $'\n'$out$'\n' != *$'\n'"$line"$'\n'* ]]; then
+            printf 'check: control %s: venue exit %s, want %s%s\n%s\n' "$label" "$rc" "$want" "${line:+ with line: $line}" "$out" >&2
+            status=1
+        fi
+    }
+    # canned LEAF RC VERDICT CLASS STATUS [ATTESTED-CGROUP] [EXTRA LINE...] writes the venue output of one leaf run.
+    canned() {
+        local leaf=$1 rc=$2 said=$3 class=$4 code=$5 attested=${6-$cgroup}; shift 5; shift || :
+        printf '%s\n' "$rc" > "$dir/$leaf.rc"
+        {
+            printf 'remote: archive=working-tree commit=dirty\nremote: reserved %s\n' "$unit"
+            printf 'containment-leaves: leaf=%s unit=%s cgroup=%s started=2026-12-06 05:00:00 JST\n' "$leaf" "$unit" "$cgroup"
+            printf 'containment-leaves: leaf=%s unit=%s verdict=%s reason=canned\n' "$leaf" "$unit" "$said"
+            if [[ -n $attested ]]; then printf 'remote: disposal unit=%s cgroup=%s state=unloaded group=absent\n' "$unit" "$attested"; fi
+            if (( $# > 0 )); then printf '%s\n' "$@"; fi
+            printf 'remote: unit=%s class=%s status=%s\n' "$unit" "$class" "$code"
+        } > "$dir/$leaf.out"
+    }
+    canned kill-scope 0 pass pass 0
+    venue_case 'clean pass' 0 "containment-leaves: leaf=kill-scope unit=$unit verdict=pass; boundary drained (owner-pass-0)" kill-scope
+    canned kill-scope 1 fail failure 1
+    venue_case 'real red' 1 "containment-leaves: leaf=kill-scope unit=$unit verdict=fail; boundary drained (owner-failure-1)" kill-scope
+    rm -f -- "$dir/started"
+    canned kill-scope 1 no-verdict failure 1
+    canned reserved-wait 0 pass pass 0
+    venue_case 'marker stops the following leaves' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (leaf:canned); the run is discarded and later leaves are not started" kill-scope reserved-wait
+    [[ $(< "$dir/started") == 'started kill-scope' ]] || { printf 'check: control marker stops the following leaves: runs %s\n' "$(tr '\n' ' ' < "$dir/started")" >&2; status=1; }
+    canned kill-scope 0 pass pass 0 ''
+    venue_case 'failed disposal' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (disposal-attestations-0); the run is discarded and later leaves are not started" kill-scope
+    canned kill-scope 0 pass pass 0 "${cgroup%/*}/mgw-run-1-1.scope"
+    venue_case 'mismatched disposal' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (disposal-of-another-cgroup); the run is discarded and later leaves are not started" kill-scope
+    canned kill-scope 1 pass pass 0
+    venue_case 'contradictory transport exit' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (transport-exit-1-differs-from-owner-status-0); the run is discarded and later leaves are not started" kill-scope
+    canned kill-scope 1 pass failure 1
+    venue_case 'contradictory owner result' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (leaf-pass-but-owner-failure-1); the run is discarded and later leaves are not started" kill-scope
+    # After a run without a verdict, the reservation the venue keeps is named, or the state must be inspected.
+    rm -f -- "$dir/started"
+    canned kill-scope 97 pass no-verdict 97 ''
+    printf 'venue: unavailable (reservation: /tmp/model-gateway-venue/active-scope; unit=%s state=inactive pids=[]; kept for recorded cgroup=%s)\n' "$unit" "$cgroup" > "$dir/status.after"
+    venue_case 'no verdict names the retained reservation' 3 "containment-leaves: retained reservation: unavailable (reservation: /tmp/model-gateway-venue/active-scope; unit=$unit state=inactive pids=[]; kept for recorded cgroup=$cgroup)" kill-scope
+    rm -f -- "$dir/started"
+    printf 'ssh: connect to host control port 22: Connection refused\n' > "$dir/status.after"
+    venue_case 'no verdict with an unreadable venue state' 3 'containment-leaves: the venue state cannot be read; inspect it with hack/remote status before any reuse' kill-scope
+    rm -f -- "$dir/started" "$dir/status.after"
+    # A venue that is not free before the run: nothing is run, and the same report names what it keeps or says that its
+    # state must be inspected; free-looking text from a failed status query is not proof that nothing is kept.
+    canned kill-scope 0 pass pass 0
+    prerun() {
+        local label=$1 rc=$2 line=$3; shift 3
+        printf '%s\n' "$@" > "$dir/status.before"
+        printf '%s\n' "$rc" > "$dir/status.before.rc"
+        venue_case "$label" 3 "$line" kill-scope
+        [[ ! -e $dir/started ]] || { printf 'check: control %s: hack/remote run was called\n' "$label" >&2; status=1; }
+        rm -f -- "$dir/started" "$dir/status.before" "$dir/status.before.rc"
+    }
+    prerun 'a kept reservation before the run' 97 "containment-leaves: retained reservation: unavailable (reservation: /tmp/model-gateway-venue/active-scope; unit=$unit state=inactive pids=[]; kept for recorded cgroup=$cgroup)" \
+        'account home: /home/venue' 'attestation: regular file' "venue: unavailable (reservation: /tmp/model-gateway-venue/active-scope; unit=$unit state=inactive pids=[]; kept for recorded cgroup=$cgroup)"
+    prerun 'an unavailable venue before the run' 97 "containment-leaves: the venue is unavailable (unit=$unit drain unverified), and its status did not report a reservation; inspect its unknown state with hack/remote status before any reuse" \
+        'account home: /home/venue' 'attestation: regular file' "venue: unavailable (unit=$unit drain unverified)"
+    prerun 'an unreadable venue state before the run' 255 'containment-leaves: the venue state cannot be read; inspect it with hack/remote status before any reuse' \
+        'lock: free' 'reservation: absent' 'ssh: connect to host control port 22: Connection timed out'
+    canned kill-scope 0 pass pass 0 "$cgroup" "remote: unit=$unit class=pass status=0"
+    venue_case 'duplicate owner result' 3 "containment-leaves: leaf=kill-scope unit=$unit NO VERDICT (owner-results-2); the run is discarded and later leaves are not started" kill-scope
+    return "$status"
+)
+
+case ${1:-} in
+    --check) [[ $# == 1 ]] || fail 'usage: containment-leaves --check'; check_mode ;;
+    leaf) [[ $# == 2 ]] || fail 'usage: containment-leaves leaf NAME'; leaf_mode "$2" ;;
+    venue) shift; venue_mode "$@" ;;
+    *) fail 'usage: containment-leaves {--check | leaf NAME | venue [NAME...]}' ;;
+esac

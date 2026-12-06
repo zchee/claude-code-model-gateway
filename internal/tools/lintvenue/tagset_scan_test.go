@@ -87,10 +87,11 @@ func TestCheckTreeTagSets(t *testing.T) {
 	if len(learned) == 1 && learned[0].Target == "linux/amd64" && learned[0].Label != "" && learned[0].Label != "default" && learned[0].Label != "process" {
 		combined = learned[0].Label
 	}
-	labels := map[string]string{"default": "default", "process": "process", "combined": combined}
+	labels := map[string]string{"default": "default", "process": "process", "combined": combined, "containment": "process,containment"}
 
 	// expect names a target and a set; the set "combined" stands for the
-	// learned label of the process and rehearsal set.
+	// learned label of the process and rehearsal set, and "containment" for
+	// the set built with the process and the containment tags.
 	type expect struct{ target, set string }
 	tests := map[string]struct {
 		dir   string
@@ -107,19 +108,19 @@ func TestCheckTreeTagSets(t *testing.T) {
 			dir:   "rehearsal-missing",
 			wants: []expect{{"linux/amd64", "combined"}},
 		},
-		// The guard file builds everywhere except with process alone. Catches
-		// a scanner whose process and rehearsal set replaces the process set
-		// instead of joining it.
+		// The guard file builds everywhere except with process alone and with
+		// process and containment. Catches a scanner whose process and rehearsal
+		// set replaces the process set instead of joining it.
 		"error: guard missing only under process": {
 			dir:   "process-missing",
-			wants: []expect{{"linux/amd64", "process"}},
+			wants: []expect{{"linux/amd64", "process"}, {"linux/amd64", "containment"}},
 		},
 		// No TestMain at all: every set reports, the third with the same label
 		// as above. Catches a scanner that stops at the first failing set and
 		// one whose third label differs between packages.
 		"error: guard missing under every set": {
 			dir:   "all-missing",
-			wants: []expect{{"linux/amd64", "default"}, {"linux/amd64", "process"}, {"linux/amd64", "combined"}},
+			wants: []expect{{"linux/amd64", "default"}, {"linux/amd64", "process"}, {"linux/amd64", "combined"}, {"linux/amd64", "containment"}},
 		},
 		// The guard is missing only for Windows with process and rehearsal,
 		// and Windows is the second target. Catches a scanner that checks the
@@ -142,6 +143,13 @@ func TestCheckTreeTagSets(t *testing.T) {
 		"error: guard missing only without cgo under process with rehearsal": {
 			dir:   "cgo-off-missing",
 			wants: []expect{{"linux/amd64", "combined"}},
+		},
+		// The only test file builds only with process and containment on Linux
+		// and has no guarded TestMain. Catches a scanner without the process and
+		// containment set, and one that sets the containment tag without process.
+		"error: guard missing for a file built only under process with containment": {
+			dir:   "containment-only-unguarded",
+			wants: []expect{{"linux/amd64", "containment"}},
 		},
 		// An untagged guard covers a file built only with process and
 		// rehearsal. Catches a scanner that reports the tagged file of the

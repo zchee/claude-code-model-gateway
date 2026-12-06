@@ -108,7 +108,7 @@ negative_control() (
     local fixture=${1:-./internal/venue/testdata/control} sentinel_var=${2:-MODEL_GATEWAY_VENUE_SENTINEL} tag variant rc target tool failed=0
     local -a flags entries meta counters
     # Every tag set the project builds, each without and with coverage.
-    local -a variants=(default process process-rehearsal default-cover process-cover process-rehearsal-cover)
+    local -a variants=(default process process-rehearsal process-containment default-cover process-cover process-rehearsal-cover process-containment-cover)
     local coverdir control=$run/control sentinel=$run/control/sentinel
     [[ ${GITHUB_ACTIONS:-} != true ]] || fail 'negative control requires a non-CI venue'
     [[ -d $fixture ]] || fail "negative-control fixture package missing from copied tree: $fixture"
@@ -117,6 +117,7 @@ negative_control() (
     for variant in "${variants[@]}"; do
         tag=${variant%-cover}; flags=()
         if [[ $tag == process-rehearsal ]]; then tag=process,rehearsal; fi
+        if [[ $tag == process-containment ]]; then tag=process,containment; fi
         if [[ $tag != default ]]; then flags+=(-tags "$tag"); fi
         if [[ $variant == *-cover ]]; then flags+=(-cover -coverpkg=./internal/venue); fi
         go test -c "${flags[@]}" -o "$control/$variant" "$fixture"
@@ -395,10 +396,11 @@ remote_parse_args() {
             ;;
         run)
             [[ $# -gt 0 ]] || usage_fail 'run requires at least one make target'
-            local arg has_bench=0 has_bench_ac9=0 has_process_race=0 goals=0 selectors=0
+            local arg has_bench=0 has_bench_ac9=0 has_process_race=0 has_leaf=0 goals=0 selectors=0
             for arg do
                 if [[ $arg == conformance ]]; then has_conformance=1; fi
                 if [[ $arg == bench ]]; then has_bench=1; fi
+                if [[ $arg == test-containment-leaf ]]; then has_leaf=1; fi
                 if [[ $arg == bench-ac9 ]]; then has_bench_ac9=1; fi
                 if [[ $arg == test-process-race || $arg == test-process-race-json ]]; then has_process_race=1; fi
                 if [[ $arg == *=* ]]; then selectors=$((selectors + 1)); else goals=$((goals + 1)); fi
@@ -409,6 +411,12 @@ remote_parse_args() {
                     # the run names bench as its only goal and this as its only selector.
                     (( has_bench && goals == 1 && selectors == 1 )) || usage_fail 'BENCH_PROBE requires exactly one goal, bench, and no other selector'
                     [[ $arg == BENCH_PROBE=half-close ]] || usage_fail 'invalid bench probe'
+                elif [[ $arg == LEAF=* ]]; then
+                    # Selects the one containment leaf of the run; the check after this
+                    # loop requires test-containment-leaf as the only goal and this as
+                    # the only selector, whatever the order of the arguments.
+                    (( has_leaf )) || usage_fail 'LEAF requires the goal test-containment-leaf'
+                    [[ $arg =~ ^LEAF=(kill-scope|reserved-wait)$ ]] || usage_fail 'invalid containment leaf'
                 elif [[ $arg == *=* ]]; then
                     (( has_conformance )) || usage_fail 'invalid make target'
                     if [[ $arg == TARGET=binary:* && ( ${arg#TARGET=binary:} == *//* || ${arg#TARGET=binary:} == */ || ${arg#TARGET=binary:} =~ (^|/)\.\.?(/|$) ) ]]; then
@@ -426,6 +434,7 @@ remote_parse_args() {
                 fi
             done
             (( has_goal )) || usage_fail 'run requires at least one make target'
+            (( ! has_leaf || ( goals == 1 && selectors == 1 ) )) || usage_fail 'test-containment-leaf requires exactly one LEAF selector and no other goal'
             if (( has_conformance )); then
                 (( conf_max <= 1800 )) || usage_fail 'MAX_TIMEOUT_SECONDS must be between 1 and 1800'
                 (( conf_timeout <= conf_max )) || usage_fail "TIMEOUT_SECONDS must be between 1 and $conf_max"
@@ -438,6 +447,83 @@ remote_parse_args() {
             ;;
         *) usage_fail 'usage: remote {provision|run TARGET...|negative-control|status|deprovision}' ;;
     esac
+}
+
+# remote_program sets encoded, the encoded owner program, from the sources under $root, and caller, this host's short
+# name. It runs ONCE per invocation, so the command checked against the ceiling and the command sent carry the same
+# program and caller bytes.
+remote_program() {
+    local program owner_source transport_source owner_assignment
+    # Send only the functions and validated arguments; stdin remains the tree archive.
+    program=$(declare -f venue_refuse venue_home venue_file_kind venue_state_clear venue_ports_clear venue_attest venue_require fail usage_fail conformance_failure fetch tool_version_ok install_tools negative_control restore_attestation venue_owner venue_scope_state venue_recover_scopes prune_runs cleanup_neg_control remote_main)
+    owner_source=$(<"$root/hack/conformance-owner.py")
+    transport_source=$(<"$root/hack/conformance-transport.py")
+    printf -v owner_assignment 'owner_source=%q\ntransport_source=%q' "$owner_source" "$transport_source"
+    program=$'set -euo pipefail\n'"$owner_assignment"$'\n'"$program"$'\nremote_main "$@"'
+    # A single-line encoding survives SSH command relays that split multiline arguments.
+    encoded=$(printf '%s' "$program" | base64 | tr -d '\n')
+    caller=$(hostname -s)
+}
+
+# remote_command OP SCOPE_LIMIT COMMIT ARG... sets cmd to the exact command string ssh sends for the operation: the
+# encoded owner program and caller from remote_program, the validated positional arguments and the outer timeout.
+remote_command() {
+    local op=$1 scope_limit=$2 commit=$3 gover=go1.27.4 arg
+    shift 3
+    cmd="env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS=\"\${GITHUB_ACTIONS:-}\" /bin/bash -c \"\$(printf %s $encoded | base64 -d)\" remote"
+    for arg in "$op" "$caller" "$gover" v24.11.1 "$scope_limit" "$commit" "$@"; do
+        [[ $arg =~ ^[a-zA-Z0-9_=.:/-]+$ ]] || usage_fail 'invalid remote argument'
+        cmd+=" $arg"
+    done
+    case $op in
+        negative-control) cmd="timeout --kill-after=30s 10m $cmd" ;;
+        run|check-cancellation) cmd="timeout --signal=KILL $((scope_limit + 45))s $cmd" ;;
+        check-owner-deadline) cmd="timeout --signal=KILL 10s $cmd" ;;
+        provision|deprovision) cmd="timeout --signal=KILL 600s $cmd" ;;
+    esac
+}
+
+# The remote shell receives the command as ONE argument, and Linux refuses a single argument longer than 32 pages
+# (131072 bytes with 4 KiB pages). The ceiling, which counts the terminating NUL, keeps a margin below that limit.
+remote_budget=126976
+
+# The largest value of bash arithmetic, which is signed 64-bit.
+count_max=9223372036854775807
+
+# command_bytes CMD prints the bytes CMD takes as that argument: its bytes under LC_ALL=C and the terminating NUL.
+# It fails, printing nothing, when the count fails, is not exactly one decimal field with only outer padding ("1 2" is
+# not 12; a leading zero would be read as octal), or is at or beyond count_max, where adding the NUL would wrap. The
+# range is compared on the digits, before any arithmetic.
+command_bytes() {
+    local count
+    count=$(printf '%s' "$1" | LC_ALL=C wc -c) || return 1
+    [[ $count =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]] || return 1
+    count=${BASH_REMATCH[1]}
+    # shellcheck disable=SC2071 # Digit strings of equal length compare as strings in numeric order, with no arithmetic.
+    (( ${#count} < ${#count_max} )) || [[ ${#count} == "${#count_max}" && $count < "$count_max" ]] || return 1
+    printf '%s\n' "$(( count + 1 ))"
+}
+
+# within_budget OP CMD refuses, before anything is sent, a command whose argument would exceed the ceiling or whose
+# size cannot be counted.
+within_budget() {
+    local bytes
+    if ! bytes=$(command_bytes "$2"); then
+        if [[ $1 == provision || $1 == deprovision ]]; then
+            printf 'remote: the size of the %s command could not be counted; nothing was sent; recovery of a kept reservation is not sent until it can be counted\n' "$1" >&2
+        else
+            printf 'remote: the size of the %s command could not be counted; nothing was sent\n' "$1" >&2
+        fi
+        return 1
+    fi
+    (( bytes <= remote_budget )) && return 0
+    case $1 in
+        provision|deprovision)
+            printf 'remote: the %s command is %d bytes with its terminating NUL, over the %d-byte ceiling of one remote argument; nothing was sent; recovery of a kept reservation cannot be sent this way: shrink the owner program or replace the transport before recovering\n' "$1" "$bytes" "$remote_budget" ;;
+        *)
+            printf 'remote: the %s command is %d bytes with its terminating NUL, over the %d-byte ceiling of one remote argument; nothing was sent\n' "$1" "$bytes" "$remote_budget" ;;
+    esac >&2
+    return 1
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
@@ -462,6 +548,12 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         if (( has_conformance )); then bash "$root/hack/conformance-selection" "$root/test/conformance/classification.tsv" "${@:2}"; fi
     fi
     shift || :
+    # Refuse locally, before any host is resolved, a command too long for one remote argument. The program and caller
+    # are captured once here; below, only the commit field can change, and only to the shorter "dirty", so the command
+    # sent is never longer than the one checked here.
+    remote_program
+    remote_command "$op" "$scope_limit" "$commit" "$@"
+    within_budget "$op" "$cmd" || exit 2
     host=${VENUE_HOST:-}
     [[ -n $host ]] || usage_fail 'set VENUE_HOST to the approved SSH destination'
     [[ $host =~ ^[a-zA-Z0-9_:][a-zA-Z0-9_.:@%-]*$ ]] || usage_fail 'invalid SSH destination'
@@ -469,15 +561,6 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     expanded=$(ssh -G "${sshopts[@]}" "$host" | awk '$1 == "hostname" {print $2}')
     [[ -n $expanded ]] || usage_fail 'could not resolve SSH configuration'
     reject_local "${host##*@}" "$expanded"
-    gover=go1.27.4
-    # Send only the functions and validated arguments; stdin remains the tree archive.
-    program=$(declare -f venue_refuse venue_home venue_file_kind venue_state_clear venue_ports_clear venue_attest venue_require fail usage_fail conformance_failure fetch tool_version_ok install_tools negative_control restore_attestation venue_owner venue_scope_state venue_recover_scopes prune_runs cleanup_neg_control remote_main)
-    owner_source=$(<"$root/hack/conformance-owner.py")
-    transport_source=$(<"$root/hack/conformance-transport.py")
-    printf -v owner_assignment 'owner_source=%q\ntransport_source=%q' "$owner_source" "$transport_source"
-    program=$'set -euo pipefail\n'"$owner_assignment"$'\n'"$program"$'\nremote_main "$@"'
-    # A single-line encoding survives SSH command relays that split multiline arguments.
-    encoded=$(printf '%s' "$program" | base64 | tr -d '\n')
     if [[ $commit != dirty ]]; then
         attr_rc=0
         python3 -I "$root/hack/conformance-transport.py" check-archive "$root" "$commit" || attr_rc=$?
@@ -511,17 +594,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
             printf 'remote: archive=working-tree commit=%s\n' "$commit" >&2
         fi
     fi
-    cmd="env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS=\"\${GITHUB_ACTIONS:-}\" /bin/bash -c \"\$(printf %s $encoded | base64 -d)\" remote"
-    for arg in "$op" "$(hostname -s)" "$gover" v24.11.1 "$scope_limit" "$commit" "$@"; do
-        [[ $arg =~ ^[a-zA-Z0-9_=.:/-]+$ ]] || usage_fail 'invalid remote argument'
-        cmd+=" $arg"
-    done
-    case $op in
-        negative-control) cmd="timeout --kill-after=30s 10m $cmd" ;;
-        run|check-cancellation) cmd="timeout --signal=KILL $((scope_limit + 45))s $cmd" ;;
-        check-owner-deadline) cmd="timeout --signal=KILL 10s $cmd" ;;
-        provision|deprovision) cmd="timeout --signal=KILL 600s $cmd" ;;
-    esac
+    remote_command "$op" "$scope_limit" "$commit" "$@"
     # cmd contains the encoded script and only validated positional arguments.
     rc=0
     if [[ $op == negative-control ]]; then

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -36,6 +37,15 @@ const (
 	containmentWaitInterval    = 5 * time.Millisecond
 	containmentSnapshotRetries = 5
 )
+
+// ErrContainmentReservedWait identifies an End that ran while the waiter of a reserved child had not returned: End
+// neither adopted nor reaped that child, ran no wait-any, and the report is not proven. The child and its disposal
+// stay with its own waiter.
+var ErrContainmentReservedWait = errors.New("containment ended while a reserved child's own wait was outstanding")
+
+// ErrContainmentReserved identifies a Track of a child that is reserved for its own waiter: tracking it would give the
+// containment's End a second wait on that child.
+var ErrContainmentReserved = errors.New("child is reserved for its own waiter")
 
 // TokenReader reads a nonempty start token for an already-owned, unreaped child.
 type TokenReader func(ctx context.Context, pid int) (string, error)
@@ -55,6 +65,8 @@ type Containment struct {
 	report     ContainmentReport
 	endErr     error
 	platform   containmentPlatform
+	// reserved are the children reserveStart started whose own waiter has not returned yet.
+	reserved map[int]struct{}
 }
 
 // ChildEnd distinguishes ended by verified signal, already exited and reaped, reported absent, changed token, refused
@@ -147,6 +159,9 @@ func (c *Containment) Track(ctx context.Context, pid int) error {
 	if _, dup := c.trackedSet[pid]; dup {
 		return fmt.Errorf("child pid %d is already tracked", pid)
 	}
+	if _, reserved := c.reserved[pid]; reserved {
+		return fmt.Errorf("%w: refuse to track child %d", ErrContainmentReserved, pid)
+	}
 	pids, err := stableDirectChildPIDs(ctx)
 	if err != nil {
 		return fmt.Errorf("verify direct child %d: %w", pid, err)
@@ -215,7 +230,19 @@ func (c *Containment) endLocked(ctx context.Context) (ContainmentReport, error) 
 		outcomes = append(outcomes, outcome)
 	}
 
-	survivors, proven, finErr := finishContainment(ctx, c.platform, c.read, c.trackedSet, reapedSet, sparedSet)
+	skipSet := c.trackedSet
+	if len(c.reserved) > 0 {
+		// A reserved child belongs to its own waiter: the adopted-child scan skips it as it skips a tracked child, and
+		// it holds the wait-any back as an unreaped tracked child does, so the report cannot be proven.
+		skipSet = maps.Clone(c.trackedSet)
+		pids := slices.Sorted(maps.Keys(c.reserved))
+		for _, pid := range pids {
+			skipSet[pid] = struct{}{}
+			sparedSet[pid] = struct{}{}
+		}
+		errs = append(errs, fmt.Errorf("%w: children %v", ErrContainmentReservedWait, pids))
+	}
+	survivors, proven, finErr := finishContainment(ctx, c.platform, c.read, skipSet, reapedSet, sparedSet)
 	if finErr != nil {
 		errs = append(errs, finErr)
 	}
