@@ -44,6 +44,9 @@ const (
 	installVersionBound   = 5 * time.Second
 )
 
+// errInstallLockBusy identifies contention at the install lock's acquisition deadline.
+var errInstallLockBusy = errors.New("install lock busy")
+
 type migrateInstallBackup struct {
 	Path string `json:"path"`
 	Dev  uint64 `json:"dev"`
