@@ -93,6 +93,7 @@ override fmt_environment := GOFLAGS=-mod=readonly GOWORK=off
 # modernize's -tags flag is a no-op; GOFLAGS passes tags to go list.
 override fmt_process_flags := GOFLAGS='-mod=readonly -tags=process'
 override fmt_rehearsal_flags := GOFLAGS='-mod=readonly -tags=process,rehearsal'
+override fmt_containment_flags := GOFLAGS='-mod=readonly -tags=process,containment'
 # modernize fails when its patterns match no package, which is what a directory whose
 # files all carry the process tag gives without the tag. A go list failure is not a skip.
 override no_untagged_packages = { untagged=$$(go list -- $(fmt_packages) 2>/dev/null) && [ -z "$$untagged" ]; }
@@ -105,6 +106,7 @@ fmt:
 	{ $(no_untagged_packages) || modernize -fix -test -- $(fmt_packages); } && \
 	$(fmt_process_flags) modernize -fix -test -- $(fmt_packages) && \
 	$(fmt_rehearsal_flags) modernize -fix -test -- $(fmt_packages) && \
+	$(fmt_containment_flags) modernize -fix -test -- $(fmt_packages) && \
 	goimports-rereviser $(imports_flags) -- $(fmt_paths)
 
 # Analyze the requested target, but build the pure-Go envdoc tool for the host.
@@ -121,6 +123,7 @@ fmt-check:
 	$(no_untagged_packages) || check modernize -fix -diff -test -- $(fmt_packages); \
 	check env $(fmt_process_flags) modernize -fix -diff -test -- $(fmt_packages); \
 	check env $(fmt_rehearsal_flags) modernize -fix -diff -test -- $(fmt_packages); \
+	check env $(fmt_containment_flags) modernize -fix -diff -test -- $(fmt_packages); \
 	check goimports-rereviser $(imports_flags) -list-diff -- $(fmt_paths); \
 	host_os=$$(go env GOHOSTOS) && host_arch=$$(go env GOHOSTARCH) || exit 1; \
 	check env GOOS="$$host_os" GOARCH="$$host_arch" GOAMD64=v1 GOARM64=v8.0 CGO_ENABLED=0 \
@@ -136,6 +139,7 @@ lint:
 	golangci-lint run
 	golangci-lint run --build-tags process
 	golangci-lint run --build-tags process,rehearsal
+	golangci-lint run --build-tags process,containment
 
 check-test-venue:
 	@$(require_test_venue)
@@ -165,6 +169,13 @@ test-race-json:
 
 test-process-race-json:
 	@$(call run_native_process_tests,-race -json -timeout=18m)
+
+# Runs one test that starts real processes in a real containment (build tag containment) as its own go test
+# process, inside the run boundary it was started in; hack/containment-leaves lists the leaves.
+.PHONY: test-containment-leaf
+
+test-containment-leaf:
+	@$(require_test_venue) && ./hack/containment-leaves leaf $(call shell_quote,$(LEAF))
 
 .PHONY: json-goldens toolschema-goldens toolschema-supplement fuzz-settings
 

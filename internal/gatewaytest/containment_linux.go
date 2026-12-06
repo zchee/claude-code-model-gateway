@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"runtime"
 	"slices"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -64,6 +65,37 @@ func setupContainment(ctx context.Context) (containmentPlatform, error) {
 		return containmentPlatform{}, errors.Join(fmt.Errorf("preflight direct child enumeration: %w", err), setAndVerifySubreaper(saved))
 	}
 	return containmentPlatform{savedSubreaper: saved}, nil
+}
+
+// reserveStart runs start, which starts one direct child and returns its process number, while it holds the
+// containment, and reserves that child for the waiter its caller runs: until release is called, End neither adopts nor
+// reaps the child and runs no wait-any, so the child's status reaches that waiter alone. The caller calls release once
+// its own Wait returned, on every path; later calls do nothing. Nothing is started once the containment ended.
+func (c *Containment) reserveStart(start func() (int, error)) (release func(), err error) {
+	if c == nil {
+		return nil, errors.New("containment is nil")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended {
+		return nil, errors.New("containment has already ended")
+	}
+	pid, err := start()
+	if err != nil {
+		return nil, err
+	}
+	if c.reserved == nil {
+		c.reserved = make(map[int]struct{})
+	}
+	c.reserved[pid] = struct{}{}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			delete(c.reserved, pid)
+		})
+	}, nil
 }
 
 func requireWaitableSIGCHLD() error {

@@ -109,6 +109,8 @@ const (
 	RealInvokeManifestNew
 	RealInvokeCompatProbe
 	RealInvokeGoDoctor
+	// RealInvokeGoVersion is the pinned Go CLI's version command, a probe that writes nothing.
+	RealInvokeGoVersion
 )
 
 // RealRequest describes one real-executable fixture invocation against an independently pinned sandbox.
@@ -369,7 +371,7 @@ func (a RealAdapter) validateTimeout(req RealRequest) error {
 		limit = ManifestHookTimeout
 	case RealInvokeSettingsExec, RealInvokeSettingsShell:
 		limit = SettingsHookTimeout
-	case RealInvokeCompatProbe, RealInvokeGoDoctor:
+	case RealInvokeCompatProbe, RealInvokeGoDoctor, RealInvokeGoVersion:
 		limit = ShortRealFixtureTimeout
 	case RealInvokeNodeLifecycle, RealInvokeGoSetup, RealInvokeGoMigrate:
 		limit = LifecycleRealFixtureTimeout
@@ -417,7 +419,7 @@ func (a RealAdapter) validateExecutableAndVector(req RealRequest) (exeRole RealR
 	switch req.Kind {
 	case RealInvokeNodeLifecycle:
 		exeRole = RealRoleNode
-	case RealInvokeGoSetup, RealInvokeGoMigrate, RealInvokeGoDoctor:
+	case RealInvokeGoSetup, RealInvokeGoMigrate, RealInvokeGoDoctor, RealInvokeGoVersion:
 		exeRole = RealRoleGoCLI
 	case RealInvokeSettingsExec:
 		exeRole = RealRoleStableGo
@@ -465,6 +467,10 @@ func (a RealAdapter) validateExecutableAndVector(req RealRequest) (exeRole RealR
 	case RealInvokeGoDoctor:
 		if !slices.Equal(args, []string{"doctor"}) {
 			return "", nil, fmt.Errorf("%w: unallowlisted Go doctor vector", ErrRealAdapterVector)
+		}
+	case RealInvokeGoVersion:
+		if !slices.Equal(args, []string{"version"}) {
+			return "", nil, fmt.Errorf("%w: unallowlisted Go version vector", ErrRealAdapterVector)
 		}
 	case RealInvokeSettingsExec:
 		if !slices.Equal(args, []string{"readiness-gate"}) {
