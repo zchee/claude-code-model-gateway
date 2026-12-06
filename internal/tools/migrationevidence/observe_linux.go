@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -95,22 +96,25 @@ func parseObserveConfig(args []string) (observeConfig, error) {
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		return observeConfig{}, errors.New("invalid observe arguments")
 	}
-	if !cleanAbsolute(cfg.obsDir) || !cleanAbsolute(cfg.evidenceDir) || !cleanAbsolute(cfg.stageDir) ||
-		!cleanAbsolute(cfg.uploadDir) || !cleanAbsolute(cfg.goBin) || !cleanAbsolute(cfg.nodeBin) {
-		return observeConfig{}, errors.New("observe directory or tool path is not clean and absolute")
+	// One path policy, launchPath, for every explicit path, applied before any filesystem work or collection.
+	for _, p := range []string{cfg.obsDir, cfg.evidenceDir, cfg.stageDir, cfg.uploadDir, cfg.goBin, cfg.nodeBin} {
+		if !launchPath(p) {
+			return observeConfig{}, newObserveRefusal("launch", errors.New("observe directory or tool path is not clean and absolute, or holds a space or control byte"))
+		}
 	}
 	if !isGitID(cfg.revision) {
 		return observeConfig{}, errors.New("observe revision is not a full lowercase commit ID")
 	}
-	cfg.unit = strings.TrimSuffix(cfg.unit, ".service")
-	if cfg.unit == "" || strings.ContainsAny(cfg.unit, "/\x00") {
-		return observeConfig{}, errors.New("invalid unit name")
+	if uid64 > uint64(^uint32(0)) || gid64 > uint64(^uint32(0)) {
+		return observeConfig{}, newObserveRefusal("launch", errors.New("service uid or gid out of range"))
 	}
-	if uid64 == 0 || uid64 > uint64(^uint32(0)) || gid64 > uint64(^uint32(0)) || cfg.serviceUser == "" {
-		return observeConfig{}, errors.New("invalid service identity")
+	id, err := launchSyntax(cfg.unit, cfg.serviceUser, uint32(uid64), uint32(gid64))
+	if err != nil {
+		return observeConfig{}, err
 	}
-	cfg.serviceUID = uint32(uid64)
-	cfg.serviceGID = uint32(gid64)
+	cfg.unit = strings.TrimSuffix(id.Unit, ".service")
+	cfg.serviceUID = id.UID
+	cfg.serviceGID = id.GID
 	return cfg, nil
 }
 
@@ -118,15 +122,22 @@ func runObserve(args []string, stderr io.Writer) int {
 	return runObserveOutput(args, os.Stdout, stderr)
 }
 
-// runObserveOutput runs the observe command with stdout and stderr as its only public output.
+// runObserveOutput runs the observe command with stdout and stderr as its only public output. A refusal writes
+// exactly its fixed class line to stderr and nothing else: an invalid request is a launch refusal with the syntax
+// status, and every later refusal has the refused status.
 func runObserveOutput(args []string, stdout, stderr io.Writer) int {
 	cfg, err := parseObserveConfig(args)
 	if err != nil {
-		refuse(stderr, "%v", err)
+		_, _ = io.WriteString(stderr, observeRefusalLine("launch"))
 		return statusSyntax
 	}
 	if err := executeObserve(context.Background(), cfg, stdout, stderr); err != nil {
-		refuse(stderr, "%v", err)
+		// Every refusal executeObserve returns carries its class; an unclassified failure there is host file work.
+		class, ok := observeRefusalOf(err)
+		if !ok {
+			class = "path"
+		}
+		_, _ = io.WriteString(stderr, observeRefusalLine(class))
 		return statusRefused
 	}
 	return 0
@@ -167,11 +178,14 @@ type fenceRequest struct {
 	UpstreamRequests uint64            `json:"upstreamRequests"`
 	HealthPort       uint16            `json:"healthPort"`
 	Hooks            []fenceHookMeta   `json:"hooks"`
+	// Epoch is the raw epoch member: present (null included) or absent. A slot frame must carry a number; a step frame
+	// must not carry the member at all.
+	Epoch jsontext.Value `json:"epoch,omitzero"`
 }
 
 type fenceResponse struct {
 	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	Error string `json:"error,omitzero"`
 }
 
 type activeSlotState struct {
@@ -236,41 +250,143 @@ type hostObserver struct {
 	detachedProc privateProc
 	detachedTick uint64
 	testProc     privateProc
-	observerErr  error
+	// errMu guards observerErr, the first refusal. It is a lock of its own, never held across other work, so a
+	// refusal is recorded at once even while a frame holds mu.
+	errMu       sync.Mutex
+	observerErr error
+	// ledger is the strict fence state machine every admitted frame passes before it changes anything.
+	ledger *fenceLedger
+	// bindMu guards the binding: cgroupRel is written under it once, before bound is closed, and read by peers only
+	// after their wait on it. bound is closed once the unit's cgroup is published or the binding is fenced; bindFailed
+	// is the fence: once set, no cgroup is published, while one published before it is kept. A peer waits for the
+	// binding before its admission. bindMu is never held across other work, so the socket's seal fences the binding at
+	// once even while a frame holds mu.
+	bindMu     sync.Mutex
+	bound      chan struct{}
+	bindFailed bool
+	// staged holds the private stream lines of the frame being applied; they are written only once the whole frame was
+	// admitted, and dropped when it is refused.
+	staged []stagedLine
+	// streamFault is set when writing a frame's lines failed: the whole observation is refused from then on, and no
+	// later frame is applied.
+	streamFault error
+	// commitLive, set under mu before the socket serves, is the socket server's final commit decision for a frame,
+	// serialized with its stop; without a served socket the frame's context alone decides.
+	commitLive func(context.Context) bool
+}
+
+// stagedLine is one private stream line waiting for its frame's admission.
+type stagedLine struct {
+	w    io.Writer
+	line []byte
+}
+
+// emitLocked stages v as one line of the private stream w.
+func (o *hostObserver) emitLocked(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	o.staged = append(o.staged, stagedLine{w: w, line: append(b, '\n')})
+	return nil
+}
+
+// flushStagedLocked writes the staged lines in order, each in full, and returns cutBack, which cuts every stream it
+// wrote to back to its length before the frame; the caller keeps it until its commit decision and calls it when the
+// frame does not commit. When a write fails or is short, the streams are cut back at once and the whole observation is
+// refused from then on (streamFault): no later frame is applied, and the gate refuses the observation even when the cut
+// back failed too. A cut back that fails, or a written stream that cannot be cut back, also refuses the whole
+// observation.
+func (o *hostObserver) flushStagedLocked() (cutBack func() error, err error) {
+	staged := o.staged
+	o.staged = nil
+	type mark struct {
+		f   *os.File
+		off int64
+	}
+	var marks []mark
+	// uncut is set once a line went to a stream that is not a file, which cannot be cut back.
+	uncut := false
+	cut := func() error {
+		var err error
+		if uncut {
+			err = errors.New("a private stream that is not a file cannot be cut back")
+		}
+		for _, m := range slices.Backward(marks) {
+			if terr := m.f.Truncate(m.off); terr != nil {
+				err = errors.Join(err, fmt.Errorf("cut a private stream back: %w", terr))
+			} else if _, serr := m.f.Seek(m.off, io.SeekStart); serr != nil {
+				err = errors.Join(err, fmt.Errorf("cut a private stream back: %w", serr))
+			}
+		}
+		return err
+	}
+	fail := func(err error) (func() error, error) {
+		if cerr := cut(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		o.streamFault = newObserveRefusal("path", fmt.Errorf("write a private stream: %w", err))
+		return nil, o.streamFault
+	}
+	for _, s := range staged {
+		f, ok := s.w.(*os.File)
+		if ok && !slices.ContainsFunc(marks, func(m mark) bool { return m.f == f }) {
+			off, err := f.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return fail(err)
+			}
+			marks = append(marks, mark{f: f, off: off})
+		}
+		uncut = uncut || !ok
+		n, err := s.w.Write(s.line)
+		if err == nil && n != len(s.line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
+	return func() error {
+		if err := cut(); err != nil {
+			o.streamFault = newObserveRefusal("path", fmt.Errorf("cut back the private streams of a frame that did not commit: %w", err))
+			return o.streamFault
+		}
+		return nil
+	}, nil
 }
 
 func executeObserve(ctx context.Context, cfg observeConfig, stdout, stderr io.Writer) error {
 	obsFD, err := openDirectory(cfg.obsDir)
 	if err != nil {
-		return fmt.Errorf("open observation directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("open observation directory: %w", err))
 	}
 	defer func() { _ = unix.Close(obsFD) }()
 	if err := ensureOwnedDirMode(obsFD, 0o700); err != nil {
-		return fmt.Errorf("prepare observation directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("prepare observation directory: %w", err))
 	}
 
 	objectsFD, err := openat(obsFD, privateObjectsDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("open objects directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("open objects directory: %w", err))
 	}
 	defer func() { _ = unix.Close(objectsFD) }()
 	if err := ensureOwnedDirMode(objectsFD, 0o700); err != nil {
-		return fmt.Errorf("prepare objects directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("prepare objects directory: %w", err))
 	}
 
 	stageFD, err := openDirectory(cfg.stageDir)
 	if err != nil {
-		return fmt.Errorf("open stage directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("open stage directory: %w", err))
 	}
 	defer func() { _ = unix.Close(stageFD) }()
 	var stageSt unix.Stat_t
 	if err := unix.Fstat(stageFD, &stageSt); err != nil {
-		return fmt.Errorf("stat stage directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("stat stage directory: %w", err))
 	}
 
 	evidenceFD, err := openDirectory(cfg.evidenceDir)
 	if err != nil {
-		return fmt.Errorf("open evidence directory: %w", err)
+		return newObserveRefusal("path", fmt.Errorf("open evidence directory: %w", err))
 	}
 	defer func() { _ = unix.Close(evidenceFD) }()
 
@@ -318,6 +434,11 @@ func executeObserve(ctx context.Context, cfg observeConfig, stdout, stderr io.Wr
 		UID:          cfg.serviceUID,
 	}
 
+	// The account is resolved before anything is launched: its UID and primary GID must be the given ones.
+	if _, err := validateLaunchIdentity(lookupServiceAccount, cfg.unit, cfg.serviceUser, cfg.serviceUID, cfg.serviceGID); err != nil {
+		return err
+	}
+
 	obs := newHostObserver(cfg, orig, unitService, obsFD, objectsFD, stageFD, evidenceFD)
 	if err := obs.openStreams(); err != nil {
 		obs.closeStreams()
@@ -327,32 +448,36 @@ func executeObserve(ctx context.Context, cfg observeConfig, stdout, stderr io.Wr
 
 	sockPath := filepath.Join(cfg.stageDir, "observer.sock")
 	_ = os.Remove(sockPath)
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "unix", sockPath)
+	ul, err := listenObserverSocket(ctx, sockPath, cfg.serviceUID, cfg.serviceGID)
 	if err != nil {
-		return fmt.Errorf("listen on observer socket: %w", err)
+		return err
 	}
+	// The listener has one closer: the deliberate close after the run, the server's stop and this cleanup share it.
+	ln := newOnceCloseListener(ul)
 	defer func() {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
 	}()
-	if err := os.Chmod(sockPath, 0o666); err != nil {
-		return fmt.Errorf("chmod observer socket: %w", err)
-	}
 
 	runCtx, cancel := context.WithTimeout(ctx, observeTimeout)
 	defer cancel()
 
+	// serveCtx is the socket's own context: once the confined unit has ended, the endpoints still open are closed as a
+	// deliberate stop, not a refusal, instead of waiting for their peers or the run's deadline.
+	serveCtx, stopServing := context.WithCancel(runCtx)
+	defer stopServing()
 	var connWG sync.WaitGroup
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
-		obs.serveSocket(runCtx, ln, &connWG)
+		obs.serveSocket(serveCtx, ln, &connWG)
 	}()
 
 	projBegin := obs.nextTick()
 	rawDigest, filteredDigest, filteredBytes, filteredRows, runErr := obs.runConfinedUnit(runCtx, sockPath, stdout, stderr)
 	_ = ln.Close()
 	<-acceptDone
+	stopServing()
 	connWG.Wait()
 	projEnd := obs.nextTick()
 
@@ -389,9 +514,27 @@ func executeObserve(ctx context.Context, cfg observeConfig, stdout, stderr io.Wr
 	return obs.invokeVerify(ctx, filteredDigest, stdout, stderr)
 }
 
+// lookupServiceAccount resolves name through the system account database to its UID and primary GID.
+func lookupServiceAccount(name string) (uid, gid uint32, err error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return 0, 0, err
+	}
+	uid64, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, 0, err
+	}
+	gid64, err := strconv.ParseUint(u.Gid, 10, 32)
+	if err != nil {
+		return 0, 0, err
+	}
+	return uint32(uid64), uint32(gid64), nil
+}
+
 // observePostJoinGate is the decision executeObserve takes after the accept loop and every connection worker are
 // joined and before anything is published or verified: runErr is the confined unit's result. A non-nil result
-// ends the observation there.
+// ends the observation there. The run's result comes first, then the observer's first refusal, then a unit that never
+// sent a frame and a fence ledger left open.
 func observePostJoinGate(obs *hostObserver, runErr error) error {
 	if runErr != nil {
 		return runErr
@@ -400,7 +543,12 @@ func observePostJoinGate(obs *hostObserver, runErr error) error {
 		return obs.observerErr
 	}
 	if !obs.unitCaptured {
-		return errors.New("unit never connected to observer socket")
+		return newObserveRefusal("fence", errors.New("unit never connected to observer socket"))
+	}
+	if obs.ledger != nil {
+		if _, err := obs.ledger.finish(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -423,6 +571,82 @@ func newHostObserver(cfg observeConfig, orig privateOriginal, unitService string
 		activeSteps:  make(map[slotMapKey]*activeStepState),
 		objects:      make(map[string]objectMeta),
 		interfaces:   []string{},
+		ledger:       newFenceLedger(),
+		bound:        make(chan struct{}),
+	}
+}
+
+// publishCgroup binds the unit to the cgroup path systemd reported for it and lets the waiting peers be admitted
+// against it, unless ctx ended (the startup deadline, the run's cancellation, or the abandoned drain) or the binding
+// was already fenced. The socket's seal fences the binding under the same lock, before the seal releases any waiting
+// peer, so a cgroup is never published after the socket sealed or stopped.
+func (o *hostObserver) publishCgroup(ctx context.Context, cgroup string) error {
+	o.bindMu.Lock()
+	defer o.bindMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return newObserveRefusal("unit", fmt.Errorf("the startup ended before the binding: %w", err))
+	}
+	if o.bindFailed {
+		return newObserveRefusal("unit", errors.New("the socket stopped admitting before the binding"))
+	}
+	o.cgroupRel = cgroup
+	o.closeBoundLocked()
+	return nil
+}
+
+// failBinding fences the binding: every later publication fails, whether or not a cgroup was published before, and
+// the peers waiting for a binding that will not come are released; a published binding is kept. It takes only bindMu,
+// so it never waits for a frame.
+func (o *hostObserver) failBinding() {
+	o.bindMu.Lock()
+	defer o.bindMu.Unlock()
+	o.bindFailed = true
+	o.closeBoundLocked()
+}
+
+func (o *hostObserver) closeBoundLocked() {
+	if o.bound == nil {
+		o.bound = make(chan struct{})
+	}
+	select {
+	case <-o.bound:
+	default:
+		close(o.bound)
+	}
+}
+
+// waitBinding returns the unit's published cgroup path, waiting for it until the binding fails, ctx is canceled or
+// released is closed; it then reports false.
+func (o *hostObserver) waitBinding(ctx context.Context, released <-chan struct{}) (string, bool) {
+	for {
+		// A release or a cancellation wins over a binding that is already there.
+		select {
+		case <-released:
+			return "", false
+		case <-ctx.Done():
+			return "", false
+		default:
+		}
+		o.bindMu.Lock()
+		cgroup, failed := o.cgroupRel, o.bindFailed
+		if o.bound == nil {
+			o.bound = make(chan struct{})
+		}
+		bound := o.bound
+		o.bindMu.Unlock()
+		switch {
+		case cgroup != "":
+			return cgroup, true
+		case failed:
+			return "", false
+		}
+		select {
+		case <-bound:
+		case <-ctx.Done():
+			return "", false
+		case <-released:
+			return "", false
+		}
 	}
 }
 
@@ -538,223 +762,243 @@ func (o *hostObserver) nextTickLocked() uint64 {
 }
 
 func (o *hostObserver) runConfinedUnit(ctx context.Context, sockPath string, pubOut, pubErr io.Writer) (rawDigest, filteredDigest string, filteredBytes []byte, filteredRows uint64, err error) {
-	workspace := os.Getenv("GITHUB_WORKSPACE")
-	if !cleanAbsolute(workspace) {
-		return "", "", nil, 0, errors.New("GITHUB_WORKSPACE is not set")
-	}
-
-	unitArgs := []string{
-		"--unit=" + o.cfg.unit,
-		"--wait",
-		"--pipe",
-		"--collect",
-		"--property=User=" + o.cfg.serviceUser,
-		"--property=NoNewPrivileges=yes",
-		"--property=PrivateNetwork=yes",
-		"--property=KillMode=control-group",
-		"--property=UMask=0077",
-		"--property=ProtectSystem=strict",
-		"--property=ReadWritePaths=" + o.cfg.stageDir + " " + o.cfg.evidenceDir,
-		"--property=InaccessiblePaths=" + o.cfg.obsDir + " " + o.cfg.uploadDir,
-		"--property=RuntimeMaxSec=2700",
-		"--working-directory=" + workspace,
-		"/usr/bin/env", "-i",
-		"HOME=" + filepath.Join(o.cfg.stageDir, "home"),
-		"XDG_CONFIG_HOME=" + filepath.Join(o.cfg.stageDir, "config"),
-		"XDG_CACHE_HOME=" + filepath.Join(o.cfg.stageDir, "cache"),
-		"TMPDIR=" + filepath.Join(o.cfg.stageDir, "tmp"),
-		"GOTOOLCHAIN=local",
-		"PATH=" + os.Getenv("PATH"),
-		"REHEARSAL_STAGE=" + o.cfg.stageDir,
-		"REHEARSAL_EVIDENCE=" + o.cfg.evidenceDir,
-		"REHEARSAL_UNIT=" + o.unitService,
-		"REHEARSAL_NODE=" + o.cfg.nodeBin,
-		"REHEARSAL_OBSERVER_SOCK=" + sockPath,
-		o.cfg.goBin, "tool", "test2json", "-p", rehearsalPackage,
-		filepath.Join(o.cfg.stageDir, "migrate.test"),
-		"-test.v=test2json", "-test.timeout=40m", "-test.run=^TestMigrationRehearsal$",
-	}
-
-	proc, err := observerLaunch(pubErr).start(ctx, launchCommand{Path: "systemd-run", Args: unitArgs})
+	// The test output and the client's standard error never reach the public writers.
+	_, _ = pubOut, pubErr
+	// Whatever ends the run, a peer still waiting for the unit's binding is released unread.
+	defer o.failBinding()
+	id, err := launchSyntax(o.cfg.unit, o.cfg.serviceUser, o.cfg.serviceUID, o.cfg.serviceGID)
 	if err != nil {
 		return "", "", nil, 0, err
 	}
-	stdout := proc.stdout()
-
-	rawHash := sha256.New()
-	filteredHash := sha256.New()
-	var filteredBuf bytes.Buffer
-	reader := bufio.NewReaderSize(io.TeeReader(stdout, rawHash), 64<<10)
-	var parseErr error
-	for {
-		line, rerr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if perr := processTest2JSONLine(line, &filteredBuf, filteredHash, &filteredRows, pubOut); perr != nil && parseErr == nil {
-				parseErr = perr
-			}
-		}
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			parseErr = rerr
-			break
-		}
+	// Explicit, commented exception: the workspace and the unit's PATH have no explicit launch input yet (another unit
+	// defines them), so these two, and only these two, are read from the environment the observer was started with.
+	// Every other input of the launch is explicit.
+	launch, err := buildLaunch(launchSpec{
+		Identity:    id,
+		StageDir:    o.cfg.stageDir,
+		EvidenceDir: o.cfg.evidenceDir,
+		ObsDir:      o.cfg.obsDir,
+		UploadDir:   o.cfg.uploadDir,
+		Workspace:   os.Getenv("GITHUB_WORKSPACE"),
+		GoBin:       o.cfg.goBin,
+		NodeBin:     o.cfg.nodeBin,
+		ServicePath: os.Getenv("PATH"),
+		Socket:      sockPath,
+	})
+	if err != nil {
+		return "", "", nil, 0, err
 	}
-
-	waitErr := proc.wait()
-	if waitErr != nil {
-		return "", "", nil, 0, fmt.Errorf("confined rehearsal unit failed: %w", waitErr)
+	run := observerLaunch(io.Discard)
+	var proj test2jsonProjection
+	var started, owned bool
+	// The drain binds the unit's cgroup before its first read and keeps no goroutine of its own; its results are read
+	// only after the supervisor returned, which joins it on every path. Its binding query runs under the drain's own
+	// context, which the supervisor ends as soon as a failure starts the teardown, so a query still in flight then
+	// cannot publish; its reads end when the supervisor closes the client's stdout or the client ends.
+	drain := func(dctx context.Context, r io.Reader) error {
+		started = true
+		if err := o.bindUnitCgroup(dctx, run, id); err != nil {
+			return err
+		}
+		owned = true
+		p, err := projectTest2JSON(r, observeStreamLimits)
+		if err != nil {
+			return err
+		}
+		proj = p
+		return nil
 	}
-	if parseErr != nil {
-		return "", "", nil, 0, fmt.Errorf("parse test2json stream: %w", parseErr)
+	if err := superviseDrain(ctx, run, id, launch, observeCleanupTimeout, drain); err != nil {
+		// A started client whose unit was never bound to its reported cgroup is not shown to be this run's own: the
+		// manager may have refused to create it. Its cleanup is unconfirmed, whatever the stop and queries answered.
+		if started && !owned {
+			err = newObserveRefusal("unit", errors.Join(err, teardownUnconfirmedError{}))
+		}
+		return "", "", nil, 0, err
 	}
-	return hex.EncodeToString(rawHash.Sum(nil)), hex.EncodeToString(filteredHash.Sum(nil)), filteredBuf.Bytes(), filteredRows, nil
+	return proj.Raw, proj.Filtered, proj.Bytes, proj.Rows, nil
 }
 
-// observerLaunch returns the launch runner runConfinedUnit starts the confined unit with; stderr is the public standard
-// error runConfinedUnit was given. Rows replace it for their own duration.
+// observeStreamLimits bound the confined unit's test2json stream: a record of at most 1 MiB, 256 MiB in all and at
+// most 1048576 projected rows.
+var observeStreamLimits = streamLimits{MaxRecord: 1 << 20, MaxTotal: 256 << 20, MaxRows: 1 << 20}
+
+// observeCleanupTimeout bounds the stop and the queries of one confined unit teardown.
+const observeCleanupTimeout = 2 * time.Minute
+
+// observeCgroupStartup bounds the one ControlGroup query that binds a started unit.
+const observeCgroupStartup = 10 * time.Second
+
+// bindUnitCgroup asks systemd once, within the startup bound, for the started unit's cgroup and publishes it. An
+// empty answer is not told apart from a unit that is not running, so it is refused like a failed query or a malformed
+// answer, as a unit refusal: the binding fails at once, which releases the peers waiting for it, and nothing is
+// published. The startup deadline, the run's cancellation and the socket's shutdown are rechecked before publication.
+func (o *hostObserver) bindUnitCgroup(ctx context.Context, run launchRunner, id launchIdentity) error {
+	sctx, cancel := context.WithTimeout(ctx, observeCgroupStartup)
+	defer cancel()
+	cgroup, err := unitControlGroup(sctx, run, id)
+	if err == nil {
+		err = o.publishCgroup(sctx, cgroup)
+	}
+	if err != nil {
+		o.failBinding()
+		return err
+	}
+	return nil
+}
+
+// observerLaunch returns the launch runner runConfinedUnit starts the confined unit with; stderr is the private sink
+// runConfinedUnit hands for the client's standard error. Rows replace it for their own duration.
 var observerLaunch = func(stderr io.Writer) launchRunner { return directLaunchRunner{stderr: stderr} }
 
-// directLaunchRunner starts the confined unit as runConfinedUnit always started it: cmd.Path looked up as given, the
-// observer's own environment, and the client's standard error sent to stderr.
+// directLaunchRunner runs a launchCommand with os/exec: its absolute program, never looked up, exactly its
+// environment, and its credential when it sets one. A child's standard error goes to stderr, or to the null device
+// when stderr is nil or io.Discard.
 type directLaunchRunner struct {
 	stderr io.Writer
 }
 
-func (r directLaunchRunner) start(ctx context.Context, c launchCommand) (launchProcess, error) {
+// command is the os/exec command of c under ctx.
+func (r directLaunchRunner) command(ctx context.Context, c launchCommand) (*exec.Cmd, error) {
+	if !cleanAbsolute(c.Path) {
+		return nil, errors.New("the program is not clean and absolute")
+	}
 	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
-	cmd.Stderr = r.stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("open systemd-run stdout pipe: %w", err)
+	// A nil environment would inherit the observer's own.
+	cmd.Env = c.Env
+	if cmd.Env == nil {
+		cmd.Env = []string{}
 	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start systemd-run: %w", err)
+	if r.stderr != nil && r.stderr != io.Discard {
+		cmd.Stderr = r.stderr
 	}
-	return directLaunchProcess{cmd: cmd, out: stdout}, nil
+	if c.SetCredential {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: launchCredential(c.UID, c.GID)}
+	}
+	return cmd, nil
 }
 
-func (directLaunchRunner) output(context.Context, launchCommand) ([]byte, error) {
-	return nil, errObserveNotImplemented
+// launchCredential is the credential uid and gid with no supplementary group; a process without the privilege to
+// set groups keeps its own, and can only run as itself.
+func launchCredential(uid, gid uint32) *syscall.Credential {
+	return &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}, NoSetGroups: os.Geteuid() != 0}
+}
+
+// start starts c. Its stdout is an os pipe of its own, so the client's wait never closes it under a drain that is still
+// reading; the supervisor is its one closer. The run's cancellation does not signal the client: only the supervisor's
+// teardown does.
+func (r directLaunchRunner) start(ctx context.Context, c launchCommand) (launchProcess, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd, err := r.command(context.WithoutCancel(ctx), c)
+	if err != nil {
+		return nil, err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("open the client's stdout pipe: %w", err)
+	}
+	cmd.Stdout = pw
+	err = cmd.Start()
+	_ = pw.Close()
+	if err != nil {
+		_ = pr.Close()
+		return nil, fmt.Errorf("start the client: %w", err)
+	}
+	return directLaunchProcess{cmd: cmd, out: pr}, nil
+}
+
+// output runs c to completion under ctx and returns at most 64 KiB of its standard output.
+func (r directLaunchRunner) output(ctx context.Context, c launchCommand) ([]byte, error) {
+	cmd, err := r.command(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &out, n: observeMaxToolOutput}
+	cmd.WaitDelay = time.Second
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// managerAttributed reports false: nothing this runner gets from systemd-run or systemctl shows that the manager
+// created the unit for this invocation. systemd-run's client may have been refused a unit that already exists, and a
+// unit of that name, its control group included, may then be another invocation's. So the observer never stops or
+// confirms a unit through this runner; on a failure it cleans up only its own client, and the unit runs until it ends
+// on its own (its runtime limit). Closing that gap needs an acknowledgment from the manager tied to this invocation's
+// creation of the unit, which this launch interface does not have.
+func (directLaunchRunner) managerAttributed(launchProcess, launchIdentity) bool { return false }
+
+// observeMaxToolOutput bounds the standard output of a systemctl query.
+const observeMaxToolOutput = 64 << 10
+
+// limitedWriter writes at most n bytes to w and fails once more is offered.
+type limitedWriter struct {
+	w io.Writer
+	n int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if len(p) > l.n {
+		return 0, errors.New("tool output over its limit")
+	}
+	l.n -= len(p)
+	return l.w.Write(p)
 }
 
 // directLaunchProcess is a client directLaunchRunner started.
 type directLaunchProcess struct {
 	cmd *exec.Cmd
-	out io.Reader
+	out *os.File
 }
 
 func (p directLaunchProcess) stdout() io.Reader { return p.out }
 
 func (p directLaunchProcess) wait() error { return p.cmd.Wait() }
 
-func (directLaunchProcess) kill() error { return errObserveNotImplemented }
+// kill signals the client's own process, and nothing else; its stdout is the supervisor's to close. A client whose
+// wait already returned is not signaled.
+func (p directLaunchProcess) kill() error {
+	err := p.cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
+}
 
+// processTest2JSONLine projects one LF-terminated test2json record as projectTest2JSON does. Its Output is never
+// written anywhere, stdout included.
 func processTest2JSONLine(line []byte, out *bytes.Buffer, h hash.Hash, rows *uint64, stdout io.Writer) error {
-	var ev struct {
-		Action  string  `json:"Action"`
-		Package string  `json:"Package"`
-		Test    *string `json:"Test"`
-		Output  string  `json:"Output"`
-	}
-	trimmed := bytes.TrimSuffix(line, []byte{'\n'})
-	if err := json.Unmarshal(trimmed, &ev); err != nil {
-		return err
-	}
-	if ev.Output != "" {
-		_, _ = io.WriteString(stdout, ev.Output)
-	}
-	switch ev.Action {
-	case "run", "pass", "fail", "skip":
-		row := struct {
-			Action  string  `json:"action"`
-			Package string  `json:"package"`
-			Test    *string `json:"test"`
-		}{
-			Action:  ev.Action,
-			Package: ev.Package,
-			Test:    ev.Test,
-		}
-		encoded, err := json.Marshal(&row)
-		if err != nil {
-			return err
-		}
-		encoded = append(encoded, '\n')
-		out.Write(encoded)
-		_, _ = h.Write(encoded)
-		*rows++
-	}
-	return nil
-}
-
-func (o *hostObserver) serveSocket(ctx context.Context, ln net.Listener, wg *sync.WaitGroup) {
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		wg.Go(func() {
-			defer func() { _ = conn.Close() }()
-			o.handleConnection(ctx, conn)
-		})
-	}
-}
-
-func (o *hostObserver) handleConnection(ctx context.Context, conn net.Conn) {
-	uconn, ok := conn.(*net.UnixConn)
+	_ = stdout
+	body, ok := bytes.CutSuffix(line, []byte{'\n'})
 	if !ok {
-		return
+		return errors.New("a test2json record without its LF")
 	}
-	rawConn, err := uconn.SyscallConn()
-	if err != nil {
-		o.recordErr(err)
-		return
-	}
-	var cred *unix.Ucred
-	var credErr error
-	if err := rawConn.Control(func(fd uintptr) {
-		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		o.recordErr(err)
-		return
-	}
-	if credErr != nil {
-		o.recordErr(credErr)
-		return
-	}
-	if cred.Uid != o.cfg.serviceUID || cred.Pid <= 0 {
-		o.recordErr(fmt.Errorf("unexpected peer credentials uid=%d pid=%d", cred.Uid, cred.Pid))
-		return
-	}
+	return projectTest2JSONRecord(body, out, h, rows)
+}
 
-	reader := bufio.NewReaderSize(io.LimitReader(conn, observeMaxFenceStream), 64<<10)
-	for {
-		line, rerr := readBoundedFenceLine(reader, observeMaxFenceLineBytes)
-		if len(line) > 0 {
-			resp := o.handleFenceLine(ctx, cred.Pid, line)
-			encoded, _ := json.Marshal(&resp)
-			encoded = append(encoded, '\n')
-			if _, werr := conn.Write(encoded); werr != nil {
-				o.recordErr(werr)
-				return
-			}
-			if !resp.OK {
-				o.recordErr(errors.New(resp.Error))
-				return
-			}
-		}
-		if errors.Is(rerr, io.EOF) {
-			return
-		}
-		if rerr != nil {
-			resp := fenceResponse{OK: false, Error: rerr.Error()}
-			encoded, _ := json.Marshal(&resp)
-			_, _ = conn.Write(append(encoded, '\n'))
-			o.recordErr(rerr)
-			return
-		}
-	}
+// serveSocket is the observer's own accept loop on ln: every connection is admitted against the service UID, the
+// unit's bound cgroup and the admitted test image before it is read, and served by one worker of wg; the server's
+// cancellation owner is in wg too. It returns when ln fails or is closed, or ctx is canceled, and it starts no worker
+// after it returned. The server's seal, which comes before it returns, before any waiting peer is released and before
+// anything is closed, fences the binding, so no cgroup is published after it; an accept fault is recorded before that
+// seal. Every independent refusal is recorded as the observer's sticky error before its connection is closed; a close
+// by the server's own stop is not a refusal.
+func (o *hostObserver) serveSocket(ctx context.Context, ln net.Listener, wg *sync.WaitGroup) {
+	s := newObserverPeerServer(observerSocketLimits{
+		MaxPeers:    observeMaxHostPeers,
+		MaxLine:     observeMaxFenceLineBytes,
+		MaxStream:   observeMaxFenceStream,
+		IOTimeout:   observeFenceIOTimeout,
+		IdleTimeout: defaultObserverIdleTimeout,
+	}, o.cfg.serviceUID, o.orig.Test, o.waitBinding, o.handleFenceLine, o.recordErr, o.failBinding)
+	o.mu.Lock()
+	o.commitLive = s.commitLive
+	o.mu.Unlock()
+	s.acceptLoop(ctx, ln, wg)
 }
 
 func readBoundedFenceLine(r *bufio.Reader, limit int) ([]byte, error) {
@@ -778,28 +1022,127 @@ func readBoundedFenceLine(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
+// recordErr keeps err as the observer's sticky refusal unless one is already kept. It takes only errMu, so a refusal
+// is recorded at once, also while a frame of another peer holds mu.
 func (o *hostObserver) recordErr(err error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.errMu.Lock()
+	defer o.errMu.Unlock()
 	if o.observerErr == nil {
 		o.observerErr = err
 	}
 }
 
-func (o *hostObserver) handleFenceLine(ctx context.Context, peerPID int32, line []byte) fenceResponse {
-	var req fenceRequest
-	body := bytes.TrimSuffix(line, []byte{'\n'})
-	if err := json.Unmarshal(body, &req, json.RejectUnknownMembers(true)); err != nil {
-		return fenceResponse{OK: false, Error: fmt.Sprintf("invalid fence JSON: %v", err)}
+// handleFenceLine admits one frame of the admitted peer, whose identity at admission was pinned, and answers it. A
+// refusal is recorded as the observer's sticky error before its reply is returned. A frame whose context ended before
+// its commit decision (the server's stop, a refused stream's prefix bound or the frame's own interval) committed
+// nothing and is not recorded here; so does a frame whose context-taking producer work reported itself interrupted by
+// that end (errInterruptedByContext). Any other producer error is independent and recorded, even when the frame's
+// context ended later. The server decides, and writes no reply for such a frame: a stop or a prefix bound is no new
+// refusal, and an expired frame interval is a transport refusal it records itself.
+func (o *hostObserver) handleFenceLine(ctx context.Context, peer observerPeer, pinned procIdentity, line []byte) fenceResponse {
+	err := o.applyFenceLine(ctx, peer, pinned, line)
+	if errors.Is(err, errFrameCanceled) {
+		return fenceReply(newObserveRefusal("transport", err))
+	}
+	if err != nil {
+		err = asObserveRefusal("fence", err)
+		o.recordErr(err)
+	}
+	return fenceReply(err)
+}
+
+// errFrameCanceled is a frame whose context ended before it committed.
+var errFrameCanceled = errors.New("the frame's context ended before it committed")
+
+// errInterruptedByContext marks a failure of context-taking producer work that the end of its context caused, as the
+// work itself determined at the point of failure: the work was cut short, and its error is not an independent outcome.
+var errInterruptedByContext = errors.New("interrupted by the end of its context")
+
+// fenceProducerState is the part of the observer a frame's producer work changes: the tick counter, the frame's peer
+// and the slot and step maps.
+type fenceProducerState struct {
+	tickSeq      uint64
+	testProc     privateProc
+	slotEpochs   map[slotMapKey]uint64
+	activeSlots  map[slotMapKey]*activeSlotState
+	lastMainSlot map[cycleKey]*activeSlotState
+	activeSteps  map[slotMapKey]*activeStepState
+}
+
+// producerStateLocked returns a copy of the producer state; the maps are copied, their values are never changed in
+// place.
+func (o *hostObserver) producerStateLocked() fenceProducerState {
+	return fenceProducerState{
+		tickSeq:      o.tickSeq,
+		testProc:     o.testProc,
+		slotEpochs:   maps.Clone(o.slotEpochs),
+		activeSlots:  maps.Clone(o.activeSlots),
+		lastMainSlot: maps.Clone(o.lastMainSlot),
+		activeSteps:  maps.Clone(o.activeSteps),
+	}
+}
+
+// restoreProducerStateLocked puts back a state producerStateLocked returned.
+func (o *hostObserver) restoreProducerStateLocked(s fenceProducerState) {
+	o.tickSeq, o.testProc = s.tickSeq, s.testProc
+	o.slotEpochs, o.activeSlots, o.lastMainSlot, o.activeSteps = s.slotEpochs, s.activeSlots, s.lastMainSlot, s.activeSteps
+}
+
+// applyFenceLine decodes line strictly and, once it holds mu and only while the frame is live (commitLiveLocked),
+// checks the frame against the
+// fence ledger and its members against the producer's rules before it collects anything; then it rechecks the peer
+// against its pinned identity and runs the frame's producer work. That work runs on the observer's state under mu,
+// which nothing reads while it runs, and the state is put back as it was before the frame unless the frame commits.
+// The commit decision is made after the frame's private stream lines were all written, under the socket server's
+// registry lock (commitLiveLocked), the lock of its stop and of the frame interval's end: the frame commits only when
+// all of it succeeded, the server has not stopped and ctx is still live then, and only then are the first-frame capture
+// and the ledger's transition installed, once. When the stop or the end of ctx won, the lines just written are cut back
+// and the producer state is put back. A refused or canceled frame consumes no tick, epoch or sequence, closes no window and
+// leaves no line in a private stream. Content-addressed objects a refused frame stored stay in the object directory,
+// unreferenced, and count against its cap; the refusal is sticky, so the observation is never published. A failed
+// stream write, or a cut back that failed, refuses the whole observation (flushStagedLocked). A frame that won the
+// decision stays committed: if its interval then runs out before the handler returned, it gets no reply and the
+// server records a transport refusal, so that observation is refused, without a second rollback.
+func (o *hostObserver) applyFenceLine(ctx context.Context, peer observerPeer, pinned procIdentity, line []byte) error {
+	req, frame, err := decodeFenceFrame(line)
+	if err != nil {
+		return err
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-
-	if err := o.ensureUnitIdentityLocked(ctx, int(peerPID)); err != nil {
-		return fenceResponse{OK: false, Error: err.Error()}
+	// The dispatch is rechecked once the lock is held, with the same live predicate as the commit decision: a frame
+	// whose context ended, or whose server stopped, while it waited does no producer work, even before the stop's
+	// cancellation reaches ctx.
+	if !o.commitLiveLocked(ctx) {
+		return errFrameCanceled
+	}
+	if o.streamFault != nil {
+		return o.streamFault
+	}
+	if o.ledger == nil {
+		o.ledger = newFenceLedger()
+	}
+	if err := o.ledger.validate(frame); err != nil {
+		return err
+	}
+	if err := o.validateFenceRequestLocked(req); err != nil {
+		return err
 	}
 
-	var err error
+	before := o.producerStateLocked()
+	committed := false
+	o.staged = nil
+	defer func() {
+		o.staged = nil
+		if !committed {
+			o.restoreProducerStateLocked(before)
+		}
+	}()
+	capture, err := o.recheckPeerLocked(ctx, peer, pinned)
+	if err != nil {
+		return err
+	}
+	o.testProc = privateProc{PID: uint64(peer.PID), Birth: peer.Birth, Exec: peer.Image}
 	switch req.Op {
 	case "slot_begin":
 		err = o.handleSlotBeginLocked(req)
@@ -810,98 +1153,219 @@ func (o *hostObserver) handleFenceLine(ctx context.Context, peerPID int32, line 
 	case "slot_end":
 		err = o.handleSlotEndLocked(req)
 	default:
-		err = fmt.Errorf("unknown fence op %q", req.Op)
+		err = fenceRefusal("an unknown fence operation")
 	}
 	if err != nil {
-		return fenceResponse{OK: false, Error: err.Error()}
+		return err
 	}
-	return fenceResponse{OK: true}
-}
-
-func (o *hostObserver) ensureUnitIdentityLocked(ctx context.Context, peerPID int) error {
-	cgPath, err := readProcCgroup(peerPID)
+	at := o.nextTickLocked()
+	// A frame canceled during its work writes nothing.
+	if ctx.Err() != nil {
+		return errFrameCanceled
+	}
+	cutBack, err := o.flushStagedLocked()
 	if err != nil {
-		return fmt.Errorf("read peer cgroup: %w", err)
+		return err
 	}
-	if !strings.HasSuffix(cgPath, "/"+o.unitService) {
-		return fmt.Errorf("peer pid %d cgroup %q outside unit %s", peerPID, cgPath, o.unitService)
+	// The commit decision, serialized with the socket's stop and the frame interval's end: a frame that lost it takes
+	// its lines back. No lock of the server is held across the writes or the cut back.
+	if !o.commitLiveLocked(ctx) {
+		if err := cutBack(); err != nil {
+			return err
+		}
+		return errFrameCanceled
 	}
-	birth, err := readProcBirthTicks(peerPID)
-	if err != nil {
-		return fmt.Errorf("read peer birth: %w", err)
+	committed = true
+	if capture != nil {
+		capture(o)
 	}
-	exeDigest, err := hashProcExe(peerPID)
-	if err != nil {
-		return fmt.Errorf("hash peer exe: %w", err)
+	if _, err := o.ledger.apply(frame, at); err != nil {
+		// The frame was validated under the same lock, so this does not happen; if it did, its lines are already
+		// written, and the whole observation is refused.
+		o.streamFault = asObserveRefusal("fence", err)
+		return o.streamFault
 	}
-	if exeDigest != o.orig.Test {
-		return fmt.Errorf("peer exe digest %s differs from migrate.test %s", exeDigest, o.orig.Test)
-	}
-	proc := privateProc{PID: uint64(peerPID), Birth: birth, Exec: exeDigest}
-	o.testProc = proc
-
-	if o.unitCaptured {
-		return nil
-	}
-
-	var cgSt unix.Stat_t
-	if err := unix.Stat(filepath.Join(observerCgroupRoot, strings.TrimPrefix(cgPath, "/")), &cgSt); err != nil {
-		return fmt.Errorf("stat unit cgroup: %w", err)
-	}
-	var nsSt unix.Stat_t
-	if err := unix.Stat(fmt.Sprintf("/proc/%d/ns/net", peerPID), &nsSt); err != nil {
-		return fmt.Errorf("stat unit netns: %w", err)
-	}
-	ifaces, err := inspectUnitInterfaces(ctx, peerPID)
-	if err != nil {
-		return fmt.Errorf("inspect unit interfaces: %w", err)
-	}
-
-	o.cgroupRel = cgPath
-	o.cgroupID = privateNodeID{Dev: uint64(cgSt.Dev), Ino: cgSt.Ino}
-	o.netnsID = privateNodeID{Dev: uint64(nsSt.Dev), Ino: nsSt.Ino}
-	o.interfaces = ifaces
-	o.initialTick = o.nextTickLocked()
-	o.detachedProc = proc
-	o.detachedTick = o.nextTickLocked()
-	o.unitCaptured = true
 	return nil
 }
 
-func (o *hostObserver) handleSlotBeginLocked(req fenceRequest) error {
+// commitLiveLocked is the final commit decision for a frame whose context is ctx.
+func (o *hostObserver) commitLiveLocked(ctx context.Context) bool {
+	if o.commitLive != nil {
+		return o.commitLive(ctx)
+	}
+	return ctx.Err() == nil
+}
+
+// validateFenceRequestLocked checks the members of a frame the ledger admitted against the producer's own rules and
+// open slots and steps, before anything is collected: nothing here reads the file system, a process or the network.
+func (o *hostObserver) validateFenceRequestLocked(req fenceRequest) error {
+	k := slotMapKey{req.Case, req.Branch, req.Slot}
+	switch req.Op {
+	case "slot_begin":
+		if _, _, _, err := o.slotBeginInput(req); err != nil {
+			return err
+		}
+		if _, exists := o.activeSlots[k]; exists {
+			return errors.New("slot already open")
+		}
+	case "step_begin":
+		slot, ok := o.activeSlots[k]
+		if !ok {
+			return errors.New("step_begin for closed slot")
+		}
+		if req.Seq == 0 || req.Step == "" {
+			return errors.New("step_begin requires positive seq and step")
+		}
+		if _, err := o.stepPaths(slot, req); err != nil {
+			return err
+		}
+	case "step_end":
+		if _, ok := o.activeSlots[k]; !ok {
+			return errors.New("step_end for closed slot")
+		}
+		if _, ok := o.activeSteps[k]; !ok {
+			return errors.New("step_end without matching step_begin")
+		}
+	case "slot_end":
+		if _, ok := o.activeSlots[k]; !ok {
+			return errors.New("slot_end for closed slot")
+		}
+	default:
+		return fenceRefusal("an unknown fence operation")
+	}
+	return nil
+}
+
+// decodeFenceFrame decodes one LF-terminated frame: one JSON object of the agreed members only, each at most once. A
+// slot frame must carry its explicit epoch and a step frame must carry none; nothing missing is inferred.
+func decodeFenceFrame(line []byte) (fenceRequest, fenceFrame, error) {
+	body, ok := bytes.CutSuffix(line, []byte{'\n'})
+	if !ok || bytes.IndexByte(body, '\n') >= 0 {
+		return fenceRequest{}, fenceFrame{}, fenceRefusal("a frame is not one LF-terminated line")
+	}
+	var req fenceRequest
+	if err := json.Unmarshal(body, &req, json.RejectUnknownMembers(true)); err != nil {
+		return fenceRequest{}, fenceFrame{}, newObserveRefusal("fence", fmt.Errorf("decode a fence frame: %w", err))
+	}
+	frame := fenceFrame{
+		Op: req.Op, Case: req.Case, Branch: req.Branch, Slot: req.Slot, Seq: req.Seq,
+		Step: req.Step, Operation: req.Operation, Cwd: req.Cwd, Exit: req.Exit, Signal: req.Signal,
+	}
+	switch req.Op {
+	case "slot_begin", "slot_end":
+		if req.Epoch.Kind() != '0' || json.Unmarshal(req.Epoch, &frame.Epoch) != nil {
+			return fenceRequest{}, fenceFrame{}, fenceRefusal("a slot frame without a numeric epoch")
+		}
+	default:
+		if len(req.Epoch) != 0 {
+			return fenceRequest{}, fenceFrame{}, fenceRefusal("a step frame that carries an epoch member")
+		}
+	}
+	for _, h := range req.Hooks {
+		frame.Hooks = append(frame.Hooks, reportedClaim(h.Dispatched, h.Exit, nil))
+	}
+	return req, frame, nil
+}
+
+// recheckPeerLocked rechecks the admitted peer against the identity pinned at its admission and, on the first frame
+// of the run, samples the unit's cgroup and interfaces. The capture is returned as a commit the caller installs once
+// the frame committed; the two ticks it takes are part of the producer state the caller puts back on a refusal. The
+// interface capture is the inherited producer path: it runs the namespace tools found through PATH and buffers their
+// whole output; it is not bounded or strict here.
+func (o *hostObserver) recheckPeerLocked(ctx context.Context, peer observerPeer, pinned procIdentity) (func(*hostObserver), error) {
+	now, err := sampleProcIdentity(observerProcOps, int(peer.PID))
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPinnedIdentity(pinned, now); err != nil {
+		return nil, err
+	}
+	if o.unitCaptured {
+		return nil, nil
+	}
+	var cgSt unix.Stat_t
+	if err := unix.Stat(filepath.Join(observerCgroupRoot, strings.TrimPrefix(o.cgroupRel, "/")), &cgSt); err != nil {
+		return nil, newObserveRefusal("identity", fmt.Errorf("stat unit cgroup: %w", err))
+	}
+	ifaces, err := inspectUnitInterfaces(ctx, int(peer.PID))
+	if err != nil {
+		if errors.Is(err, errInterruptedByContext) {
+			return nil, errFrameCanceled
+		}
+		return nil, newObserveRefusal("identity", fmt.Errorf("inspect unit interfaces: %w", err))
+	}
+	proc := privateProc{PID: uint64(peer.PID), Birth: peer.Birth, Exec: peer.Image}
+	// The capture's ticks are taken now, before the frame's own, as the capture precedes the frame.
+	initial := o.nextTickLocked()
+	detached := o.nextTickLocked()
+	return func(o *hostObserver) {
+		o.cgroupID = privateNodeID{Dev: uint64(cgSt.Dev), Ino: cgSt.Ino}
+		o.netnsID = pinned.Netns
+		o.interfaces = ifaces
+		o.initialTick = initial
+		o.detachedProc = proc
+		o.detachedTick = detached
+		o.unitCaptured = true
+	}, nil
+}
+
+// slotBeginInput checks the members of a slot_begin without collecting anything and returns its ports, its root
+// relative to the stage and its paths.
+func (o *hostObserver) slotBeginInput(req fenceRequest) (ports []uint64, relRoot string, paths map[string]string, err error) {
 	if !slices.Contains(caseNames, req.Case) || !slices.Contains(branchNames, req.Branch) ||
 		req.Slot == "" || !slices.Contains(privateSlotPurposes, req.Purpose) {
-		return errors.New("invalid slot_begin identity")
+		return nil, "", nil, errors.New("invalid slot_begin identity")
 	}
 	if len(req.Ports) != 4 {
-		return errors.New("slot_begin requires 4 ports")
+		return nil, "", nil, errors.New("slot_begin requires 4 ports")
 	}
-	ports := make([]uint64, 0, 4)
+	ports = make([]uint64, 0, 4)
 	seenPort := make(map[uint16]bool, 4)
 	for _, p := range req.Ports {
 		if p < 1024 || seenPort[p] {
-			return errors.New("slot_begin ports must be unique unprivileged ports")
+			return nil, "", nil, errors.New("slot_begin ports must be unique unprivileged ports")
 		}
 		seenPort[p] = true
 		ports = append(ports, uint64(p))
 	}
-	relRoot, err := stageRelative(o.cfg.stageDir, req.Root)
+	relRoot, err = stageRelative(o.cfg.stageDir, req.Root)
 	if err != nil {
-		return fmt.Errorf("slot_begin root: %w", err)
+		return nil, "", nil, fmt.Errorf("slot_begin root: %w", err)
 	}
 	if _, err := stageRelative(o.cfg.stageDir, req.Home); err != nil {
-		return fmt.Errorf("slot_begin home: %w", err)
+		return nil, "", nil, fmt.Errorf("slot_begin home: %w", err)
+	}
+	paths = make(map[string]string, len(req.Paths))
+	for role, p := range req.Paths {
+		if _, err := stageRelative(o.cfg.stageDir, p); err != nil {
+			return nil, "", nil, fmt.Errorf("slot_begin path %s: %w", role, err)
+		}
+		paths[role] = p
+	}
+	return ports, relRoot, paths, nil
+}
+
+// stepPaths checks the paths of a step_begin without collecting anything and returns them over the slot's own.
+func (o *hostObserver) stepPaths(slot *activeSlotState, req fenceRequest) (map[string]string, error) {
+	paths := make(map[string]string, len(slot.Paths)+len(req.Paths))
+	maps.Copy(paths, slot.Paths)
+	for role, p := range req.Paths {
+		if _, err := stageRelative(o.cfg.stageDir, p); err != nil {
+			return nil, fmt.Errorf("step_begin path %s: %w", role, err)
+		}
+		paths[role] = p
+	}
+	return paths, nil
+}
+
+func (o *hostObserver) handleSlotBeginLocked(req fenceRequest) error {
+	ports, relRoot, paths, err := o.slotBeginInput(req)
+	if err != nil {
+		return err
 	}
 	rootID, err := statRelDir(o.stageFD, relRoot)
 	if err != nil {
 		return fmt.Errorf("stat slot root: %w", err)
-	}
-	paths := make(map[string]string, len(req.Paths))
-	for role, p := range req.Paths {
-		if _, err := stageRelative(o.cfg.stageDir, p); err != nil {
-			return fmt.Errorf("slot_begin path %s: %w", role, err)
-		}
-		paths[role] = p
 	}
 
 	k := slotMapKey{req.Case, req.Branch, req.Slot}
@@ -939,13 +1403,9 @@ func (o *hostObserver) handleStepBeginLocked(req fenceRequest) error {
 	if req.Seq == 0 || req.Step == "" {
 		return errors.New("step_begin requires positive seq and step")
 	}
-	paths := make(map[string]string, len(slot.Paths)+len(req.Paths))
-	maps.Copy(paths, slot.Paths)
-	for role, p := range req.Paths {
-		if _, err := stageRelative(o.cfg.stageDir, p); err != nil {
-			return fmt.Errorf("step_begin path %s: %w", role, err)
-		}
-		paths[role] = p
+	paths, err := o.stepPaths(slot, req)
+	if err != nil {
+		return err
 	}
 
 	roles := slices.Clone(req.Roles)
@@ -991,8 +1451,6 @@ func (o *hostObserver) handleStepEndLocked(ctx context.Context, req fenceRequest
 	if !hasStep {
 		return errors.New("step_end without matching step_begin")
 	}
-	delete(o.activeSteps, k)
-
 	key := privateKey{Case: req.Case, Branch: req.Branch, Seq: req.Seq, Slot: req.Slot}
 	for _, role := range step.Roles {
 		targetPath, has := step.Paths[role]
@@ -1052,7 +1510,7 @@ func (o *hostObserver) handleStepEndLocked(ctx context.Context, req fenceRequest
 			Span:       privateSpan{Begin: hBegin, End: hEnd},
 			Invocation: inv,
 		}
-		if err := writeJSONLine(o.hooksOut, &rec); err != nil {
+		if err := o.emitLocked(o.hooksOut, &rec); err != nil {
 			return err
 		}
 	}
@@ -1092,7 +1550,11 @@ func (o *hostObserver) handleStepEndLocked(ctx context.Context, req fenceRequest
 			Stderr: emptyStreamRef,
 		},
 	}
-	return writeJSONLine(o.opsOut, &opRec)
+	if err := o.emitLocked(o.opsOut, &opRec); err != nil {
+		return err
+	}
+	delete(o.activeSteps, k)
+	return nil
 }
 
 func (o *hostObserver) handleSlotEndLocked(req fenceRequest) error {
@@ -1101,7 +1563,6 @@ func (o *hostObserver) handleSlotEndLocked(req fenceRequest) error {
 	if !ok {
 		return errors.New("slot_end for closed slot")
 	}
-	delete(o.activeSlots, k)
 	endTick := o.nextTickLocked()
 	rec := privateSlotRecord{
 		Case:    slot.Case,
@@ -1114,7 +1575,11 @@ func (o *hostObserver) handleSlotEndLocked(req fenceRequest) error {
 		Begin:   slot.Begin,
 		End:     endTick,
 	}
-	return writeJSONLine(o.slotsOut, &rec)
+	if err := o.emitLocked(o.slotsOut, &rec); err != nil {
+		return err
+	}
+	delete(o.activeSlots, k)
+	return nil
 }
 
 func (o *hostObserver) captureAndWriteImageLocked(key privateKey, phase, role, absPath string) error {
@@ -1145,7 +1610,7 @@ func (o *hostObserver) captureAndWriteImageLocked(key privateKey, phase, role, a
 		RawLink: rawLink,
 		Content: content,
 	}
-	return writeJSONLine(o.imagesOut, &rec)
+	return o.emitLocked(o.imagesOut, &rec)
 }
 
 func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key privateKey, slot *activeSlotState, req fenceRequest) error {
@@ -1206,6 +1671,9 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		}
 		healthPort, bodyBytes, gen, err := o.probeUnitHealthLocked(ctx, probeSlot, req.HealthPort)
 		if err != nil {
+			if errors.Is(err, errInterruptedByContext) {
+				return errFrameCanceled
+			}
 			return fmt.Errorf("probe go /healthz: %w", err)
 		}
 		if !uuidV4(gen) {
@@ -1252,7 +1720,7 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		Journal:          jState,
 		UpstreamRequests: req.UpstreamRequests,
 	}
-	if err := writeJSONLine(o.statesOut, &stateRec); err != nil {
+	if err := o.emitLocked(o.statesOut, &stateRec); err != nil {
 		return err
 	}
 
@@ -1269,9 +1737,12 @@ func (o *hostObserver) captureStateAndEffectsLocked(ctx context.Context, key pri
 		effRec.Object = jDirID
 		effRec.Data = manRef
 	}
-	return writeJSONLine(o.effectsOut, &effRec)
+	return o.emitLocked(o.effectsOut, &effRec)
 }
 
+// Inherited producer path, unchanged in this unit and not replaced by the strict helpers: it reads the real
+// cgroup.procs whole and skips members it cannot sample. It is not bounded or strict here, and nothing is claimed for
+// it.
 func (o *hostObserver) readUnitProcsLocked() ([]privateProc, error) {
 	procsFile := filepath.Join(observerCgroupRoot, strings.TrimPrefix(o.cgroupRel, "/"), "cgroup.procs")
 	raw, err := os.ReadFile(procsFile)
@@ -1301,6 +1772,9 @@ func (o *hostObserver) readUnitProcsLocked() ([]privateProc, error) {
 	return out, nil
 }
 
+// Inherited producer path, unchanged in this unit and not replaced by the strict helpers: it lists the migration root
+// without a cap and maps a failed journal file read to an absent journal. It is not bounded or strict here, and nothing
+// is claimed for it.
 func (o *hostObserver) readLatestJournalLocked(stateRel string) (*privateJournalRecord, *privateNodeID, *privateObjectRef, error) {
 	migRel := path.Join(stateRel, "migration")
 	migFD, ok, err := openRelDirIfExists(o.stageFD, migRel)
@@ -1433,6 +1907,12 @@ func summarizeJournalEvents(evData []byte) (committed, rolledBack bool, startGen
 	return committed, rolledBack, startGen, pendingGen
 }
 
+// Inherited producer path, not replaced by the strict helpers: it tries every slot port with retries and sleeps without
+// watching ctx. It is not bounded or strict here, and nothing is claimed for it. Its ports, retries and sleeps are
+// unchanged; only its cancellation boundary is: no attempt is started once ctx ended, and the probe then returns the
+// last attempt's independent error if there is one, and otherwise errInterruptedByContext. An attempt's failure is
+// labelled errInterruptedByContext only when it matches ctx's error or cause; any other failure stays independent, also
+// when ctx ends after it.
 func (o *hostObserver) probeUnitHealthLocked(ctx context.Context, slot *activeSlotState, hintPort uint16) (uint64, []byte, string, error) {
 	ports := make([]uint64, 0, len(slot.Ports))
 	if hintPort >= 1024 {
@@ -1450,8 +1930,15 @@ func (o *hostObserver) probeUnitHealthLocked(ctx context.Context, slot *activeSl
 	defer func() { _ = nsFile.Close() }()
 
 	var lastErr error
+	lastInterrupted := false
 	for _, port := range ports {
 		for range observeHealthRetries {
+			if ctx.Err() != nil {
+				if lastErr != nil && !lastInterrupted {
+					return 0, nil, "", lastErr
+				}
+				return 0, nil, "", fmt.Errorf("%w: no health attempt after the end of its context: %w", errInterruptedByContext, context.Cause(ctx))
+			}
 			body, gen, derr := fetchHealthInNetns(ctx, int(nsFile.Fd()), uint16(port))
 			if derr == nil {
 				if !uuidV4(gen) {
@@ -1460,13 +1947,19 @@ func (o *hostObserver) probeUnitHealthLocked(ctx context.Context, slot *activeSl
 					return port, body, gen, nil
 				}
 			}
-			lastErr = derr
+			cerr := ctx.Err()
+			lastErr, lastInterrupted = derr, cerr != nil && (errors.Is(derr, cerr) || errors.Is(derr, context.Cause(ctx)))
 			time.Sleep(50 * time.Millisecond)
 		}
+	}
+	if lastInterrupted {
+		return 0, nil, "", fmt.Errorf("%w: %w", errInterruptedByContext, lastErr)
 	}
 	return 0, nil, "", lastErr
 }
 
+// Inherited producer path, unchanged in this unit and not replaced by the strict helpers: it reads the health answer
+// through net/http with only the client timeout. It is not bounded or strict here, and nothing is claimed for it.
 func fetchHealthInNetns(ctx context.Context, netnsFD int, port uint16) ([]byte, string, error) {
 	conn, err := observerHealthDial(ctx, netnsFD, port)
 	if err != nil {
@@ -1500,23 +1993,16 @@ func fetchHealthInNetns(ctx context.Context, netnsFD int, port uint16) ([]byte, 
 	return parseHealthBodyAndGeneration(raw)
 }
 
+// parseHealthBodyAndGeneration returns the compacted health body with its LF and the supervisorGeneration
+// parseHealthGeneration reads from it; a worker's generation is never read in its place.
 func parseHealthBodyAndGeneration(raw []byte) ([]byte, string, error) {
-	compact := jsontext.Value(bytes.TrimSpace(raw)).Clone()
-	if err := compact.Compact(); err != nil {
-		return nil, "", fmt.Errorf("compact health body: %w", err)
-	}
-	var doc map[string]jsontext.Value
-	if err := jsonUnmarshalObject(compact, &doc); err != nil {
+	gen, err := parseHealthGeneration(raw)
+	if err != nil {
 		return nil, "", err
 	}
-	var gen string
-	for _, key := range []string{"generation", "supervisorGeneration"} {
-		if rawGen, ok := doc[key]; ok {
-			if g, gerr := privateBoundedText(rawGen); gerr == nil && g != "" {
-				gen = g
-				break
-			}
-		}
+	compact := jsontext.Value(bytes.TrimSpace(raw)).Clone()
+	if err := compact.Compact(); err != nil {
+		return nil, "", newObserveRefusal("health", fmt.Errorf("compact health body: %w", err))
 	}
 	return append([]byte(compact), '\n'), gen, nil
 }
@@ -1552,6 +2038,8 @@ func dialInNetns(ctx context.Context, netnsFD int, port uint16) (net.Conn, error
 	return r.conn, r.err
 }
 
+// Inherited producer path, unchanged in this unit and not replaced by the strict helpers: it falls back to another live
+// process when no PID record matches. It is not bounded or strict here, and nothing is claimed for it.
 func (o *hostObserver) resolveOwnerProcLocked(stateRels []string, gen string, live []privateProc) (privateProc, error) {
 	liveByPID := make(map[uint64]privateProc, len(live))
 	for _, p := range live {
@@ -1751,10 +2239,21 @@ func (o *hostObserver) transferCustody() error {
 	return nil
 }
 
+// invokeVerify runs the verifier: the observer's own prebuilt executable in verify mode, as the validated service
+// identity, with the observation directory and the oracle pipe as its descriptors 3 and 4 and an environment that names
+// only those two. Every descriptor it opens is closed on every return.
 func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string, stdout, stderr io.Writer) error {
-	workspace := os.Getenv("GITHUB_WORKSPACE")
-	if !cleanAbsolute(workspace) {
-		return errors.New("GITHUB_WORKSPACE is not set")
+	id, err := launchSyntax(o.cfg.unit, o.cfg.serviceUser, o.cfg.serviceUID, o.cfg.serviceGID)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return newObserveRefusal("launch", fmt.Errorf("locate the observer's own executable: %w", err))
+	}
+	verify, err := verifyCommand(self, id, []string{operationVerify, o.cfg.evidenceDir, o.cfg.revision, o.cfg.stageDir})
+	if err != nil {
+		return err
 	}
 	dupObs, err := unix.FcntlInt(uintptr(o.obsFD), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
@@ -1809,52 +2308,13 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string, 
 	}
 	_ = oracleW.Close()
 
-	verifyHome, err := os.MkdirTemp(filepath.Dir(o.cfg.obsDir), "mg-verify-home.")
-	if err != nil {
-		return fmt.Errorf("create isolated verify home: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(verifyHome) }()
-	if err := os.Chmod(verifyHome, 0o700); err != nil {
-		return fmt.Errorf("chmod isolated verify home: %w", err)
-	}
-	if os.Geteuid() == 0 {
-		if err := os.Chown(verifyHome, int(o.cfg.serviceUID), int(o.cfg.serviceGID)); err != nil {
-			return fmt.Errorf("chown isolated verify home: %w", err)
-		}
-	}
-
-	wrapper := filepath.Join(workspace, "hack", "migration-evidence")
-	cmd := exec.CommandContext(ctx, wrapper, operationVerify, o.cfg.evidenceDir, o.cfg.revision, o.cfg.stageDir)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	// The verifier's own output stays private: its standard output and error go to the null device, and the command
+	// prints only the outer refusal line.
+	_, _ = stdout, stderr
+	cmd := exec.CommandContext(ctx, verify.Path, verify.Args...)
 	cmd.ExtraFiles = []*os.File{obsFile, oracleR}
-	tmpDir := os.Getenv("TMPDIR")
-	if tmpDir == "" {
-		tmpDir = "/tmp"
-	}
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + verifyHome,
-		"TMPDIR=" + tmpDir,
-		"GOTOOLCHAIN=local",
-		"GOENV=off",
-		observerFDEnv + "=3",
-		oracleFDEnv + "=4",
-	}
-	for _, key := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
-		if v := os.Getenv(key); v != "" {
-			env = append(env, key+"="+v)
-		}
-	}
-	cmd.Env = env
-	if os.Geteuid() == 0 {
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Credential: &syscall.Credential{
-				Uid: o.cfg.serviceUID,
-				Gid: o.cfg.serviceGID,
-			},
-		}
-	}
+	cmd.Env = verify.Env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: launchCredential(verify.UID, verify.GID)}
 	if err := cmd.Run(); err != nil {
 		oracle := privateOracle{
 			ExpectedServiceUID:   payload.ExpectedServiceUID,
@@ -1871,7 +2331,7 @@ func (o *hostObserver) invokeVerify(ctx context.Context, filteredDigest string, 
 			ExpectedFilterDigest: payload.ExpectedFilterDigest,
 			MinProjectionRows:    payload.MinProjectionRows,
 		}
-		return fmt.Errorf("verify (%w): %s", err, diagnoseVerifyFailure(obsFile, o.cfg, o.orig, oracle))
+		return newObserveRefusal("unit", fmt.Errorf("verify (%w): %s", err, diagnoseVerifyFailure(obsFile, o.cfg, o.orig, oracle)))
 	}
 	return nil
 }
@@ -1986,15 +2446,6 @@ func readCandidateForObserver(dirfd int, name string, serviceUID uint32, add fun
 		return fmt.Errorf("%s mode=%#o want 0600", name, mode&0o7777)
 	}
 	return readLines(fd, name, st.Size, add)
-}
-
-func writeJSONLine(w io.Writer, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(append(b, '\n'))
-	return err
 }
 
 func writePrivateFileAt(dirfd int, name string, data []byte) error {
@@ -2330,10 +2781,41 @@ func normalizeOptText(s *string) *string {
 	return s
 }
 
+// Inherited producer path, not replaced by the strict helpers: it runs nsenter and ip found through PATH and buffers
+// their whole output. It is not bounded or strict here, and nothing is claimed for it. The one change here only labels
+// its end as errInterruptedByContext in two cases: a failure that matches ctx's own error or cause, and a command that
+// ended by SIGKILL after the command's own cancel hook recorded that it sent SIGKILL to this command. A lookup or
+// setup failure, a command that exited on its own and any other signal keep their error. One ambiguity remains: an
+// outside SIGKILL that reached the command at the same time as the hook's is taken for the hook's.
 func inspectUnitInterfaces(ctx context.Context, pid int) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "nsenter", "--net="+fmt.Sprintf("/proc/%d/ns/net", pid), "ip", "-o", "link", "show")
+	// The cancel hook is the default one, a SIGKILL of this command, and records that the signal was sent. Output
+	// returns only after the hook's goroutine finished, but the record is still read through its own lock.
+	var killMu sync.Mutex
+	killSent := false
+	cmd.Cancel = func() error {
+		err := cmd.Process.Signal(syscall.SIGKILL)
+		if err == nil {
+			killMu.Lock()
+			killSent = true
+			killMu.Unlock()
+		}
+		return err
+	}
 	out, err := cmd.Output()
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil && (errors.Is(err, cerr) || errors.Is(err, context.Cause(ctx))) {
+			return nil, fmt.Errorf("%w: %w", errInterruptedByContext, err)
+		}
+		killMu.Lock()
+		sent := killSent
+		killMu.Unlock()
+		var exitErr *exec.ExitError
+		if sent && errors.As(err, &exitErr) {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+				return nil, fmt.Errorf("%w: %w", errInterruptedByContext, err)
+			}
+		}
 		return nil, err
 	}
 	var ifaces []string
