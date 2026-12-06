@@ -298,25 +298,42 @@ func pickTAcquire(fifo string) bool {
 	return true
 }
 
-// pickTStdinState reports, at the moment the stand-in answers, whether standard input holds unread data, has
-// reached end of input or a hang-up, or is open and empty. It does not wait.
-func pickTStdinState(reader *bufio.Reader) string {
+// pickTStdinState reports, at the moment the stand-in answers, whether the input on fd, which reader wraps, holds
+// unread data, has reached end of input or a hang-up, or is open and empty. It never waits for input: every
+// poll it makes has a zero timeout. A poll that a signal interrupted is made again only while now is still
+// before deadline, the stand-in's own; an interruption with no time left, any other poll error and a failed
+// read are reported as errors, never as one of the states. The stand-in passes unix.Poll and time.Now.
+func pickTStdinState(reader *bufio.Reader, fd int, deadline time.Time, now func() time.Time, poll func(fds []unix.PollFd, timeout int) (int, error)) string {
 	if reader.Buffered() > 0 {
 		return "data"
 	}
-	fds := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}}
-	if _, err := unix.Poll(fds, 0); err != nil {
-		return "error: " + err.Error()
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		_, err := poll(fds, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return "error: " + err.Error()
+		}
+		if !now().Before(deadline) {
+			return "error: " + err.Error() + ", with no time left before the stand-in's deadline to poll again"
+		}
 	}
 	switch revents := fds[0].Revents; {
 	case revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0:
 		return "eof"
 	case revents&unix.POLLIN != 0:
 		var b [1]byte
-		if n, _ := syscall.Read(0, b[:]); n > 0 {
+		n, err := unix.Read(fd, b[:])
+		switch {
+		case err != nil:
+			return "error: read: " + err.Error()
+		case n > 0:
 			return "data"
+		default:
+			return "eof"
 		}
-		return "eof"
 	default:
 		return "open"
 	}
@@ -427,7 +444,7 @@ func pickTStandIn(t testing.TB, args []string) {
 	if script.AwaitPeer {
 		report.Peer = pickTAwaitFile(filepath.Join(dir, "started."+peer+".*"), deadline)
 	}
-	report.AtAnswer = pickTStdinState(reader)
+	report.AtAnswer = pickTStdinState(reader, 0, deadline, time.Now, unix.Poll)
 
 	encoded, err := json.Marshal(report)
 	if err != nil {
