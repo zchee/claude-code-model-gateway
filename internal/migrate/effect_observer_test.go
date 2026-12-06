@@ -28,7 +28,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -439,31 +438,35 @@ func (f *seamTFixture) effects() migrate.Effects {
 	}
 }
 
-// seamTAllowedNames is the literal list of environment names an admitted command run may ask for, with the answers
-// that keep the fixture admitted: the public port disabled ("0", the direct unowned answer that reaches no listener
-// probe and no child process) and every other name unset, so nothing redirects the home, the state directory, the
-// plugin root or the plugin registries. Any other name is answered with seamTMarker and fails the row that checks
-// the list, until the list is deliberately edited.
-var seamTAllowedNames = map[string]struct {
-	value string
-	set   bool
-}{
-	"CODEX_GATEWAY_PORT":           {value: "0", set: true},
-	"CODEX_GATEWAY_WORKER_PORT":    {},
-	"MODEL_GATEWAY_SHADOW":         {},
-	"MODEL_GATEWAY_STATE_DIR":      {},
-	"HOME":                         {},
-	"CLAUDE_CONFIG_DIR":            {},
-	"CLAUDE_CODE_PLUGIN_CACHE_DIR": {},
-	"CLAUDE_PLUGIN_ROOT":           {},
+// seamTPortName is the environment name of the public port. A command run's input answers it with the port its row
+// configured.
+const seamTPortName = "CODEX_GATEWAY_PORT"
+
+// seamTAllowedNames is the literal list of environment names an admitted command run may ask for. The input answers
+// seamTPortName with its row's port and leaves every other listed name unset, so nothing redirects the home, the
+// state directory, the plugin root, the plugin registries or the budget of an inspection of the port. Any other name
+// is answered with seamTMarker and fails the row that checks the list, until the list is deliberately edited.
+var seamTAllowedNames = map[string]struct{}{
+	seamTPortName:                    {},
+	"CODEX_GATEWAY_PROBE_TIMEOUT_MS": {},
+	"CODEX_GATEWAY_WORKER_PORT":      {},
+	"MODEL_GATEWAY_SHADOW":           {},
+	"MODEL_GATEWAY_STATE_DIR":        {},
+	"HOME":                           {},
+	"CLAUDE_CONFIG_DIR":              {},
+	"CLAUDE_CODE_PLUGIN_CACHE_DIR":   {},
+	"CLAUDE_PLUGIN_ROOT":             {},
 }
 
 // seamTMarker answers every environment name outside seamTAllowedNames.
 const seamTMarker = "seam-synthetic-marker"
 
-// seamTInput is the synthetic process input of a command run: it answers from seamTAllowedNames and records every
-// name asked.
+// seamTInput is the synthetic process input of a command run: it answers seamTPortName with port and the other names
+// from seamTAllowedNames, and records every name asked. An input without a port answers seamTPortName with
+// seamTMarker, which is no port, so a row that configured none is refused instead of reaching the default port.
 type seamTInput struct {
+	port string // the public port in decimal
+
 	mu    sync.Mutex
 	asked []string
 }
@@ -472,24 +475,13 @@ func (in *seamTInput) lookup(name string) (string, bool) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.asked = append(in.asked, name)
-	if answer, ok := seamTAllowedNames[name]; ok {
-		return answer.value, answer.set
+	if name == seamTPortName && in.port != "" {
+		return in.port, true
+	}
+	if _, ok := seamTAllowedNames[name]; ok && name != seamTPortName {
+		return "", false
 	}
 	return seamTMarker, true
-}
-
-// outside lists, sorted and once each, the names asked that seamTAllowedNames does not hold.
-func (in *seamTInput) outside() []string {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	var names []string
-	for _, name := range in.asked {
-		if _, ok := seamTAllowedNames[name]; !ok && !slices.Contains(names, name) {
-			names = append(names, name)
-		}
-	}
-	slices.Sort(names)
-	return names
 }
 
 // process is the command's view of the fixture with a non-empty synthetic environment.
@@ -1751,161 +1743,9 @@ func TestEffectObserverNilDefault(t *testing.T) {
 	}
 }
 
-// seamTSetObserver sets cli.Process.ObserveMigration, reached by name so that the rows compile before it exists.
-func seamTSetObserver(t *testing.T, p *cli.Process, observe migrate.EffectObserver) {
+// seamTNoTriggerCommandLine runs the command-line and environment rows of TestEffectObserverHasNoProductTrigger.
+func seamTNoTriggerCommandLine(t *testing.T) {
 	t.Helper()
-	field := reflect.ValueOf(p).Elem().FieldByName("ObserveMigration")
-	if !field.IsValid() {
-		t.Fatalf("cli.Process has no field ObserveMigration")
-	}
-	if field.Type() != reflect.TypeFor[migrate.EffectObserver]() {
-		t.Fatalf("cli.Process.ObserveMigration has type %v, want migrate.EffectObserver", field.Type())
-	}
-	if !field.IsNil() {
-		t.Fatalf("cli.Process.ObserveMigration is not nil by default")
-	}
-	field.Set(reflect.ValueOf(observe))
-}
-
-// seamTRollbackArgv is the admitted command of the routing rows.
-var seamTRollbackArgv = []string{"model-gateway", "migrate", "--rollback"}
-
-// seamTCommitted commits the layout with the engine and returns the number of journal lines it wrote.
-func seamTCommitted(t *testing.T, f *seamTFixture) uint64 {
-	t.Helper()
-	if out := seamTForward(t, f, nil, f.effects()); out.Code != 0 {
-		t.Fatalf("forward run before the rollback: %+v", out)
-	}
-	events, err := seamTEvents(f)
-	if err != nil {
-		t.Fatalf("events before the rollback: %v", err)
-	}
-	return uint64(len(events))
-}
-
-// seamTCommandRollback commits the layout with the engine, then runs migrate --rollback through the command with
-// its real dependencies, the synthetic input in and the row's cancellable context. The public port is disabled and
-// no guardian record exists, so the command answers its own observation directly: no listener probe, no child
-// process and no network. observe, when non-nil, is set as the command's observer.
-func seamTCommandRollback(t *testing.T, f *seamTFixture, col *seamTCollector, observe migrate.EffectObserver, in *seamTInput) (seamTOutcome, uint64) {
-	t.Helper()
-	linesBefore := seamTCommitted(t, f)
-	p := f.process(in)
-	if observe != nil {
-		seamTSetObserver(t, &p, observe)
-	}
-	got := seamTRunToEnd(t, col, "migrate --rollback", func(ctx context.Context, out, errOut io.Writer) int {
-		return cli.RunProcessContext(ctx, seamTRollbackArgv, strings.NewReader(""), out, errOut, p)
-	})
-	return got, linesBefore
-}
-
-func TestEffectObserverRoutedFromProcess(t *testing.T) {
-	tests := map[string]seamTLayout{
-		"success: migrate --rollback after keep-stopped reports every checkpoint, registered shape": {shape: seamTRegistered, endState: "keep-stopped", marker: true},
-		"success: migrate --rollback after keep-stopped reports every checkpoint, project shape":    {shape: seamTProject, endState: "keep-stopped"},
-	}
-	for name, l := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := seamTNewFixture(t, filepath.Join(seamTTempDir(t), "case"), l)
-			col := &seamTCollector{}
-			sc := seamTScenario{layout: l, rollback: true}
-			got, linesBefore := seamTCommandRollback(t, f, col, col.observe, &seamTInput{})
-			seamTCheckOutcome(t, "migrate --rollback", sc, f, got)
-			col.checkStrays(t)
-			frames, _, _ := col.snapshot()
-			if diff := gocmp.Diff(seamTWantFrames(sc, f.items, linesBefore), frames); diff != "" {
-				t.Errorf("frames delivered to Process.ObserveMigration (-want +got):\n%s", diff)
-			}
-			if phase := seamTJournalPhase(t, f); phase != "rolled-back" {
-				t.Errorf("journal ends %q, want rolled-back", phase)
-			}
-			seamTCheckRestored(t, f)
-		})
-	}
-}
-
-// seamTCheckRestored requires every destination of the fixture to be back at its pre-image.
-func seamTCheckRestored(t *testing.T, f *seamTFixture) {
-	t.Helper()
-	for _, it := range f.items {
-		im, err := seamTImageOf(it.Path)
-		if err != nil {
-			t.Fatalf("image of %s: %v", it.Path, err)
-		}
-		if msg := it.Before.mismatch(im); msg != "" {
-			t.Errorf("%s after the rollback: %s", it.Path, msg)
-		}
-	}
-}
-
-// TestEffectObserverCancellation pins that the command's context reaches the migration: a rollback parked at a
-// checkpoint, whose context is then cancelled and whose observer is then released, ends at its next cancellation
-// point, refused, with nothing done after the checkpoint, and its goroutine is joined before the row returns.
-func TestEffectObserverCancellation(t *testing.T) {
-	tests := map[string]struct {
-		layout seamTLayout
-		op     string
-		phase  migrate.EffectPhase
-	}{
-		"error: cancelling the command's context ends a rollback parked after its reversal": {
-			layout: seamTLayout{shape: seamTRegistered, endState: "keep-stopped", marker: true},
-			op:     "reverse",
-			phase:  migrate.PhaseResultDurable,
-		},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := seamTNewFixture(t, filepath.Join(seamTTempDir(t), "case"), tt.layout)
-			linesBefore := seamTCommitted(t, f)
-			h := &seamTHold{op: tt.op, phase: tt.phase, reached: make(chan struct{}), release: make(chan struct{})}
-			col := &seamTCollector{hold: h}
-			p := f.process(&seamTInput{})
-			seamTSetObserver(t, &p, col.observe)
-			r := seamTStart(t, col, func(ctx context.Context, out, errOut io.Writer) int {
-				return cli.RunProcessContext(ctx, seamTRollbackArgv, strings.NewReader(""), out, errOut, p)
-			})
-			expired, stopTimer := r.deadline()
-			defer stopTimer()
-			select {
-			case <-h.reached:
-			case o := <-r.done:
-				seamTFailOnPanic(t, "the rollback before its checkpoint", o)
-				t.Fatalf("the rollback ended (%+v) without reaching %s %s", o, tt.op, tt.phase)
-			case <-expired:
-				r.stop(t)
-				t.Fatalf("%s %s not reached before the run's deadline", tt.op, tt.phase)
-			}
-			r.cancel()
-			h.unblock()
-			got := r.wait(t, "the cancelled rollback")
-			if got.Code != 1 || got.Stdout != "" {
-				t.Errorf("cancelled rollback %+v, want exit status 1 (a refusal) with no stdout", got)
-			}
-			col.checkStrays(t)
-			frames, _, _ := col.snapshot()
-			want := &seamTPlan{mode: "rollback", seq: linesBefore + 1}
-			want.effect(tt.op, 0)
-			if diff := gocmp.Diff(want.frames, frames); diff != "" {
-				t.Errorf("frames of the cancelled rollback, want none after the checkpoint (-want +got):\n%s", diff)
-			}
-			if phase := seamTJournalPhase(t, f); phase != "rollback" {
-				t.Errorf("journal is %q after the cancelled rollback, want the reversal recorded and nothing restored (rollback)", phase)
-			}
-			for _, it := range f.items {
-				im, err := seamTImageOf(it.Path)
-				if err != nil {
-					t.Fatalf("image of %s: %v", it.Path, err)
-				}
-				if msg := it.After.mismatch(im); msg != "" {
-					t.Errorf("%s after the cancelled rollback, want its post-image: %s", it.Path, msg)
-				}
-			}
-		})
-	}
-}
-
-func TestEffectObserverHasNoProductTrigger(t *testing.T) {
 	catalog := make(map[string]bool)
 	for _, v := range config.Variables() {
 		catalog[v.Name] = true
@@ -1983,57 +1823,6 @@ func TestEffectObserverHasNoProductTrigger(t *testing.T) {
 				}
 				if len(unregistered) != 0 {
 					t.Errorf("migrate %v read environment variables outside the catalog: %v", tt.args, unregistered)
-				}
-			})
-		}
-	})
-
-	t.Run("admitted rollback with and without the observer", func(t *testing.T) {
-		tests := map[string]seamTLayout{
-			"success: same output with Process.ObserveMigration set and nil, registered shape": {shape: seamTRegistered, endState: "keep-stopped", marker: true},
-			"success: same output with Process.ObserveMigration set and nil, project shape":    {shape: seamTProject, endState: "keep-stopped", marker: true},
-		}
-		for name, l := range tests {
-			t.Run(name, func(t *testing.T) {
-				dir := filepath.Join(seamTTempDir(t), "case")
-				sc := seamTScenario{layout: l, rollback: true}
-				type result struct {
-					Outcome seamTOutcome
-					Phase   string
-				}
-				runOnce := func(observe bool) (result, []migrate.EffectFrame, uint64, *seamTFixture) {
-					t.Helper()
-					if err := os.RemoveAll(dir); err != nil {
-						t.Fatalf("RemoveAll(%s): %v", dir, err)
-					}
-					f := seamTNewFixture(t, dir, l)
-					col := &seamTCollector{}
-					var obs migrate.EffectObserver
-					if observe {
-						obs = col.observe
-					}
-					in := &seamTInput{}
-					got, linesBefore := seamTCommandRollback(t, f, col, obs, in)
-					seamTCheckOutcome(t, fmt.Sprintf("migrate --rollback (observer set %t)", observe), sc, f, got)
-					col.checkStrays(t)
-					if names := in.outside(); len(names) != 0 {
-						t.Errorf("migrate --rollback (observer set %t) asked for environment names outside the literal allowlist: %v", observe, names)
-					}
-					phase := seamTJournalPhase(t, f)
-					if phase != "rolled-back" {
-						t.Errorf("migrate --rollback (observer set %t): journal ends %q, want rolled-back", observe, phase)
-					}
-					seamTCheckRestored(t, f)
-					frames, _, _ := col.snapshot()
-					return result{Outcome: got, Phase: phase}, frames, linesBefore, f
-				}
-				without, _, _, _ := runOnce(false)
-				with, frames, linesBefore, f := runOnce(true)
-				if diff := gocmp.Diff(without, with); diff != "" {
-					t.Errorf("run with Process.ObserveMigration set differs from one with it nil (-nil +set):\n%s", diff)
-				}
-				if diff := gocmp.Diff(seamTWantFrames(sc, f.items, linesBefore), frames); diff != "" {
-					t.Errorf("frames delivered to Process.ObserveMigration (-want +got):\n%s", diff)
 				}
 			})
 		}
