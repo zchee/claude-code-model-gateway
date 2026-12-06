@@ -802,7 +802,7 @@ func runPostStopControls(
 	}
 }
 
-func loadRehearsalStageAssets(t *testing.T) *rehStageAssets {
+func loadRehearsalStageAssets(t testing.TB) *rehStageAssets {
 	t.Helper()
 
 	rawStage := strings.TrimSpace(os.Getenv("REHEARSAL_STAGE"))
@@ -2602,7 +2602,7 @@ func writeJSONFile(t *testing.T, path string, v any, mode os.FileMode) {
 	rehWriteFile(t, path, b, mode)
 }
 
-func rehWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) {
+func rehWriteFile(t testing.TB, path string, data []byte, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
@@ -2612,7 +2612,7 @@ func rehWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) {
 	}
 }
 
-func rehCopyFile(t *testing.T, src, dst string, mode os.FileMode) {
+func rehCopyFile(t testing.TB, src, dst string, mode os.FileMode) {
 	t.Helper()
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -2621,7 +2621,7 @@ func rehCopyFile(t *testing.T, src, dst string, mode os.FileMode) {
 	rehWriteFile(t, dst, data, mode)
 }
 
-func rehCopyTree(t *testing.T, src, dst string) {
+func rehCopyTree(t testing.TB, src, dst string) {
 	t.Helper()
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
