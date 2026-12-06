@@ -39,6 +39,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
@@ -153,11 +154,15 @@ func startRecTNewWorld(t *testing.T, installProxy bool) *startRecTWorld {
 			t.Fatal(err)
 		}
 	}
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	// The public port is reserved for the whole test, not taken from a port-zero listener: rows close this listener
+	// and bind the same number again, and a number from the ephemeral range could be handed to another socket in that
+	// gap. The reservation's lock is released by a cleanup registered before the one below, so the listener is closed
+	// first and an explicit closeListener never gives the number up.
+	port := uint16(gatewaytest.ReservePort(t, os.TempDir()))
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("bind the reserved public port 127.0.0.1:%d: %v", port, err)
 	}
-	port := uint16(ln.Addr().(*net.TCPAddr).Port)
 	w := &startRecTWorld{
 		t:            t,
 		rootDir:      base,
@@ -1458,9 +1463,35 @@ func TestStartRecoverOwnershipMatrix(t *testing.T) {
 		"success: unowned gone guardian record retires on Error and launches new supervisor": {
 			run: func(t *testing.T, req launch.StartRequest) {
 				w := startRecTNewWorld(t, true)
+				// Saved before the listener closes: the readiness answer is held to the endpoint this world reserved,
+				// never to whatever w.port says after the reopen.
+				saved := fmt.Sprintf("127.0.0.1:%d", w.port)
 				w.closeListener()
 				gone := w.makeOffPort(startRecTGuardianPID, startRecTTokenA, startRecTGenA, false)
+				// Every request this world's own handler serves after the launch, with the local endpoint that
+				// accepted it. The launch's readiness wait is the only reader after the spawn; it may retry a probe
+				// whose answer was lost, so at least one request is expected and each must have reached this
+				// world's handler at the saved endpoint.
+				var servedMu sync.Mutex
+				var spawned bool
+				var served []string
+				w.mu.Lock()
+				w.onHealth = func(r *http.Request) {
+					local := "unknown"
+					if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+						local = addr.String()
+					}
+					servedMu.Lock()
+					defer servedMu.Unlock()
+					if spawned {
+						served = append(served, r.Method+" "+r.URL.Path+" at "+local)
+					}
+				}
+				w.mu.Unlock()
 				w.spawnFunc = func(string, []string, string) (int, error) {
+					servedMu.Lock()
+					spawned = true
+					servedMu.Unlock()
 					w.setHealthy(w.version, true)
 					return startRecTSpawnedPID, nil
 				}
@@ -1471,15 +1502,25 @@ func TestStartRecoverOwnershipMatrix(t *testing.T) {
 				if err != nil || !out.OK || !slices.Equal(out.Started, []string{"shim"}) {
 					t.Fatalf("Start(%s) err=%v out=%+v", req.Operation, err, out)
 				}
+				if n := len(w.spawns()); n != 1 {
+					t.Errorf("Start(%s) spawns = %d, want exactly 1", req.Operation, n)
+				}
 				wantWarn := fmt.Sprintf("model-gateway: pid record guardian retired because PID %d is gone\n", gone.PID)
-				if !strings.Contains(w.errBuf.String(), wantWarn) {
-					t.Errorf("Error = %q, want retirement notice %q", w.errBuf.String(), wantWarn)
+				if diff := gocmp.Diff(wantWarn, w.errBuf.String()); diff != "" {
+					t.Errorf("Error mismatch, want only the retirement notice (-want +got):\n%s", diff)
 				}
 				if _, readErr := (ownership.Store{Root: w.state}).Read("guardian"); !errors.Is(readErr, fs.ErrNotExist) {
 					t.Errorf("stale gone guardian record remained after retirement (err=%v)", readErr)
 				}
 				if len(w.host.delivered()) != 0 {
 					t.Errorf("gone guardian must not be signalled: %+v", w.host.delivered())
+				}
+				servedMu.Lock()
+				gotServed := slices.Clone(served)
+				servedMu.Unlock()
+				wantServed := "GET /healthz at " + saved
+				if len(gotServed) == 0 || slices.ContainsFunc(gotServed, func(s string) bool { return s != wantServed }) {
+					t.Errorf("readiness after the launch was not answered by this world's handler at its reserved endpoint (moved or wrong responder): got %q, want one or more requests, each %q", gotServed, wantServed)
 				}
 			},
 		},
@@ -1492,5 +1533,176 @@ func TestStartRecoverOwnershipMatrix(t *testing.T) {
 				tt.run(t, req)
 			})
 		}
+	}
+}
+
+// startRecTReply is one GET of /healthz at an address as the test observed it.
+type startRecTReply struct {
+	Status int
+	Body   string
+	Err    string
+}
+
+// startRecTGetHealth makes one GET of /healthz at addr, bounded to five seconds, on a new connection without a proxy,
+// and closes the response body before it returns.
+func startRecTGetHealth(t *testing.T, addr string) startRecTReply {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		return startRecTReply{Err: err.Error()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return startRecTReply{Status: resp.StatusCode, Err: err.Error()}
+	}
+	return startRecTReply{Status: resp.StatusCode, Body: string(body)}
+}
+
+// startRecTDial makes one TCP over IPv4 connect to addr, bounded to five seconds. It reports "refused" for a
+// connection refusal, "connected" for a connect that succeeded, whose connection it closes, and the error's text for
+// any other result.
+func startRecTDial(t *testing.T, addr string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+	switch {
+	case err == nil:
+		_ = conn.Close()
+		return "connected"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	default:
+		return err.Error()
+	}
+}
+
+// startRecTLock reports the reservation lock of port in the lock directory every package's process tests share:
+// "held", "free", or the error that kept it from being read.
+func startRecTLock(port uint16) string {
+	held, err := gatewaytest.PortLockHeld(os.TempDir(), int(port))
+	switch {
+	case err != nil:
+		return "error: " + err.Error()
+	case held:
+		return "held"
+	default:
+		return "free"
+	}
+}
+
+// listenAddr returns the address the world's public listener is bound to now, or "closed".
+func (w *startRecTWorld) listenAddr() string {
+	w.listenMu.Lock()
+	defer w.listenMu.Unlock()
+	if w.listener == nil {
+		return "closed"
+	}
+	return w.listener.Addr().String()
+}
+
+// TestStartRecTWorldKeepsReservedPublicPort checks the world's public port through the close and reopen that rows
+// perform: each world binds a distinct reserved number of the shared block, an explicit close keeps the reservation
+// and really stops listening, and the reopen answers with the world's own handler at the address saved before the
+// close, while another live world is untouched throughout.
+func TestStartRecTWorldKeepsReservedPublicPort(t *testing.T) {
+	tests := map[string]struct{}{
+		"success: two live worlds keep distinct reserved public ports through an explicit close and reopen": {},
+	}
+	for name := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			type allocation struct {
+				World   string
+				InBlock bool
+				Lock    string
+			}
+			type observed struct {
+				World    string
+				Listener string
+				Reply    startRecTReply
+				Lock     string
+			}
+			a := startRecTNewWorld(t, true)
+			b := startRecTNewWorld(t, true)
+			// Saved once, before any close or reopen; every later check is held to these, never to w.port.
+			portA, portB := a.port, b.port
+			addrA := fmt.Sprintf("127.0.0.1:%d", portA)
+			addrB := fmt.Sprintf("127.0.0.1:%d", portB)
+			inBlock := func(port uint16) bool {
+				return gatewaytest.PortBlockFirst <= int(port) && int(port) <= gatewaytest.PortBlockLast
+			}
+			observe := func(world string, w *startRecTWorld, port uint16) observed {
+				addr := fmt.Sprintf("127.0.0.1:%d", port)
+				return observed{World: world, Listener: w.listenAddr(), Reply: startRecTGetHealth(t, addr), Lock: startRecTLock(port)}
+			}
+			// healthy makes the world answer with a body no other world or phase produces and returns that body.
+			healthy := func(w *startRecTWorld, ver string) string {
+				w.setHealthy(ver, true)
+				return fmt.Sprintf(`{"ok":true,"supervisorVersion":%q,"proxyRecovery":true}`, ver)
+			}
+
+			gotAlloc := []allocation{
+				{World: "A", InBlock: inBlock(portA), Lock: startRecTLock(portA)},
+				{World: "B", InBlock: inBlock(portB), Lock: startRecTLock(portB)},
+			}
+			wantAlloc := []allocation{
+				{World: "A", InBlock: true, Lock: "held"},
+				{World: "B", InBlock: true, Lock: "held"},
+			}
+			if diff := gocmp.Diff(wantAlloc, gotAlloc); diff != "" || portA == portB {
+				t.Fatalf("allocation: public ports A=%d B=%d are not two distinct numbers of the block %d-%d whose shared lock this test holds (-want +got):\n%s", portA, portB, gatewaytest.PortBlockFirst, gatewaytest.PortBlockLast, diff)
+			}
+
+			// Observed before any setter runs: setHealthy reopens a missing listener, so a constructor that bound
+			// nothing, or bound elsewhere, must be caught here, while each world still serves its initial unhealthy
+			// answer from the listener the constructor opened.
+			gotFirst := []observed{observe("A", a, portA), observe("B", b, portB)}
+			wantFirst := []observed{
+				{World: "A", Listener: addrA, Reply: startRecTReply{Status: http.StatusServiceUnavailable, Body: `{"ok":false}`}, Lock: "held"},
+				{World: "B", Listener: addrB, Reply: startRecTReply{Status: http.StatusServiceUnavailable, Body: `{"ok":false}`}, Lock: "held"},
+			}
+			if diff := gocmp.Diff(wantFirst, gotFirst); diff != "" {
+				t.Fatalf("initial endpoint: a world's constructor did not leave its first listener bound to the reserved address, answering there with the initial unhealthy reply (-want +got):\n%s", diff)
+			}
+
+			bodyA := healthy(a, fmt.Sprintf("1.0.0+world-a.%d.initial", portA))
+			bodyB := healthy(b, fmt.Sprintf("1.0.0+world-b.%d.initial", portB))
+			gotInitial := []observed{observe("A", a, portA), observe("B", b, portB)}
+			wantInitial := []observed{
+				{World: "A", Listener: addrA, Reply: startRecTReply{Status: http.StatusOK, Body: bodyA}, Lock: "held"},
+				{World: "B", Listener: addrB, Reply: startRecTReply{Status: http.StatusOK, Body: bodyB}, Lock: "held"},
+			}
+			if diff := gocmp.Diff(wantInitial, gotInitial); diff != "" {
+				t.Fatalf("tagged reply: a world's listener at its reserved address does not answer with its own tagged reply (-want +got):\n%s", diff)
+			}
+
+			a.closeListener()
+			if lock := startRecTLock(portA); lock != "held" {
+				t.Fatalf("lost lease: after world A's explicit close the reservation of %d is %q, want held until the test ends", portA, lock)
+			}
+			if dial := startRecTDial(t, addrA); dial != "refused" {
+				t.Fatalf("retained listener: connect to %s after world A's explicit close = %q, want refused", addrA, dial)
+			}
+			if diff := gocmp.Diff(wantInitial[1], observe("B", b, portB)); diff != "" {
+				t.Fatalf("other world disturbed while world A is closed (-want +got):\n%s", diff)
+			}
+
+			bodyA = healthy(a, fmt.Sprintf("1.0.0+world-a.%d.reopened", portA))
+			wantReopened := observed{World: "A", Listener: addrA, Reply: startRecTReply{Status: http.StatusOK, Body: bodyA}, Lock: "held"}
+			if diff := gocmp.Diff(wantReopened, observe("A", a, portA)); diff != "" {
+				t.Fatalf("moved or wrong responder: world A's reopened listener does not answer with its own reply at the address saved before the close (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(wantInitial[1], observe("B", b, portB)); diff != "" {
+				t.Fatalf("other world disturbed after world A reopened (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
