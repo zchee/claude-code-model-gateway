@@ -405,6 +405,7 @@ func TestGatewayFixtureHelper(t *testing.T) {
 	}
 	pgroupTRegisterHelpers(helpers)
 	registerLifecycleHelper(helpers)
+	registerMigrationCrashHelpers(helpers)
 	if name := os.Getenv(fixtureBuiltinOverride); name != "" {
 		helpers[name] = func(t testing.TB, _ []string) { t.Fatal("replacement built-in helper was called") }
 	}

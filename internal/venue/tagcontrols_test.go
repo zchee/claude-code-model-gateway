@@ -350,16 +350,18 @@ func TestMain(m *testing.M) {
 
 func writeSentinel(t *testing.T, value string) {}
 `,
-	tagCtlTControlDir + "/default_test.go":   "//go:build !process\n\npackage control_test\n\nimport \"testing\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, \"default\") }\n",
-	tagCtlTControlDir + "/process_test.go":   "//go:build process && !rehearsal\n\npackage control_test\n\nimport \"testing\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, \"process\") }\n",
-	tagCtlTControlDir + "/rehearsal_test.go": "//go:build process && rehearsal\n\npackage control_test\n\nimport \"testing\"\n\nconst rehearsal = \"process,rehearsal\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, rehearsal) }\n",
-	tagCtlTControlDir + "/README.md":         "Venue negative control.\n",
+	tagCtlTControlDir + "/default_test.go":     "//go:build !process\n\npackage control_test\n\nimport \"testing\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, \"default\") }\n",
+	tagCtlTControlDir + "/process_test.go":     "//go:build process && !rehearsal && !containment\n\npackage control_test\n\nimport \"testing\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, \"process\") }\n",
+	tagCtlTControlDir + "/rehearsal_test.go":   "//go:build process && rehearsal\n\npackage control_test\n\nimport \"testing\"\n\nconst rehearsal = \"process,rehearsal\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, rehearsal) }\n",
+	tagCtlTControlDir + "/containment_test.go": "//go:build process && containment && !rehearsal\n\npackage control_test\n\nimport \"testing\"\n\nfunc TestSentinel(t *testing.T) { writeSentinel(t, \"process,containment\") }\n",
+	tagCtlTControlDir + "/README.md":           "Venue negative control.\n",
 }
 
 // TestTagControls reads the negative controls, the Makefile and the hosted
 // workflow as data. Every build-tag set the project builds must select one
-// sentinel test behind the venue guard, with the process and the rehearsal
-// sentinels under exactly the constraints the negative control requires; every tag set
+// sentinel test behind the venue guard, with the process, the rehearsal and the
+// containment sentinels under exactly the constraints the negative control
+// requires and the containment sentinel writing its tag set; every tag set
 // must be formatted, checked and linted; and the process suite's
 // prerequisites must be provisioned on both hosted runners only after a
 // successful attestation. The readers' own rows run the same observations on
@@ -394,6 +396,9 @@ func TestTagControls(t *testing.T) {
 	}
 	equivalent := func(want string, tags ...string) func(tagCtlTFS) (any, error) {
 		return func(src tagCtlTFS) (any, error) { return tagCtlTEquivalent(src, tags, want) }
+	}
+	text := func(tags ...string) func(tagCtlTFS) (any, error) {
+		return func(src tagCtlTFS) (any, error) { return tagCtlTSentinelText(src, tags) }
 	}
 	makeRun := func(target, tool string, want ...string) func(tagCtlTFS) (any, error) {
 		return func(src tagCtlTFS) (any, error) { return tagCtlTMakeRun(src, target, tool, want...) }
@@ -460,6 +465,12 @@ func TestTagControls(t *testing.T) {
 			observe: controls("process", "rehearsal"),
 			want:    1,
 		},
+		"success: the process and containment build of the controls selects one sentinel test": {
+			// Catches a containment build with no sentinel test, or with both the
+			// process and the containment sentinels.
+			observe: controls("process", "containment"),
+			want:    1,
+		},
 		"success: the default build of the controls enters through the venue guard": {
 			// Catches a default build whose entry point does not call the
 			// venue guard first, or that has no entry point.
@@ -477,11 +488,12 @@ func TestTagControls(t *testing.T) {
 			observe: entry("process", "rehearsal"),
 			want:    []string{"guarded by venue.Require"},
 		},
-		"success: the process sentinel is built exactly when process is set and rehearsal is not": {
+		"success: the process sentinel is built exactly when process is set and neither rehearsal nor containment is": {
 			// Catches the process sentinel left under the process tag alone,
-			// which the rehearsal build would also compile.
-			observe: equivalent("process && !rehearsal", "process"),
-			want:    "equivalent to process && !rehearsal",
+			// which the rehearsal build would also compile, or under process
+			// without rehearsal, which the containment build would also compile.
+			observe: equivalent("process && !rehearsal && !containment", "process"),
+			want:    "equivalent to process && !rehearsal && !containment",
 		},
 		"success: the rehearsal sentinel is built exactly when process and rehearsal are both set": {
 			// Catches a rehearsal sentinel under the rehearsal tag alone, which
@@ -489,6 +501,18 @@ func TestTagControls(t *testing.T) {
 			// when the rehearsal tag is set without the process tag.
 			observe: equivalent("process && rehearsal", "process", "rehearsal"),
 			want:    "equivalent to process && rehearsal",
+		},
+		"success: the containment sentinel is built exactly when process and containment are set and rehearsal is not": {
+			// Catches a containment sentinel that the rehearsal build would also
+			// compile, or one built under the containment tag without process.
+			observe: equivalent("process && containment && !rehearsal", "process", "containment"),
+			want:    "equivalent to process && containment && !rehearsal",
+		},
+		"success: the containment sentinel writes the process and containment tag set": {
+			// Catches a containment build that writes the process sentinel's
+			// text, which the negative control must never accept for it.
+			observe: text("process", "containment"),
+			want:    "process,containment",
 		},
 
 		// The Makefile: the invocations a recipe, or a repository script it
@@ -701,23 +725,38 @@ func TestTagControls(t *testing.T) {
 		},
 
 		// The control reader on fixtures.
-		"success: reader: the reference controls satisfy both constraint rows": {
+		"success: reader: the reference controls satisfy every constraint row": {
 			// Anchors the constraint rows on a control package that meets them.
 			observe: on(tagCtlTControlFixture, func(src tagCtlTFS) (any, error) {
-				a, err := tagCtlTEquivalent(src, []string{"process"}, "process && !rehearsal")
+				a, err := tagCtlTEquivalent(src, []string{"process"}, "process && !rehearsal && !containment")
 				if err != nil {
 					return nil, err
 				}
 				b, err := tagCtlTEquivalent(src, []string{"process", "rehearsal"}, "process && rehearsal")
-				return []string{a, b}, err
+				if err != nil {
+					return nil, err
+				}
+				c, err := tagCtlTEquivalent(src, []string{"process", "containment"}, "process && containment && !rehearsal")
+				return []string{a, b, c}, err
 			}),
-			want: []string{"equivalent to process && !rehearsal", "equivalent to process && rehearsal"},
+			want: []string{"equivalent to process && !rehearsal && !containment", "equivalent to process && rehearsal", "equivalent to process && containment && !rehearsal"},
 		},
 		"success: reader: a constraint spelled another way is the same constraint": {
 			// Catches a reader that compares constraint text rather than meaning.
 			observe: on(tagCtlTControlFixture.with(ctl+"/process_test.go", "process && !rehearsal", "!(rehearsal || !process)"),
-				equivalent("process && !rehearsal", "process")),
-			want: "equivalent to process && !rehearsal",
+				equivalent("process && !rehearsal && !containment", "process")),
+			want: "equivalent to process && !rehearsal && !containment",
+		},
+		"success: reader: the reference containment sentinel's text is read": {
+			// Anchors the sentinel text row on a control package that meets it.
+			observe: on(tagCtlTControlFixture, text("process", "containment")),
+			want:    "process,containment",
+		},
+		"success: reader: a sentinel text that is not one string literal is outside the subset": {
+			// Catches a reader that reads a text it cannot know, such as a named
+			// constant, as some other text.
+			observe: on(tagCtlTControlFixture, text("process", "rehearsal")),
+			wantErr: tagCtlTUnsupported,
 		},
 		"success: reader: a rehearsal sentinel under the rehearsal tag alone is caught": {
 			// Catches a reader that evaluates only the three real builds.
@@ -1325,12 +1364,12 @@ var (
 )
 
 // tagCtlTConstraintIdent reports whether a build constraint identifier is in
-// the subset the control rows evaluate: the two project tags, the platform
+// the subset the control rows evaluate: the three project tags, the platform
 // names and the compiler and cgo tags. A release, feature or other tool tag is
 // outside it.
 func tagCtlTConstraintIdent(name string) bool {
 	switch name {
-	case "process", "rehearsal", "cgo", "gc", "gccgo", "unix":
+	case "process", "rehearsal", "containment", "cgo", "gc", "gccgo", "unix":
 		return true
 	}
 	return slices.Contains(tagCtlTKnownOS, name) || slices.Contains(tagCtlTKnownArch, name)
@@ -1604,6 +1643,52 @@ func tagCtlTEquivalent(src tagCtlTFS, tags []string, want string) (string, error
 		}
 	}
 	return "equivalent to " + want, nil
+}
+
+// tagCtlTSentinelText selects the one sentinel file the build with tags
+// compiles and returns the text its TestSentinel writes: the value of the one
+// string literal it passes to writeSentinel as the only statement of its body.
+// Any other form, a named constant included, is outside the subset.
+func tagCtlTSentinelText(src tagCtlTFS, tags []string) (string, error) {
+	decls, err := tagCtlTSelect(src, tags)
+	if err != nil {
+		return "", err
+	}
+	if len(decls.Sentinels) != 1 {
+		return fmt.Sprintf("the build selects %d sentinel files", len(decls.Sentinels)), nil
+	}
+	name := decls.Sentinels[0]
+	files, err := tagCtlTControlFiles(src)
+	if err != nil {
+		return "", err
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), name, files[name], parser.SkipObjectResolution)
+	if err != nil {
+		return "", err
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name.Name != "TestSentinel" || !tagCtlTSignature(file, fn, "T") || fn.Body == nil || len(fn.Body.List) != 1 {
+			continue
+		}
+		stmt, ok := fn.Body.List[0].(*ast.ExprStmt)
+		if !ok {
+			break
+		}
+		call, ok := stmt.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 2 {
+			break
+		}
+		if fun, ok := call.Fun.(*ast.Ident); !ok || fun.Name != "writeSentinel" {
+			break
+		}
+		lit, ok := call.Args[1].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			break
+		}
+		return strconv.Unquote(lit.Value)
+	}
+	return "", fmt.Errorf("%s: the sentinel text of %s is not one string literal passed to writeSentinel", tagCtlTUnsupported, name)
 }
 
 // tagCtlTNode is one node of the YAML subset the workflow rows read: block

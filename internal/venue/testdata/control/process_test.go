@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build process && !rehearsal
+//go:build process && !rehearsal && !containment
 
 package control_test
 
