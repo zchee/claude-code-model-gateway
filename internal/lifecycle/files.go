@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -175,6 +176,43 @@ func (f Files) StartupFailure(pid int, generation string) (string, bool) {
 		return "", false
 	}
 	return *v.Message, true
+}
+
+// ErrNoStartupFailure means StartupFailureWithin answered in time without a usable matching cause: the record is
+// absent, names another process or generation, has no or an empty generation, or is unreadable, not a regular file,
+// malformed or larger than its bound. It establishes neither that the process nor that the file is absent.
+var ErrNoStartupFailure = errors.New("no startup-failure record matches the process and its generation")
+
+// ErrStartupFailureCutoff means StartupFailureWithin's deadline had been reached at one of its checks while the caller
+// was still live. Every such error also matches context.DeadlineExceeded, and it establishes neither a match nor its
+// absence.
+var ErrStartupFailureCutoff = errors.New("the startup-failure lookup reached its deadline")
+
+// errStartupFailureWithinUnimplemented is the refusal of the declaration that precedes the implementation.
+var errStartupFailureWithinUnimplemented = errors.New("lifecycle: StartupFailureWithin is not implemented")
+
+// StartupFailureWithin returns the message of the startup-failure record of process pid in generation, with one
+// bounded synchronous read, for a caller that has until the absolute deadline. Only a record naming that exact process
+// number and that exact nonempty generation, with a message, matches; an empty asked generation matches nothing. The
+// legacy StartupFailure keeps its own rules.
+//
+// The read takes at most 65537 bytes: a record of up to 65536 bytes, the whole serialized record, is decoded, and a
+// longer one is not decoded at all, not even its first bytes, and is no match. This bound is a resource policy of this
+// lookup, not a limit of the record's writer: a larger valid cause is unavailable here.
+//
+// The deadline is compared with readings of the Files clock (time.Now when Now is nil), in the same time domain, with
+// no allowance of its own; a reading at or after the deadline is late. Before the read and after it, with no evidence
+// handed back in between, a clock reading is taken and then the caller's context is checked: an ended caller wins and
+// the error matches both the context's error and its cause; otherwise a late reading returns an error matching
+// ErrStartupFailureCutoff and context.DeadlineExceeded. The second check follows every outcome of the read, an absent
+// or unreadable record included, after the file is closed and the bytes are decoded, and nothing is handed back
+// without it. A timely answer without a match matches ErrNoStartupFailure. A consumer honours the original caller's end
+// before classifying a cutoff or no match by these sentinels, because the caller's cause may itself wrap them: ended
+// original caller first, then the cutoff, then a timely no match, and a match is used only while the original caller
+// is still live. A refusal returns no message. No reader outlives the call, and an in-flight read is not
+// interrupted.
+func (f Files) StartupFailureWithin(ctx context.Context, deadline time.Time, pid int, generation string) (string, error) {
+	return "", errStartupFailureWithinUnimplemented
 }
 
 // truthyChild applies the JavaScript test before JSON.stringify converts infinities to null.
