@@ -42,11 +42,19 @@ type Reader[H any] struct {
 	Warn        io.Writer
 	FetchHealth func(context.Context, uint16) *H
 	HealthOK    func(*H) bool
+	// ReadOnly makes the reading change nothing it observes: the holder is classified with Authority.ObserveReadOnly,
+	// an unowned port's guardian record is read with Store.ReadAuthoritativeReadOnly, and a record whose process is
+	// proven gone or replaced is shown as no supervisor but is neither retired nor reported on Warn. The zero value
+	// reads and retires as Authority.Resolve and the store's ordinary reads do.
+	ReadOnly bool
 }
 
 // Result is one reading's evidence together with the usable guardian record selected for a replace-stop, if any.
 type Result[H any] struct {
-	Owner             ownership.Owner
+	Owner ownership.Owner
+	// Affirmative is set, on a read-only reading only, when Owner rests on affirmative evidence of the current holder
+	// (ownership.Observation); it is false whenever the classification failed and Owner was replaced here.
+	Affirmative       bool
 	Health            *H
 	RecordedPID       int
 	RecordedStartedAt string
@@ -54,7 +62,8 @@ type Result[H any] struct {
 }
 
 // Collect classifies the public port holder and fetches health concurrently, then reads and checks any unowned
-// guardian record once, retiring it if proven gone and otherwise returning it in Expected for callers that replace it.
+// guardian record once, retiring it if proven gone (unless the reader is read-only) and otherwise returning it in
+// Expected for callers that replace it.
 func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 	resolveCtx, cancelResolve := context.WithCancel(ctx)
 	defer cancelResolve()
@@ -62,6 +71,7 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 	defer cancelFetch()
 	var (
 		owner                    ownership.Owner
+		affirmative              bool
 		err                      error
 		health                   *H
 		resolvePanic, fetchPanic any
@@ -77,6 +87,12 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 					cancelFetch()
 				}
 			}()
+			if r.ReadOnly {
+				var observed ownership.Observation
+				observed, err = r.Authority.ObserveReadOnly(resolveCtx, recordName, r.PublicPort)
+				owner, affirmative = observed.Owner, observed.Affirmative
+				return
+			}
 			owner, err = r.Authority.Resolve(resolveCtx, recordName, r.PublicPort)
 		})
 	}
@@ -102,6 +118,7 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 	if err != nil {
 		// Every failed classification is one holder that could not be established, whatever the error returned
 		// beside it.
+		affirmative = false
 		observed := "unknown"
 		if owner.PID != 0 {
 			observed = strconv.Itoa(owner.PID)
@@ -130,7 +147,7 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 		if ctx.Err() != nil {
 			break
 		}
-		if rec, ok := readGuardian(ctx, r.Authority); ok {
+		if rec, ok := readGuardian(ctx, r.Authority, r.ReadOnly); ok {
 			pid, startedAt, kept := sampleGuardian(ctx, r, rec)
 			recordedPID = pid
 			recordedStartedAt = startedAt
@@ -141,6 +158,7 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 	}
 	return Result[H]{
 		Owner:             owner,
+		Affirmative:       affirmative,
 		Health:            health,
 		RecordedPID:       recordedPID,
 		RecordedStartedAt: recordedStartedAt,
@@ -148,7 +166,11 @@ func Collect[H any](ctx context.Context, r Reader[H]) Result[H] {
 	}
 }
 
-func readGuardian(ctx context.Context, auth ownership.Authority) (procinfo.Record, bool) {
+func readGuardian(ctx context.Context, auth ownership.Authority, readOnly bool) (procinfo.Record, bool) {
+	if readOnly {
+		rec, err := auth.Records.ReadAuthoritativeReadOnly(ctx, recordName)
+		return rec, err == nil
+	}
 	rec, err := auth.Records.ReadContext(ctx, recordName)
 	if err != nil && !errors.Is(err, procinfo.ErrMirrorRepair) {
 		return procinfo.Record{}, false
@@ -190,14 +212,18 @@ func sampleGuardian[H any](ctx context.Context, r Reader[H], rec procinfo.Record
 	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		retireGuardian(ctx, r.Authority, r.Warn, rec, fmt.Sprintf("PID %d is gone", rec.PID))
+		if !r.ReadOnly {
+			retireGuardian(ctx, r.Authority, r.Warn, rec, fmt.Sprintf("PID %d is gone", rec.PID))
+		}
 		return 0, "", false
 	case err == nil && rec.StartToken != "" && id.StartToken != "" && id.StartToken != rec.StartToken:
 		command := strings.Join(id.Argv, " ")
 		if command == "" {
 			command = "not a gateway process"
 		}
-		retireGuardian(ctx, r.Authority, r.Warn, rec, fmt.Sprintf("PID %d no longer belongs to this gateway: %s", rec.PID, command))
+		if !r.ReadOnly {
+			retireGuardian(ctx, r.Authority, r.Warn, rec, fmt.Sprintf("PID %d no longer belongs to this gateway: %s", rec.PID, command))
+		}
 		return 0, "", false
 	}
 	return rec.PID, rec.StartedAt, true

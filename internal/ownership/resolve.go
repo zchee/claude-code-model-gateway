@@ -47,6 +47,10 @@ type finding struct {
 	record procinfo.Record
 	// root is the install root Legacy returned for a Foreign or LegacyNode holder.
 	root string
+	// affirmative is set only on a finding that classify made from one readable sample of the holder, its command line
+	// included, before the deadline: the holder of this very inspection, positively observed. It is never inferred from
+	// the other fields, and it is false on every refusal, timeout and holder kept from an earlier inspection.
+	affirmative bool
 }
 
 // resolver inspects one port within one deadline, fixed on entry to Resolve or ResolveReadOnly: the earlier of the
@@ -69,11 +73,19 @@ type resolver struct {
 }
 
 func (a Authority) resolve(ctx context.Context, name string, port uint16, readOnly bool) (Owner, error) {
+	owner, _, err := a.observe(ctx, name, port, readOnly)
+	return owner, err
+}
+
+// observe is resolve that also reports whether the Owner rests on affirmative evidence of the current holder: the
+// final inspection's own readable sample of it, classified before the deadline, and not reduced by the caller's
+// cancellation. The Owner and the error are exactly resolve's; the flag grants nothing.
+func (a Authority) observe(ctx context.Context, name string, port uint16, readOnly bool) (Owner, bool, error) {
 	// The start is the first thing taken, so that neither the validation nor a slow configuration lookup moves the
 	// deadline: the time they take is spent from the budget.
 	entry := time.Now()
 	if port == 0 {
-		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of port 0: %w", fs.ErrInvalid)
+		return Owner{Class: Unknown}, false, fmt.Errorf("resolve the owner of port 0: %w", fs.ErrInvalid)
 	}
 	// The read-only resolution also refuses a NUL byte in the root or the name, at this same point; Resolve keeps the
 	// store's ordinary validation.
@@ -82,7 +94,7 @@ func (a Authority) resolve(ctx context.Context, name string, port uint16, readOn
 		validate = a.Records.validateReadOnly
 	}
 	if err := validate(name); err != nil {
-		return Owner{Class: Unknown}, fmt.Errorf("resolve the owner of :%d against record %q: %w", port, name, err)
+		return Owner{Class: Unknown}, false, fmt.Errorf("resolve the owner of :%d against record %q: %w", port, name, err)
 	}
 	// The configuration is read only once the request is known to be valid. One absolute deadline covers both
 	// inspections; the retry never derives a new one.
@@ -101,21 +113,21 @@ func (a Authority) resolve(ctx context.Context, name string, port uint16, readOn
 	// (lib/process-supervision.js:589-596). The retry's Ours counts only for the holder the first inspection saw.
 	first := r.inspect()
 	if first.class != Unknown {
-		return r.owner(first)
+		return r.observed(first)
 	}
 	if r.expired() {
 		// An inconclusive inspection with no budget left for its retry ends as the budget's end, not as what the
 		// inspection could not tell.
-		first.kind = timedOut
-		return r.owner(first)
+		first.kind, first.affirmative = timedOut, false
+		return r.observed(first)
 	}
 	retry := r.inspect()
 	switch retry.class {
 	case Unowned, Foreign, LegacyNode, PortOwned:
-		return r.owner(retry)
+		return r.observed(retry)
 	case Ours:
 		if retry.pid == first.pid {
-			return r.owner(retry)
+			return r.observed(retry)
 		}
 	}
 	combined := finding{class: Unknown, pid: first.pid, image: first.image}
@@ -123,9 +135,18 @@ func (a Authority) resolve(ctx context.Context, name string, port uint16, readOn
 		combined.pid, combined.image = retry.pid, retry.image
 	}
 	if retry.class == Unknown {
-		combined.kind = retry.kind
+		// Only the retry's own reading of the holder it found is evidence of the current holder; a holder the first
+		// inspection saw, or one the retry classified as ours under another number, is not.
+		combined.kind, combined.affirmative = retry.kind, retry.affirmative
 	}
-	return r.owner(combined)
+	return r.observed(combined)
+}
+
+// observed renders f as owner does and reports whether the rendered Owner is f's affirmative finding: a finding that
+// owner reduced because the caller was cancelled is not.
+func (r *resolver) observed(f finding) (Owner, bool, error) {
+	o, err := r.owner(f)
+	return o, f.affirmative && err == nil, err
 }
 
 // expired reports whether the caller's context or the resolution's own has ended, or the clock has reached the
@@ -240,7 +261,7 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 	if len(id.Argv) == 0 {
 		return finding{class: Unknown, pid: id.PID, image: id.Image.Path, kind: hiddenCommand}
 	}
-	unknown := finding{class: Unknown, pid: id.PID, image: id.Image.Path, kind: unidentified}
+	unknown := finding{class: Unknown, pid: id.PID, image: id.Image.Path, kind: unidentified, affirmative: true}
 	var record procinfo.Record
 	var err error
 	if r.readOnly {
@@ -255,7 +276,7 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 	}
 	if err == nil && record.PID == id.PID {
 		if contradiction(record, id) == "" && record.Port == r.port {
-			return finding{class: Ours, pid: id.PID, image: id.Image.Path, record: record}
+			return finding{class: Ours, pid: id.PID, image: id.Image.Path, record: record, affirmative: true}
 		}
 		return unknown
 	}
@@ -268,10 +289,10 @@ func (r *resolver) classify(id procinfo.Identity) finding {
 		return unknown
 	case ours:
 		reason := fmt.Sprintf("refusing to stop PID %d on :%d; it is the Node model-gateway of this install, not this gateway; stop it with its own command; left the listener untouched", id.PID, r.port)
-		return finding{class: LegacyNode, pid: id.PID, image: id.Image.Path, reason: reason, root: root}
+		return finding{class: LegacyNode, pid: id.PID, image: id.Image.Path, reason: reason, root: root, affirmative: true}
 	}
 	reason := fmt.Sprintf("refusing to stop PID %d on :%d; it belongs to a different install root (%s), not %s", id.PID, r.port, root, current)
-	return finding{class: Foreign, pid: id.PID, image: id.Image.Path, reason: reason, root: root}
+	return finding{class: Foreign, pid: id.PID, image: id.Image.Path, reason: reason, root: root, affirmative: true}
 }
 
 // owner renders a finding. A cancelled caller is reported as an error beside an Unknown owner, also when it was

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -223,10 +224,12 @@ type rawModelRow struct {
 	maxInputNumeric bool
 }
 
+// fetchModelsEndpoint reads one /v1/models listing. A redirect is never followed: its answer is a listing that is not
+// available, never evidence of where the listing came from.
 func fetchModelsEndpoint(ctx context.Context, endpoint string, timeout time.Duration) (rows []rawModelRow, ids []string, rawData jsontext.Value, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client := &http.Client{Transport: checkTransport}
+	client := &http.Client{Transport: checkTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, nil, nil, err
@@ -238,14 +241,21 @@ func fetchModelsEndpoint(ctx context.Context, endpoint string, timeout time.Dura
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody+1))
+	return parseModelsAnswer(resp.StatusCode, body, err)
+}
+
+// parseModelsAnswer projects one completed /v1/models exchange, its status, the body bytes read (at most maxHTTPBody
+// plus one) and the error that ended the read, onto a listing. It reads nothing itself, so an answer that another read
+// already took is used as it is.
+func parseModelsAnswer(status int, body []byte, err error) (rows []rawModelRow, ids []string, rawData jsontext.Value, _ error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if len(body) > maxHTTPBody {
 		return nil, nil, nil, errors.New("response too large")
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if status != http.StatusOK {
+		return nil, nil, nil, fmt.Errorf("HTTP %d", status)
 	}
 	var payload struct {
 		Data jsontext.Value `json:"data"`
@@ -390,6 +400,7 @@ func reportProxyProviders(
 	studioState *localprov.StudioState,
 	shimRows []rawModelRow,
 	policyResolver policy.Resolver,
+	node bool,
 ) {
 	proxyCfgDir, _ := resolver.ProxyConfigDir()
 	msgOpts := readiness.ProviderMessageOptions{
@@ -411,13 +422,30 @@ func reportProxyProviders(
 		if p == "local" || p == "lmstudio" {
 			subject = "server"
 		}
-		logf("proxy %s %s: %s", p, subject, readiness.DescribeProviderAuth(p, authStates[p], msgOpts))
+		description := readiness.DescribeProviderAuth(p, authStates[p], msgOpts)
+		if node {
+			description = withoutGoCommands(description, stableCmd)
+		}
+		logf("proxy %s %s: %s", p, subject, description)
 		if p == "local" {
 			if mismatch := localWindowMismatch(shimRows, llamaState, policyResolver, lookup); mismatch != "" {
 				logf("proxy local window: %s", mismatch)
 			}
 		}
 	}
+}
+
+// withoutGoCommands replaces, in a provider description, the stable Go binary's restart and setup sentences with the
+// offline migration runbook: on this install's Node gateway the provider's own sign-in and server help stays, but no
+// line tells the operator to change the Go installation or to restart a gateway that is not the one serving.
+func withoutGoCommands(description, stableCmd string) string {
+	command := "`\"" + stableCmd + "\""
+	restart := "restart the gateway: " + command + " stop`, then " + command + " start`."
+	return strings.NewReplacer(
+		", then "+restart, ". "+runbook,
+		" Then "+restart, " "+runbook,
+		"Run "+command+" setup`.", runbook,
+	).Replace(description)
 }
 
 func localWindowMismatch(shimRows []rawModelRow, state *localprov.LlamaState, policyResolver policy.Resolver, lookup config.LookupEnv) string {
@@ -537,6 +565,7 @@ func reportCatalogAndDiscoveryCache(
 	shimRows []rawModelRow,
 	shimErr error,
 	policyResolver policy.Resolver,
+	node bool,
 ) {
 	catalogPath := filepath.Join(stateDir, "catalog.json")
 	if _, doc, ok := readWireJSON(catalogPath, maxStateBytes); ok {
@@ -653,26 +682,43 @@ func reportCatalogAndDiscoveryCache(
 		summary = fmt.Sprintf("%s, %d models", age, len(cachedModels))
 	}
 	logf("discovery cache: %s; %s; %s", cachePath, summary, state)
-	if state == "stale" && expectedBaseURL != legacyBaseURL {
+	switch {
+	case state != "stale" || expectedBaseURL == legacyBaseURL:
+	case node:
+		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login%s", runbookRemedy)
+	default:
 		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login; run ensure or restart after the gateway updates it.")
 	}
 }
 
-func reportPins(logf, errf func(string, ...any), store wiring.Store, in pins.Inputs) bool {
+// reportPins reports the effective pins and the registered projects' pin disagreements, and whether a disagreement or
+// an unusable pin inventory fails. The inventory is read strictly and without rewriting the registry: a registry that
+// cannot be read is reported with its path and cause, never taken for an empty one.
+func reportPins(logf, errf func(string, ...any), store wiring.Store, in pins.Inputs, registry string, node bool) bool {
 	effective := in.Effective()
 	for _, alias := range [...]string{"opus", "sonnet", "fable"} {
 		pin := effective[alias]
 		newest := cmp.Or(pin.Newest, "unavailable")
 		logf("Claude %s pin: %s (%s); newest catalog: %s", alias, pin.Value, pinProvenance(pin), newest)
 		if sign, ok := pins.Compare(pin.Newest, pin.Value); pin.Source == "override" && ok && sign == 1 {
-			logf("%s pinned by override to %s; catalog has %s; pin --%s default follows the catalog", alias, pin.Value, pin.Newest, alias)
+			if node {
+				// The notice stays a fact: the pin command writes through the Go gateway.
+				logf("%s pinned by override to %s; catalog has %s", alias, pin.Value, pin.Newest)
+			} else {
+				logf("%s pinned by override to %s; catalog has %s; pin --%s default follows the catalog", alias, pin.Value, pin.Newest, alias)
+			}
 		}
 	}
-	disagreements, pruned, err := store.PinDisagreements()
+	disagreements, pruned, err := store.StrictPinDisagreements()
 	for _, p := range pruned {
 		logf("pruned registered project %s: %s", p.Project, p.Reason)
 	}
 	if err != nil {
+		cause := err
+		if pe, ok := errors.AsType[*fs.PathError](err); ok && pe.Err != nil {
+			registry, cause = pe.Path, pe.Err
+		}
+		errf("model-gateway: ERROR: cannot read registered project pin inventory in %s: %s.", strconv.Quote(registry), strconv.Quote(cmp.Or(cause.Error(), "unknown error")))
 		return true
 	}
 	for _, d := range disagreements {
@@ -739,7 +785,7 @@ func reportLiveShimModelPolicy(
 	windows policy.Windows,
 	shimIDs []string,
 	shimErr error,
-	legacyPreMigration bool,
+	legacy legacyView,
 ) bool {
 	if shimErr != nil {
 		logf("live shim model ids: unavailable (%s)", shimErr.Error())
@@ -747,6 +793,10 @@ func reportLiveShimModelPolicy(
 		return false
 	}
 	rows := reportModelWindowPolicy(logf, call, lookup, stateDir, pinInputs, policyResolver, windows, shimIDs)
+	if legacy.waived {
+		logf("live shim model ids: not applicable to legacy-node")
+		return false
+	}
 	expectedSet := map[string]bool{}
 	var expectedOrder []string
 	for _, r := range rows {
@@ -778,15 +828,12 @@ func reportLiveShimModelPolicy(
 		logf("live shim model ids: PASS (match the installed policy)")
 		return false
 	}
-	if legacyPreMigration {
-		logf("live shim model ids: pre-migration shim differs from installed policy; missing: %s; extra: %s (expected until migration replaces the shim).",
-			cmp.Or(strings.Join(missing, ", "), "none"),
-			cmp.Or(strings.Join(extra, ", "), "none"))
-		return false
+	missingCSV, extraCSV := cmp.Or(strings.Join(missing, ", "), "none"), cmp.Or(strings.Join(extra, ", "), "none")
+	if legacy.node {
+		errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s%s", strconv.Quote(missingCSV), strconv.Quote(extraCSV), runbookRemedy)
+		return true
 	}
-	errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.",
-		cmp.Or(strings.Join(missing, ", "), "none"),
-		cmp.Or(strings.Join(extra, ", "), "none"))
+	errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.", missingCSV, extraCSV)
 	return true
 }
 

@@ -128,6 +128,93 @@ func proxyModelsAnswering(ctx context.Context, probe ProxyAuthProbe) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// ListingBudget bounds the one /v1/models request that ProbeProxyAndAuthAnswer shares with a caller that also reads
+// the listing. A bound below the check's own (two seconds, 1 MiB) is raised to it, so the check never sees less than
+// ProbeProxyAndAuth would.
+type ListingBudget struct {
+	// Timeout bounds the whole exchange, from the request to the end of the body.
+	Timeout time.Duration
+	// MaxBody is the most body bytes the caller accepts; one more byte is read so that a longer body shows as such.
+	MaxBody int64
+}
+
+// ProxyModelsAnswer is the one completed /v1/models exchange of ProbeProxyAndAuthAnswer, for a caller that reads the
+// listing from it instead of asking the endpoint again. It is evidence of what answered on that URL only.
+type ProxyModelsAnswer struct {
+	// URL is the URL that was asked; it is empty when no request was attempted.
+	URL string
+	// Attempted is set when the request was made: the proxy binary was present and a URL was configured. An attempt
+	// that failed is still the one answer; nothing asks again.
+	Attempted bool
+	// StatusCode is the status of the answer, or zero when Err ended the exchange before one arrived. A redirect is
+	// never followed, so a 3xx status is the answer itself.
+	StatusCode int
+	// Body holds the bytes read, at most the budget's MaxBody plus one.
+	Body []byte
+	// Err is the error of the request or of reading the body, the budget's end included.
+	Err error
+}
+
+// ProbeProxyAndAuthAnswer checks as ProbeProxyAndAuth does, binary presence first and then /v1/models and codex auth
+// status in parallel, joined before it returns, but its one /v1/models request never follows a redirect, runs within
+// listing's bounds and is returned beside the result. The result's ProxyModels keeps the check's own projection of
+// that answer: a 200 whose whole body, at most 1 MiB, arrived within two seconds of the request, whatever the body
+// holds. The answer is the zero ProxyModelsAnswer when no request was attempted.
+func ProbeProxyAndAuthAnswer(ctx context.Context, probe ProxyAuthProbe, listing ListingBudget) (ProxyAuthResult, ProxyModelsAnswer) {
+	var (
+		result ProxyAuthResult
+		answer ProxyModelsAnswer
+	)
+	if probe.ProxyBinary == "" {
+		return result, answer
+	}
+	if _, err := os.Stat(probe.ProxyBinary); err != nil {
+		return result, answer
+	}
+	result.ProxyBinary = true
+	var wg sync.WaitGroup
+	wg.Go(func() { answer, result.ProxyModels = proxyModelsAnswer(ctx, probe, listing) })
+	wg.Go(func() { result.CodexAuth = codexAuthenticated(ctx, probe) })
+	wg.Wait()
+	return result, answer
+}
+
+// proxyModelsAnswer makes the one /v1/models request of ProbeProxyAndAuthAnswer and reports, beside the answer,
+// whether it is the answer the shared check requires.
+func proxyModelsAnswer(ctx context.Context, probe ProxyAuthProbe, listing ListingBudget) (ProxyModelsAnswer, bool) {
+	if probe.ProxyModelsURL == "" {
+		return ProxyModelsAnswer{}, false
+	}
+	answer := ProxyModelsAnswer{URL: probe.ProxyModelsURL, Attempted: true}
+	start := time.Now()
+	checkBy := start.Add(proxyModelsTimeout)
+	ctx, cancel := context.WithDeadline(ctx, start.Add(max(listing.Timeout, proxyModelsTimeout)))
+	defer cancel()
+	var transport http.RoundTripper = checkTransport
+	if probe.Client != nil && probe.Client.Transport != nil && probe.Client.Transport != http.DefaultTransport {
+		transport = probe.Client.Transport
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probe.ProxyModelsURL, http.NoBody)
+	if err != nil {
+		answer.Err = err
+		return answer, false
+	}
+	req.Header.Set("User-Agent", "model-gateway")
+	resp, err := client.Do(req)
+	if err != nil {
+		answer.Err = err
+		return answer, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	answer.StatusCode = resp.StatusCode
+	answer.Body, answer.Err = io.ReadAll(io.LimitReader(resp.Body, max(listing.MaxBody, maxProxyModelsBody)+1))
+	// The check's projection is that of proxyModelsAnswering: the whole body within its own size bound and its own
+	// time bound, and a 200, whatever the body holds.
+	answered := answer.Err == nil && len(answer.Body) <= maxProxyModelsBody && time.Now().Before(checkBy) && resp.StatusCode == http.StatusOK
+	return answer, answered
+}
+
 // followCheckRedirect follows a redirect as the source's fetch helper does, without a Referer naming
 // the previous URL and never to a target that carries credentials.
 func followCheckRedirect(req *http.Request, via []*http.Request) error {

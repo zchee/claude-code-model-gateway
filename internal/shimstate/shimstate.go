@@ -109,6 +109,9 @@ type Shim struct {
 	Since string
 	// Owner is the classified holder the reading was decided on.
 	Owner ownership.Owner
+	// OwnerAffirmative is set, on a read-only reading only, when Owner rests on affirmative evidence of the port's
+	// current holder (ownership.Observation). It is diagnostic evidence and grants nothing.
+	OwnerAffirmative bool
 	// Health is the health document the reading was decided on, or nil.
 	Health *Health
 }
@@ -399,6 +402,9 @@ type Reader struct {
 	HealthPort uint16
 	// Warn receives the lines that report a retired record; nil discards them.
 	Warn io.Writer
+	// ReadOnly takes a reading that changes nothing it observes: the classification writes nothing, and a record whose
+	// process is gone is shown as no supervisor without being retired. The zero value reads as described on Read.
+	ReadOnly bool
 }
 
 // Read takes one reading: it classifies the public port's holder and reads the health document concurrently, then
@@ -427,10 +433,13 @@ func (r Reader) Read(ctx context.Context) Shim {
 		Warn:        r.Warn,
 		FetchHealth: FetchHealth,
 		HealthOK:    func(h *Health) bool { return h != nil && h.OK },
+		ReadOnly:    r.ReadOnly,
 	})
-	return Decide(Evidence{
+	s := Decide(Evidence{
 		Owner:    res.Owner,
 		Health:   res.Health,
 		Recorded: Recorded{PID: res.RecordedPID, StartedAt: res.RecordedStartedAt},
 	})
+	s.OwnerAffirmative = res.Affirmative
+	return s
 }
