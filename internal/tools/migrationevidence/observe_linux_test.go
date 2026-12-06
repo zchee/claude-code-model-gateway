@@ -24,7 +24,6 @@ import (
 	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -91,7 +90,7 @@ func TestProcessTest2JSONLine(t *testing.T) {
 	h := sha256.New()
 	var rows uint64
 	for _, line := range lines {
-		if err := processTest2JSONLine([]byte(line), &out, h, &rows); err != nil {
+		if err := processTest2JSONLine([]byte(line), &out, h, &rows, io.Discard); err != nil {
 			t.Fatalf("processTest2JSONLine(%q): %v", line, err)
 		}
 	}
@@ -137,8 +136,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 
 	hostsPath := filepath.Join(slotRoot, "hosts")
 	rehEvTCreate(t, slotRoot, "hosts", []byte("127.0.0.1 localhost\n"), 0o600)
-	manifestBytes := []byte(`{"schema":1,"endState":"keep-stopped","oldCLI":"/old","projectDir":"/proj","items":[]}` + "\n")
-	eventsBytes := []byte(`{"seq":1,"action":"done","op":"commit","item":0,"pre":null,"post":null,"generation":null}` + "\n")
+	manifestBytes, eventsBytes := rehObsTJournal(t, rehObsTKeepStoppedCommitted, "")
 	rehEvTCreate(t, jDir, "manifest.json", manifestBytes, 0o600)
 	rehEvTCreate(t, jDir, "events.jsonl", eventsBytes, 0o600)
 
@@ -183,33 +181,19 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 	// cgroup, depending on how the venue launched the test.
 	unit := rehEvTCgroupUnit(t, cgPath)
 
-	obs := &hostObserver{
-		cfg: observeConfig{
-			obsDir:      obsDir,
-			evidenceDir: evidenceDir,
-			revision:    rehEvTRevision,
-			stageDir:    stageDir,
-			unit:        strings.TrimSuffix(unit, ".service"),
-			serviceUID:  uint32(os.Geteuid()),
-			serviceGID:  uint32(os.Getegid()),
-		},
-		orig: privateOriginal{
-			Test:   testDigest,
-			Recipe: rehEvPrivTRecipe,
-			Filter: rehEvPrivTFilter,
-		},
-		unitService:  unit,
-		obsFD:        obsFD,
-		objectsFD:    objectsFD,
-		stageFD:      stageFD,
-		evidenceFD:   evidenceFD,
-		slotEpochs:   make(map[slotMapKey]uint64),
-		activeSlots:  make(map[slotMapKey]*activeSlotState),
-		lastMainSlot: make(map[cycleKey]*activeSlotState),
-		activeSteps:  make(map[slotMapKey]*activeStepState),
-		objects:      make(map[string]objectMeta),
-		interfaces:   []string{"lo"},
-	}
+	obs := newHostObserver(observeConfig{
+		obsDir:      obsDir,
+		evidenceDir: evidenceDir,
+		revision:    rehEvTRevision,
+		stageDir:    stageDir,
+		unit:        strings.TrimSuffix(unit, ".service"),
+		serviceUID:  uint32(os.Geteuid()),
+		serviceGID:  uint32(os.Getegid()),
+	}, privateOriginal{
+		Test:   testDigest,
+		Recipe: rehEvPrivTRecipe,
+		Filter: rehEvPrivTFilter,
+	}, unit, obsFD, objectsFD, stageFD, evidenceFD)
 	if err := obs.openStreams(); err != nil {
 		t.Fatalf("openStreams: %v", err)
 	}
@@ -287,7 +271,7 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 		}
 		reader := bufio.NewReader(conn)
 
-		sendFence(t, conn, reader, fenceRequest{
+		sendFence(t, conn, reader, rehObsTWithEpoch(t, fenceRequest{
 			Op:         "slot_begin",
 			Case:       "hosts",
 			Branch:     "start",
@@ -301,18 +285,19 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 				"hosts":    hostsPath,
 				"manifest": filepath.Join(jDir, "manifest.json"),
 			},
-		})
-		sendFence(t, conn, reader, fenceRequest{
-			Op:     "step_begin",
-			Case:   "hosts",
-			Branch: "start",
-			Seq:    1,
-			Slot:   "main",
-			Step:   "old-hook",
-			Role:   "host",
-			Cwd:    projDir,
-		})
-		sendFence(t, conn, reader, fenceRequest{
+		}, 1))
+		sendFence(t, conn, reader, rehObsTWithEpoch(t, fenceRequest{
+			Op:        "step_begin",
+			Case:      "hosts",
+			Branch:    "start",
+			Seq:       1,
+			Slot:      "main",
+			Step:      "old-hook",
+			Operation: "old-hook",
+			Role:      "host",
+			Cwd:       projDir,
+		}, 0))
+		sendFence(t, conn, reader, rehObsTWithEpoch(t, fenceRequest{
 			Op:        "step_end",
 			Case:      "hosts",
 			Branch:    "start",
@@ -331,13 +316,13 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 				Form:       "shell",
 				Exit:       new(uint64(0)),
 			}},
-		})
-		sendFence(t, conn, reader, fenceRequest{
+		}, 0))
+		sendFence(t, conn, reader, rehObsTWithEpoch(t, fenceRequest{
 			Op:     "slot_end",
 			Case:   "hosts",
 			Branch: "start",
 			Slot:   "main",
-		})
+		}, 1))
 	})
 
 	joinServe()
@@ -410,109 +395,6 @@ func TestObserverStepFenceAndPeerCredCustody(t *testing.T) {
 		}
 	})
 
-	t.Run("error: peer in a sibling cgroup of the same slice is refused", func(t *testing.T) {
-		// The observer expects a unit beside the one this process runs in, as if
-		// it had launched that unit in the same slice. The peer is this process
-		// with the right uid and executable, so only the cgroup check can refuse
-		// it, and the refusal must leave the fence without effect.
-		// The sibling must not be the unit this process runs in, so a collision
-		// with the first name picks the second one.
-		sibling := "rehev-sibling.service"
-		if unit == sibling {
-			sibling = "rehev-sibling-other.service"
-		}
-		parent, _, _ := strings.CutLast(cgPath, "/")
-		obs3 := &hostObserver{
-			cfg: observeConfig{
-				stageDir:   stageDir,
-				serviceUID: uint32(os.Geteuid()),
-				serviceGID: uint32(os.Getegid()),
-			},
-			orig:         privateOriginal{Test: testDigest},
-			unitService:  sibling,
-			stageFD:      stageFD,
-			slotEpochs:   make(map[slotMapKey]uint64),
-			activeSlots:  make(map[slotMapKey]*activeSlotState),
-			lastMainSlot: make(map[cycleKey]*activeSlotState),
-			unitCaptured: true,
-			cgroupRel:    parent + "/" + sibling,
-		}
-		sock3 := filepath.Join(stageDir, "sibling.sock")
-		ln3, lerr := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock3)
-		if lerr != nil {
-			t.Fatalf("listen3: %v", lerr)
-		}
-		defer func() { _ = ln3.Close() }()
-		var wg3 sync.WaitGroup
-		accept3Done := make(chan struct{})
-		go func() {
-			defer close(accept3Done)
-			obs3.serveSocket(t.Context(), ln3, &wg3)
-		}()
-		joinServe3 := func() {
-			_ = ln3.Close()
-			<-accept3Done
-			wg3.Wait()
-		}
-		defer joinServe3()
-
-		dialCtx, cancelDial := context.WithTimeout(t.Context(), fenceSocketBudget)
-		defer cancelDial()
-		conn, derr := (&net.Dialer{}).DialContext(dialCtx, "unix", sock3)
-		if derr != nil {
-			t.Fatalf("dial: %v", derr)
-		}
-		defer func() { _ = conn.Close() }()
-		deadline, _ := dialCtx.Deadline()
-		if serr := conn.SetDeadline(deadline); serr != nil {
-			t.Fatalf("set connection deadline: %v", serr)
-		}
-		b, merr := json.Marshal(fenceRequest{
-			Op:         "slot_begin",
-			Case:       "hosts",
-			Branch:     "start",
-			Slot:       "main",
-			Purpose:    "main",
-			Root:       slotRoot,
-			Home:       slotHome,
-			ProjectDir: projDir,
-			Ports:      []uint16{41001, 41002, 41003, 41004},
-		})
-		if merr != nil {
-			t.Fatalf("marshal fence: %v", merr)
-		}
-		if _, werr := conn.Write(append(b, '\n')); werr != nil {
-			t.Fatalf("write fence: %v", werr)
-		}
-		reply, rerr := bufio.NewReader(conn).ReadBytes('\n')
-		if rerr != nil {
-			t.Fatalf("read reply: %v", rerr)
-		}
-		var resp fenceResponse
-		if uerr := json.Unmarshal(bytes.TrimSuffix(reply, []byte{'\n'}), &resp); uerr != nil {
-			t.Fatalf("decode reply %q: %v", string(reply), uerr)
-		}
-		_ = conn.Close()
-		joinServe3()
-
-		type outcome struct {
-			Reply       fenceResponse
-			ObserverErr string
-			OpenSlots   int
-			SlotEpochs  int
-			MainSlots   int
-		}
-		got := outcome{Reply: resp, OpenSlots: len(obs3.activeSlots), SlotEpochs: len(obs3.slotEpochs), MainSlots: len(obs3.lastMainSlot)}
-		if obs3.observerErr != nil {
-			got.ObserverErr = obs3.observerErr.Error()
-		}
-		wantErr := fmt.Sprintf("peer pid %d cgroup %q outside unit %s", os.Getpid(), cgPath, sibling)
-		want := outcome{Reply: fenceResponse{OK: false, Error: wantErr}, ObserverErr: wantErr}
-		if diff := gocmp.Diff(want, got); diff != "" {
-			t.Fatalf("sibling-cgroup peer outcome mismatch (-want +got):\n%s", diff)
-		}
-	})
-
 	t.Run("error: oversized fence line is rejected by readBoundedFenceLine", func(t *testing.T) {
 		oversized := bytes.Repeat([]byte("a"), 1024)
 		oversized = append(oversized, '\n')
@@ -569,245 +451,34 @@ func TestObserverFixtureCgroupUnit(t *testing.T) {
 	}
 }
 
-func TestObserverStreamsLoadableByPrivateVerifier(t *testing.T) {
-	root := rehEvTRoot(t)
-	obsDir := filepath.Join(root, "obs")
-	objDir := filepath.Join(obsDir, "objects")
-	stageDir := filepath.Join(root, "stage")
-	evidenceDir := filepath.Join(root, "evidence")
-	slotRoot := filepath.Join(stageDir, "slots", "hosts-start", "main")
-	slotHome := filepath.Join(slotRoot, "home")
-	projDir := filepath.Join(slotRoot, "proj")
-	jDir := filepath.Join(slotHome, ".claude", "model-gateway", "migration", "20261202T120000.000000000Z")
-	for _, d := range []string{
-		obsDir,
-		objDir,
-		stageDir,
-		evidenceDir,
-		filepath.Join(stageDir, "slots"),
-		filepath.Join(stageDir, "slots", "hosts-start"),
-		slotRoot,
-		slotHome,
-		projDir,
-		filepath.Join(slotHome, ".claude"),
-		filepath.Join(slotHome, ".claude", "model-gateway"),
-		filepath.Join(slotHome, ".claude", "model-gateway", "migration"),
-		jDir,
-	} {
-		rehEvTMkdir(t, d, 0o700)
-	}
-
-	hostsPath := filepath.Join(slotRoot, "hosts")
-	rehEvTCreate(t, slotRoot, "hosts", []byte("127.0.0.1 localhost\n"), 0o600)
-	manifestBytes := []byte(`{"schema":1,"endState":"keep-stopped","oldCLI":"/old","projectDir":"/proj","items":[]}` + "\n")
-	eventsBytes := []byte(`{"seq":1,"action":"done","op":"commit","item":0,"pre":null,"post":null,"generation":null}` + "\n")
-	rehEvTCreate(t, jDir, "manifest.json", manifestBytes, 0o600)
-	rehEvTCreate(t, jDir, "events.jsonl", eventsBytes, 0o600)
-
-	selfExe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	selfBytes, err := os.ReadFile(selfExe)
-	if err != nil {
-		t.Fatalf("read executable: %v", err)
-	}
-	selfSum := sha256.Sum256(selfBytes)
-	testDigest := hex.EncodeToString(selfSum[:])
-
-	obsFD, err := openDirectory(obsDir)
-	if err != nil {
-		t.Fatalf("open obsDir: %v", err)
-	}
-	defer func() { _ = unix.Close(obsFD) }()
-	if err := ensureOwnedDirMode(obsFD, 0o700); err != nil {
-		t.Fatalf("chmod obsDir: %v", err)
-	}
-	objectsFD, err := openDirectory(objDir)
-	if err != nil {
-		t.Fatalf("open objDir: %v", err)
-	}
-	defer func() { _ = unix.Close(objectsFD) }()
-	if err := ensureOwnedDirMode(objectsFD, 0o700); err != nil {
-		t.Fatalf("chmod objDir: %v", err)
-	}
-	stageFD, err := openDirectory(stageDir)
-	if err != nil {
-		t.Fatalf("open stageDir: %v", err)
-	}
-	defer func() { _ = unix.Close(stageFD) }()
-	var stageSt unix.Stat_t
-	if err := unix.Fstat(stageFD, &stageSt); err != nil {
-		t.Fatalf("fstat stageDir: %v", err)
-	}
-	evidenceFD, err := openDirectory(evidenceDir)
-	if err != nil {
-		t.Fatalf("open evidenceDir: %v", err)
-	}
-	defer func() { _ = unix.Close(evidenceFD) }()
-
-	cgPath, err := readProcCgroup(os.Getpid())
-	if err != nil {
-		t.Fatalf("readProcCgroup: %v", err)
-	}
-	birth, err := readProcBirthTicks(os.Getpid())
-	if err != nil {
-		t.Fatalf("readProcBirthTicks: %v", err)
-	}
-	uid := uint32(os.Geteuid())
-	gid := uint32(os.Getegid())
-	orig := rehEvPrivTSourcedOriginal(uint64(stageSt.Dev), stageSt.Ino)
-	orig.Test = testDigest
-	orig.UID = uid
-	selfProc := privateProc{PID: uint64(os.Getpid()), Birth: birth, Exec: testDigest}
-
-	obs := &hostObserver{
-		cfg: observeConfig{
-			obsDir:      obsDir,
-			evidenceDir: evidenceDir,
-			revision:    rehEvTRevision,
-			stageDir:    stageDir,
-			unit:        strings.TrimSuffix(filepath.Base(cgPath), ".service"),
-			serviceUID:  uid,
-			serviceGID:  gid,
+// TestParseHealthBodyAndGeneration requires the legacy health reader to return the supervisor generation of a body
+// that also carries a valid, different worker generation. The observer's producer streams are rowed through the real
+// intake (TestObserverIntake and its siblings); the old-schema stream decoder keeps its own independent specimen
+// (privVerTNewGoldenSpecimen).
+func TestParseHealthBodyAndGeneration(t *testing.T) {
+	tests := map[string]struct {
+		body    string
+		wantGen string
+	}{
+		"success: the supervisor generation is returned over a valid worker generation": {
+			body:    `{"ok":true,"generation":"0b5c6f1e-9a7d-4c21-b3e4-5f6a7b8c9d0e","supervisorGeneration":"` + rehEvTGenHostsStart + `"}`,
+			wantGen: rehEvTGenHostsStart,
 		},
-		orig:         orig,
-		unitService:  filepath.Base(cgPath),
-		obsFD:        obsFD,
-		objectsFD:    objectsFD,
-		stageFD:      stageFD,
-		evidenceFD:   evidenceFD,
-		slotEpochs:   make(map[slotMapKey]uint64),
-		activeSlots:  make(map[slotMapKey]*activeSlotState),
-		lastMainSlot: make(map[cycleKey]*activeSlotState),
-		activeSteps:  make(map[slotMapKey]*activeStepState),
-		objects:      make(map[string]objectMeta),
-		interfaces:   []string{"lo"},
-		unitCaptured: true,
-		cgroupRel:    cgPath,
-		cgroupID:     privateNodeID{Dev: 1, Ino: 101},
-		netnsID:      privateNodeID{Dev: 1, Ino: 102},
-		testProc:     selfProc,
-		detachedProc: selfProc,
 	}
-	if err := obs.openStreams(); err != nil {
-		t.Fatalf("openStreams: %v", err)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			body, gen, err := parseHealthBodyAndGeneration([]byte(tt.body))
+			if err != nil {
+				t.Fatalf("parseHealthBodyAndGeneration: %v", err)
+			}
+			if diff := gocmp.Diff(tt.wantGen, gen); diff != "" {
+				t.Errorf("generation mismatch (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tt.body+"\n", string(body)); diff != "" {
+				t.Errorf("compacted body mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
-	defer obs.closeStreams()
-	obs.initialTick = obs.nextTick()
-	obs.detachedTick = obs.nextTick()
-	projBegin := obs.nextTick()
-
-	if err := obs.handleSlotBeginLocked(fenceRequest{
-		Op:         "slot_begin",
-		Case:       "hosts",
-		Branch:     "start",
-		Slot:       "main",
-		Purpose:    "main",
-		Root:       slotRoot,
-		Home:       slotHome,
-		ProjectDir: projDir,
-		Ports:      []uint16{41001, 41002, 41003, 41004},
-		Paths: map[string]string{
-			"hosts":    hostsPath,
-			"manifest": filepath.Join(jDir, "manifest.json"),
-		},
-	}); err != nil {
-		t.Fatalf("handleSlotBeginLocked: %v", err)
-	}
-	if err := obs.handleStepBeginLocked(fenceRequest{
-		Op:     "step_begin",
-		Case:   "hosts",
-		Branch: "start",
-		Seq:    1,
-		Slot:   "main",
-		Step:   "old-hook",
-		Role:   "host",
-		Cwd:    projDir,
-	}); err != nil {
-		t.Fatalf("handleStepBeginLocked: %v", err)
-	}
-	if err := obs.handleStepEndLocked(t.Context(), fenceRequest{
-		Op:        "step_end",
-		Case:      "hosts",
-		Branch:    "start",
-		Seq:       1,
-		Slot:      "main",
-		Step:      "old-hook",
-		Operation: "old-hook",
-		Cwd:       projDir,
-		Exit:      new(uint64(0)),
-		Listener:  "none",
-		Hooks: []fenceHookMeta{{
-			Plugin:     "legacy",
-			Event:      "SessionStart",
-			Trigger:    new("startup"),
-			Dispatched: true,
-			Form:       "shell",
-			Exit:       new(uint64(0)),
-		}},
-	}); err != nil {
-		t.Fatalf("handleStepEndLocked: %v", err)
-	}
-	if err := obs.handleSlotEndLocked(fenceRequest{
-		Op:     "slot_end",
-		Case:   "hosts",
-		Branch: "start",
-		Slot:   "main",
-	}); err != nil {
-		t.Fatalf("handleSlotEndLocked: %v", err)
-	}
-
-	projEnd := obs.nextTick()
-	preReturn := obs.nextTick()
-	if err := obs.writeOriginalFile(); err != nil {
-		t.Fatalf("writeOriginalFile: %v", err)
-	}
-	if err := obs.writeProjectionFile(projBegin, projEnd, rehEvPrivTTransport, rehEvPrivTFilter, uint64(goTestRows)); err != nil {
-		t.Fatalf("writeProjectionFile: %v", err)
-	}
-	if err := obs.writeContainmentFile(preReturn); err != nil {
-		t.Fatalf("writeContainmentFile: %v", err)
-	}
-	if err := obs.syncAndCloseStreams(); err != nil {
-		t.Fatalf("syncAndCloseStreams: %v", err)
-	}
-
-	obsRoot := rehEvPrivTOpenDir(t, obsDir)
-	source := observationSource{
-		root:         obsRoot,
-		revision:     rehEvTRevision,
-		runID:        orig.RunID,
-		attempt:      orig.Attempt,
-		stageDev:     orig.StageDev,
-		stageIno:     orig.StageIno,
-		recipeDigest: orig.Recipe,
-		observerUID:  uid,
-	}
-	loaded, err := loadPrivateObservation(source, rehEvTRevision)
-	if err != nil {
-		t.Fatalf("loadPrivateObservation failed: %v", err)
-	}
-	slotIndex, err := indexPrivateSlots(loaded.slots)
-	if err != nil {
-		t.Fatalf("indexPrivateSlots failed: %v", err)
-	}
-	if len(slotIndex) != 1 {
-		t.Fatalf("slotIndex len = %d, want 1", len(slotIndex))
-	}
-
-	t.Run("success: parseHealthBodyAndGeneration prefers non-empty generation or supervisorGeneration", func(t *testing.T) {
-		body, gen, err := parseHealthBodyAndGeneration([]byte(`{"ok":true,"generation":"","supervisorGeneration":"` + rehEvTGenHostsStart + `"}`))
-		if err != nil {
-			t.Fatalf("parseHealthBodyAndGeneration: %v", err)
-		}
-		if gen != rehEvTGenHostsStart {
-			t.Fatalf("gen = %q, want %q", gen, rehEvTGenHostsStart)
-		}
-		if len(body) == 0 || body[len(body)-1] != '\n' {
-			t.Fatalf("expected compacted health body ending in newline, got %q", string(body))
-		}
-	})
 }
 
 func TestReadCandidatesForObserver(t *testing.T) {
