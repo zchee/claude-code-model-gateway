@@ -54,18 +54,68 @@ const rehObsTBound = 5 * time.Second
 // watch only: a correct body never returns while the gate is shut, so its length never decides a passing row.
 const rehObsTNoReturnWatch = 200 * time.Millisecond
 
-// rehObsTSocketParents holds the one short temporary directory of each top-level socket test.
+// rehObsTSocketParents holds the one short private socket parent of each top-level socket test.
 var rehObsTSocketParents sync.Map
 
-// rehObsTSocketParent registers the top-level test's own temporary directory as the short parent of its socket rows.
+const (
+	// rehObsTSocketMax is the longest socket path, in bytes, a row may build: a Unix socket path holds at most 107.
+	rehObsTSocketMax = 104
+	// rehObsTSocketTail is the longest tail a row puts below its socket directory: a private directory with a
+	// ten-digit name and the socket inside it.
+	rehObsTSocketTail = "/.observer-0123456789/observer.sock"
+	// rehObsTSocketRandom is the longest random part os.MkdirTemp appends to a name: a uint32 in decimal.
+	rehObsTSocketRandom = "4294967295"
+	// rehObsTSocketParentPrefix and rehObsTSocketRowPrefix begin the names of a test's socket parent and of its rows'
+	// socket directories.
+	rehObsTSocketParentPrefix = "mgo"
+	rehObsTSocketRowPrefix    = "r"
+	// rehObsTSocketFallback is the short fixed root of the socket parents when the process temporary directory is too
+	// long for the longest row socket path.
+	rehObsTSocketFallback = "/tmp"
+)
+
+// rehObsTSocketWorst returns the length in bytes of the longest socket path a row can build below root: the socket
+// parent and row directory names os.MkdirTemp joins below it, each with its longest random part, and the row's tail.
+func rehObsTSocketWorst(root string) int {
+	sep := len("/")
+	if strings.HasSuffix(root, "/") {
+		sep = 0
+	}
+	parent := len(root) + sep + len(rehObsTSocketParentPrefix) + len(rehObsTSocketRandom)
+	return parent + len("/") + len(rehObsTSocketRowPrefix) + len(rehObsTSocketRandom) + len(rehObsTSocketTail)
+}
+
+// rehObsTSocketRoot returns the directory a top-level socket test creates its socket parent in: tmp when the longest
+// row socket path below it fits, and otherwise the short fixed fallback, which fallback reports.
+func rehObsTSocketRoot(tmp string) (root string, fallback bool) {
+	if rehObsTSocketWorst(tmp) <= rehObsTSocketMax {
+		return tmp, false
+	}
+	return rehObsTSocketFallback, true
+}
+
+// rehObsTSocketParent creates the top-level test's own socket parent, a new private directory with a short unique name
+// in rehObsTSocketRoot(os.TempDir()), and registers it for the test's socket rows. The parent is removed after every
+// row of the test has finished and run its own cleanups. The test's temporary directory is not used, because its name
+// embeds the test's long name and a sequence directory.
 func rehObsTSocketParent(t *testing.T) {
 	t.Helper()
-	rehObsTSocketParents.Store(t.Name(), t.TempDir())
+	root, fallback := rehObsTSocketRoot(os.TempDir())
+	parent, err := os.MkdirTemp(root, rehObsTSocketParentPrefix)
+	if err != nil {
+		t.Fatalf("create the socket parent in %q (fallback %v): %v", root, fallback, err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(parent); err != nil {
+			t.Errorf("remove the socket parent %s: %v", parent, err)
+		}
+	})
+	rehObsTSocketParents.Store(t.Name(), parent)
 	t.Cleanup(func() { rehObsTSocketParents.Delete(t.Name()) })
 }
 
-// rehObsTSocketDir returns a fresh directory with a short name under the top-level test's temporary directory, because
-// a Unix socket path holds at most 107 bytes and a subtest's own temporary directory embeds its long name.
+// rehObsTSocketDir returns a fresh directory with a short name in the top-level test's socket parent, because a Unix
+// socket path holds at most 107 bytes and a subtest's own temporary directory embeds its long name.
 func rehObsTSocketDir(t *testing.T) string {
 	t.Helper()
 	top, _, _ := strings.Cut(t.Name(), "/")
@@ -73,14 +123,28 @@ func rehObsTSocketDir(t *testing.T) string {
 	if !ok {
 		t.Fatalf("top-level test %s registered no socket parent", top)
 	}
-	dir, err := os.MkdirTemp(parent.(string), "r")
+	dir, err := rehObsTSocketRow(parent.(string))
 	if err != nil {
-		t.Fatalf("create socket directory: %v", err)
-	}
-	if len(dir)+len("/.observer-0123456789/observer.sock") > 104 {
-		t.Fatalf("socket directory %q is too long for a Unix socket path", dir)
+		t.Fatal(err)
 	}
 	return dir
+}
+
+// rehObsTSocketRow creates a fresh private directory in parent and returns it when the longest socket path a row
+// builds below it fits. A directory that does not fit is removed again and refused.
+func rehObsTSocketRow(parent string) (string, error) {
+	dir, err := os.MkdirTemp(parent, rehObsTSocketRowPrefix)
+	if err != nil {
+		return "", fmt.Errorf("create socket directory: %w", err)
+	}
+	if len(dir)+len(rehObsTSocketTail) > rehObsTSocketMax {
+		refused := fmt.Errorf("socket directory %q is too long for a Unix socket path", dir)
+		if err := os.Remove(dir); err != nil {
+			return "", errors.Join(refused, fmt.Errorf("remove the refused socket directory: %w", err))
+		}
+		return "", refused
+	}
+	return dir, nil
 }
 
 // rehObsTWatchListener records every connection it accepts, so a row can see whether the server ever read one, when
