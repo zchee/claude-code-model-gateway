@@ -55,6 +55,10 @@ type inputs struct {
 	shim    shimstate.Reader
 	probe   readiness.ProxyAuthProbe
 	options readiness.CodexReadinessOptions
+	// listing, when set, makes the proxy check's one /v1/models request within these bounds without following a
+	// redirect, and keeps its answer for the caller (sampleAnswer). Nil keeps the check exactly as ProbeProxyAndAuth
+	// makes it.
+	listing *readiness.ListingBudget
 }
 
 // sampleInputs resolves the state root, the three ports, the installed proxy and the advice command of the call.
@@ -117,12 +121,21 @@ func sampleInputs(call cmdctx.Call) (inputs, error) {
 // with the shim reading's value first when both panic. When the caller's context ended during the sample, the cut
 // probes prove nothing and the context's error is returned instead of a snapshot.
 func (in inputs) sample(ctx context.Context) (Snapshot, error) {
+	snapshot, _, err := in.sampleAnswer(ctx)
+	return snapshot, err
+}
+
+// sampleAnswer is sample that also returns the proxy check's /v1/models answer when in.listing asks for it, and the zero
+// answer otherwise. The answer is returned only after both halves have been joined, and only beside a snapshot: when
+// the caller's context ended during the sample, the answer is dropped with the snapshot.
+func (in inputs) sampleAnswer(ctx context.Context) (Snapshot, readiness.ProxyModelsAnswer, error) {
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
 	shimCtx, cancelShim := context.WithCancel(ctx)
 	defer cancelShim()
 	var (
 		checked               readiness.ProxyAuthResult
+		answer                readiness.ProxyModelsAnswer
 		shim                  shimstate.Shim
 		probePanic, shimPanic any
 		wg                    sync.WaitGroup
@@ -134,7 +147,11 @@ func (in inputs) sample(ctx context.Context) (Snapshot, error) {
 				cancelShim()
 			}
 		}()
-		checked = readiness.ProbeProxyAndAuth(probeCtx, in.probe)
+		if in.listing != nil {
+			checked, answer = readiness.ProbeProxyAndAuthAnswer(probeCtx, in.probe, *in.listing)
+		} else {
+			checked = readiness.ProbeProxyAndAuth(probeCtx, in.probe)
+		}
 		// The check is stamped when it completes, as the shared check stamps its own results.
 		checked.CheckedAt = time.Now()
 	})
@@ -155,7 +172,7 @@ func (in inputs) sample(ctx context.Context) (Snapshot, error) {
 		panic(probePanic)
 	}
 	if err := ctx.Err(); err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, readiness.ProxyModelsAnswer{}, err
 	}
 
 	// The readiness's shim check and serving version come from the same health document the shim reading carries,
@@ -167,9 +184,9 @@ func (in inputs) sample(ctx context.Context) (Snapshot, error) {
 	codex := readiness.HealthzCodexReadiness(&checked, health, time.Now(), in.options)
 	// The classification reads the upstream holds; a caller that ended while it ran gets its error, not a snapshot.
 	if err := ctx.Err(); err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, readiness.ProxyModelsAnswer{}, err
 	}
-	return Snapshot{Shim: shim, Codex: codex}, nil
+	return Snapshot{Shim: shim, Codex: codex}, answer, nil
 }
 
 // stateRoot returns the call's clean absolute state root; the ownership records and every state file are read

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -60,6 +61,101 @@ func readRegistry(ctx context.Context, file string) (recorded, error) {
 	projects, ok := member(root, "projects")
 	if !ok || projects.Kind != '[' {
 		return recorded{rewrite: true, exists: true}, nil
+	}
+	return recorded{projects: projects.Elements, exists: true}, nil
+}
+
+// readRegistryStrict reads the registry for a caller that must tell an unusable registry from an empty one. The entry
+// itself is opened without following a link, relative to its opened directory: a link, to anything or dangling, and
+// any other entry that is not a regular file is an error, as are an entry that cannot be read, a file over the snapshot
+// bound, bytes that are not JSON and a document without a projects list. Only a missing directory or entry is an empty
+// registry. ctx is checked before the directory is opened and after each open, stat and read returns; once it has
+// ended, its error is returned. Everything opened is closed by a deferred call registered before that check.
+//
+// Where descriptor-relative opens are not supported (the non-Unix stub of atomicfile.OpenDir), the entry is never
+// opened: see strictRegistryWithoutOpen.
+func readRegistryStrict(ctx context.Context, file string) (recorded, error) {
+	if err := ctx.Err(); err != nil {
+		return recorded{}, err
+	}
+	dir, err := atomicfile.OpenDir(filepath.Dir(file))
+	if errors.Is(err, errors.ErrUnsupported) {
+		return strictRegistryWithoutOpen(ctx, file)
+	}
+	if dir != nil {
+		defer func() { _ = dir.Close() }()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return recorded{}, ctxErr
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return recorded{}, nil
+	}
+	if err != nil {
+		return recorded{}, err
+	}
+	f, err := dir.OpenRegular(filepath.Base(file))
+	if f != nil {
+		defer func() { _ = f.Close() }()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return recorded{}, ctxErr
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return recorded{}, nil
+	}
+	if err != nil {
+		return recorded{}, err
+	}
+	info, err := f.Stat()
+	if err := checked(ctx, err); err != nil {
+		return recorded{}, err
+	}
+	if info.Size() > maxSnapshotBytes {
+		return recorded{}, fmt.Errorf("%s: %w (%d bytes)", file, errSnapshotTooLarge, maxSnapshotBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(contextReader{ctx: ctx, r: f}, maxSnapshotBytes+1))
+	if err := checked(ctx, err); err != nil {
+		return recorded{}, err
+	}
+	if int64(len(data)) > maxSnapshotBytes {
+		return recorded{}, fmt.Errorf("%s: %w (%d bytes)", file, errSnapshotTooLarge, maxSnapshotBytes)
+	}
+	return strictRegistry(data)
+}
+
+// strictRegistryWithoutOpen is readRegistryStrict where the entry cannot be opened without following a link. It looks
+// only at the entry's own metadata, taken without following a link, and never opens or reads it: a missing entry is an
+// empty registry, an entry that is not a regular file (a link included) is a non-regular entry, and an existing regular
+// entry is an unsupported read naming the path, since any open through the path could follow a link put there after
+// the look.
+func strictRegistryWithoutOpen(ctx context.Context, file string) (recorded, error) {
+	entry, err := os.Lstat(file)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return recorded{}, ctxErr
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return recorded{}, nil
+	}
+	if err != nil {
+		return recorded{}, err
+	}
+	if !entry.Mode().IsRegular() {
+		return recorded{}, &atomicfile.NonRegularError{Path: file}
+	}
+	return recorded{}, &fs.PathError{Op: "read without following a link", Path: file, Err: errors.ErrUnsupported}
+}
+
+// strictRegistry decodes the strict registry's bytes: bytes that are not JSON and a document without a projects list
+// are errors.
+func strictRegistry(data []byte) (recorded, error) {
+	root, err := jsonx.DecodeWire(data)
+	if err != nil {
+		return recorded{}, errors.New(sanitizeJSONError(err))
+	}
+	projects, ok := member(root, "projects")
+	if !ok || projects.Kind != '[' {
+		return recorded{}, errors.New("no projects list")
 	}
 	return recorded{projects: projects.Elements, exists: true}, nil
 }
@@ -213,6 +309,30 @@ func (s Store) reportContext(ctx context.Context, readOnly bool) ([]Registration
 	if err != nil {
 		return nil, nil, err
 	}
+	wirings, pruned, err := s.registrations(ctx, rec)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !readOnly && rec.exists {
+		projects := projectsOf(wirings)
+		if rec.rewrite || !sameProjects(rec.projects, projects) {
+			write := writeRegistry
+			if s.registryWriter != nil {
+				write = s.registryWriter
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			if err := write(file, projects); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return wirings, pruned, nil
+}
+
+// registrations evaluates the registry's entries in order, checking ctx before each.
+func (s Store) registrations(ctx context.Context, rec recorded) ([]Registration, []Pruned, error) {
 	seen := map[string]bool{}
 	var wirings []Registration
 	var pruned []Pruned
@@ -229,21 +349,6 @@ func (s Store) reportContext(ctx context.Context, readOnly bool) ([]Registration
 		}
 		if p != nil {
 			pruned = append(pruned, *p)
-		}
-	}
-	if !readOnly && rec.exists {
-		projects := projectsOf(wirings)
-		if rec.rewrite || !sameProjects(rec.projects, projects) {
-			write := writeRegistry
-			if s.registryWriter != nil {
-				write = s.registryWriter
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, nil, err
-			}
-			if err := write(file, projects); err != nil {
-				return nil, nil, err
-			}
 		}
 	}
 	return wirings, pruned, nil
@@ -498,11 +603,48 @@ func (s Store) PinDisagreements() ([]Disagreement, []Pruned, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	out, err := s.disagreements(wirings)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, pruned, nil
+}
+
+// StrictPinDisagreements is PinDisagreements for a caller that must not take an unusable registry for an empty
+// inventory: the registry path is resolved once and its entry is read as readRegistryStrict reads it, so a link, any
+// other entry that is not a regular file, an unreadable entry, bytes that are not JSON and a document without a
+// projects list are errors, where PinDisagreements reports no registration. A missing registry is still an empty
+// inventory, and nothing is rewritten. Every error after the path is resolved is an *fs.PathError naming the registry
+// file, whose Err is the cause.
+func (s Store) StrictPinDisagreements() ([]Disagreement, []Pruned, error) {
+	ctx := context.Background()
+	file, err := s.stateFileContext(ctx, registryName)
+	if err != nil {
+		return nil, nil, err
+	}
+	rec, err := readRegistryStrict(ctx, file)
+	var wirings []Registration
+	var pruned []Pruned
+	if err == nil {
+		wirings, pruned, err = s.registrations(ctx, rec)
+	}
+	var out []Disagreement
+	if err == nil {
+		out, err = s.disagreements(wirings)
+	}
+	if err != nil {
+		return nil, nil, &fs.PathError{Op: "read", Path: file, Err: err}
+	}
+	return out, pruned, nil
+}
+
+// disagreements compares every expected pin of each registered settings file, even a missing key.
+func (s Store) disagreements(wirings []Registration) ([]Disagreement, error) {
 	var out []Disagreement
 	for _, w := range wirings {
 		doc, err := readSettingsForWrite(w.File)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, e := range s.expectedPins() {
 			v, ok := doc.envValue(e.Key)
@@ -516,7 +658,7 @@ func (s Store) PinDisagreements() ([]Disagreement, []Pruned, error) {
 			out = append(out, d)
 		}
 	}
-	return out, pruned, nil
+	return out, nil
 }
 
 // Reconcile lists projects wired to a conflicting gateway URL and removes only their owned entries on confirmation.

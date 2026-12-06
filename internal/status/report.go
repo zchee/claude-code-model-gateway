@@ -19,7 +19,10 @@ import (
 	"math"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
@@ -51,9 +54,10 @@ var standInCatalogNotes = map[string]string{
 // models and proxy recovery of a running shim, the shim line on the listing port and its ownership notes, the Codex
 // readiness, the context windows, the Anthropic catalog and the effective pins. The first part is formatted from
 // the snapshot alone; the rest reads only the state files. Nothing is asked of any port and no command is run.
+// opts leaves out the parts a caller renders itself; every other line is kept.
 //
 // When a state file cannot be read, the lines formatted before it are returned with the error.
-func reportLines(call cmdctx.Call, snapshot Snapshot) ([]string, error) {
+func reportLines(call cmdctx.Call, snapshot Snapshot, opts ReportOptions) ([]string, error) {
 	listing, err := portSetting(config.WorkerPort(call.Lookup), "CODEX_GATEWAY_WORKER_PORT")
 	if err != nil {
 		return nil, err
@@ -76,10 +80,12 @@ func reportLines(call cmdctx.Call, snapshot Snapshot) ([]string, error) {
 		lines = append(lines, models...)
 	}
 	lines = append(lines, shimstate.Describe(shim, listing))
-	lines = append(lines, ownershipLines(shim.Owner, numberText(config.PublicPort.Get(call.Lookup)))...)
+	if !opts.NoOwnership {
+		lines = append(lines, OwnershipLines(shim.Owner, numberText(config.PublicPort.Get(call.Lookup)))...)
+	}
 	// The retired remote-control listener section is not reported, whatever the health document still carries.
 	lines = append(lines, "Codex readiness: "+codex.State)
-	if !codex.Ready {
+	if !opts.NoRecovery && !codex.Ready {
 		lines = append(lines, codex.Message)
 	}
 
@@ -103,7 +109,7 @@ func reportLines(call cmdctx.Call, snapshot Snapshot) ([]string, error) {
 	if err != nil {
 		return lines, err
 	}
-	return append(lines, pinLines(in.Effective())...), nil
+	return append(lines, pinLines(in.Effective(), !opts.NoPinCommand)...), nil
 }
 
 // advertisedModels returns the model count and proxy recovery lines of a health document, or of none
@@ -140,11 +146,11 @@ func advertisedModels(health *shimstate.Health) ([]string, error) {
 	return []string{"models advertised to Claude Code: " + count, recovery}, nil
 }
 
-// ownershipLines returns the notes on the public port's holder. Another install's supervisor gets the conflict line;
+// OwnershipLines returns the notes on the public port's holder. Another install's supervisor gets the conflict line;
 // a holder whose command line could not be read gets its refusal reason. Every other holder, an unidentified one and
 // this install's Node gateway included, gets none, and no line claims a match with a recorded process number: a
 // holder whose command line is hidden is unknown even when a record names its number.
-func ownershipLines(owner ownership.Owner, publicPort string) []string {
+func OwnershipLines(owner ownership.Owner, publicPort string) []string {
 	var lines []string
 	if owner.Class == ownership.Foreign {
 		root := owner.Root
@@ -190,8 +196,8 @@ func catalogReport(snapshot anthropiccatalog.Snapshot, now time.Time) (string, e
 }
 
 // pinLines returns each alias's effective pin line, followed directly by its outdated-override notice when the
-// catalog has a newer model than the override (lib/commands.js:1063-1072).
-func pinLines(effective map[string]pins.Pin) []string {
+// catalog has a newer model than the override (lib/commands.js:1063-1072); without command the notice is a fact only.
+func pinLines(effective map[string]pins.Pin, command bool) []string {
 	var lines []string
 	for _, alias := range pinAliases {
 		pin := effective[alias]
@@ -201,7 +207,11 @@ func pinLines(effective map[string]pins.Pin) []string {
 		}
 		lines = append(lines, alias+": "+pin.Value+" ("+pinProvenance(pin)+"); newest catalog: "+newest)
 		if sign, ok := pins.Compare(pin.Newest, pin.Value); pin.Source == "override" && ok && sign == 1 {
-			lines = append(lines, alias+" pinned by override to "+pin.Value+"; catalog has "+pin.Newest+"; pin --"+alias+" default follows the catalog")
+			notice := alias + " pinned by override to " + pin.Value + "; catalog has " + pin.Newest
+			if command {
+				notice += "; pin --" + alias + " default follows the catalog"
+			}
+			lines = append(lines, notice)
 		}
 	}
 	return lines
@@ -221,3 +231,26 @@ func pinProvenance(pin pins.Pin) string {
 	}
 	return "shipped fallback, not detected for this CLI"
 }
+
+// OneLine returns s with every line break and other control character, and every Unicode line or paragraph
+// separator, written as its Go escape, so that s prints as one physical line; every other byte, an invalid UTF-8 byte
+// included, is kept, so a value without such characters is returned unchanged.
+func OneLine(s string) string {
+	if !strings.ContainsFunc(s, breaksLine) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r != utf8.RuneError && breaksLine(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+func breaksLine(r rune) bool { return unicode.IsControl(r) || r == ' ' || r == ' ' }

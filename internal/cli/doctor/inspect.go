@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
@@ -32,8 +33,10 @@ import (
 	doctordomain "github.com/zchee/claude-code-model-gateway/internal/doctor"
 	"github.com/zchee/claude-code-model-gateway/internal/install"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-code-model-gateway/internal/migrate"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
 	"github.com/zchee/claude-code-model-gateway/internal/wiring"
 )
 
@@ -337,7 +340,9 @@ func fileExistsRegular(path string) bool {
 	return err == nil
 }
 
-func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cwd string, docs []settingsDoc, defaultURL string, pinInputs pins.Inputs) {
+// reportProjectWiringIssues reports wired-but-unregistered and leftover settings. On this install's Node gateway each
+// record quotes its data and directs to the offline migration runbook instead of the Go gateway's ensure.
+func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cwd string, docs []settingsDoc, defaultURL string, pinInputs pins.Inputs, node bool) {
 	ownedMap := pinInputs.Owned()
 	isOwnedPin := func(key, val string) bool {
 		return ownedMap[key][val]
@@ -384,7 +389,11 @@ func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cw
 		if baseVal, hasBase := wireMember(envObj, baseURLKey); hasBase {
 			if d.source == "project-local" {
 				if baseStr, ok := wireString(baseVal); ok && (baseStr == defaultURL || baseStr == legacyBaseURL) {
-					if !isRegistered() {
+					switch {
+					case isRegistered():
+					case node:
+						logf("model-gateway: wired-but-unregistered project in %s%s", strconv.Quote(d.file), runbookRemedy)
+					default:
 						logf("model-gateway: wired-but-unregistered project in %s; run ensure to repair.", d.file)
 					}
 				}
@@ -408,9 +417,12 @@ func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cw
 				}
 			}
 		}
-		if found {
-			msg := "leftover gateway settings: aliases pinned to " + cmp.Or(strings.Join(aliases, ", "), "none") + ", no gateway routing"
-			logf("model-gateway: %s in %s; run ensure to repair.", msg, d.file)
+		switch aliasesCSV := cmp.Or(strings.Join(aliases, ", "), "none"); {
+		case !found:
+		case node:
+			logf("model-gateway: leftover gateway settings: aliases pinned to %s, no gateway routing in %s%s", strconv.Quote(aliasesCSV), strconv.Quote(d.file), runbookRemedy)
+		default:
+			logf("model-gateway: leftover gateway settings: aliases pinned to %s, no gateway routing in %s; run ensure to repair.", aliasesCSV, d.file)
 		}
 	}
 }
@@ -473,6 +485,7 @@ func reportWiringAndLegacy(
 	docs []settingsDoc,
 	defs []baseURLDef,
 	defaultURL string,
+	legacy legacyView,
 ) bool {
 	failed := false
 	var winner *baseURLDef
@@ -562,7 +575,11 @@ func reportWiringAndLegacy(
 		failed = true
 	}
 	if !effectiveWired {
-		if shadowedFileWiring == nil {
+		switch {
+		case shadowedFileWiring != nil:
+		case legacy.node:
+			errf("model-gateway: ERROR: wiring is not configured%s", runbookRemedy)
+		default:
 			errf("model-gateway: ERROR: wiring is not configured. Run /model-gateway:model-gateway, then use its env --write-project command and restart Claude Code.")
 		}
 		failed = true
@@ -577,6 +594,12 @@ func reportWiringAndLegacy(
 				}
 				effLoc := wiringLocationLabel(winner.source)
 				shadLoc := wiringLocationLabel(d.source)
+				failed = true
+				if legacy.node && winner.source != "env" {
+					// Two settings files: the conflict is the migration's to resolve, not an env write of the Go gateway.
+					errf("model-gateway: ERROR: effective %s uses %s mode, but shadowed %s uses %s mode%s", strconv.Quote(effLoc), effectiveMode, strconv.Quote(shadLoc), shadowedMode, runbookRemedy)
+					break
+				}
 				var resolution string
 				switch winner.source {
 				case "project-local":
@@ -587,13 +610,12 @@ func reportWiringAndLegacy(
 					resolution = fmt.Sprintf("The highest-precedence setting wins. Make the modes agree with env --write-project or remove ANTHROPIC_BASE_URL from %s.", shadLoc)
 				}
 				errf("model-gateway: ERROR: effective %s uses %s mode, but shadowed %s uses %s mode. %s Restart Claude Code.", effLoc, effectiveMode, shadLoc, shadowedMode, resolution)
-				failed = true
 				break
 			}
 		}
 	}
 
-	if emitLegacyDiagnostics(errf, resolver, store) {
+	if emitLegacyDiagnostics(errf, resolver, store, legacy) {
 		failed = true
 	}
 
@@ -612,7 +634,11 @@ func reportWiringAndLegacy(
 	return failed
 }
 
-func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, store wiring.Store) bool {
+// emitLegacyDiagnostics reports the Node-managed hosts block and every legacy URL, each file separately with its
+// visibility. On this install's Node gateway a file's record quotes its data and gives one action: before a migration
+// or after a completed rollback the Node CLI's own settings command when its path can be shown, and otherwise the
+// runbook. The process environment's record keeps its shell remedy on every holder.
+func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, store wiring.Store, legacy legacyView) bool {
 	findings, inspectErr := doctordomain.Inspect(resolver, store)
 	var hostsErr *fs.PathError
 	var wiringErrs []*fs.PathError
@@ -638,6 +664,9 @@ func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, s
 	switch {
 	case hostsErr != nil:
 		errf("model-gateway: ERROR: cannot read hosts file %s.", hostsErr.Path)
+		failed = true
+	case findings.HasBlock && legacy.node:
+		errf("model-gateway: ERROR: Node-managed hosts block in %s%s", strconv.Quote(findings.HostsFile), runbookRemedy)
 		failed = true
 	case findings.HasBlock:
 		errf("model-gateway: ERROR: Node-managed hosts block in %s; run the Node gateway's remote-control disable --confirm before stopping it, or remove the marked block by hand.", findings.HostsFile)
@@ -669,8 +698,17 @@ func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, s
 		if u.Source == "user" {
 			scope = "user"
 		}
-		errf("model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in %s [%s]; use env --write-%s to replace it with the default URL, or env --remove to clear owned wiring. Before migration use the Node CLI after removing the hosts block.", u.File, state, scope)
 		failed = true
+		if !legacy.node {
+			errf("model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in %s [%s]; use env --write-%s to replace it with the default URL, or env --remove to clear owned wiring. Before migration use the Node CLI after removing the hosts block.", u.File, state, scope)
+			continue
+		}
+		action := "Remove the hosts block first, then follow the offline migration runbook."
+		beforeMigration := legacy.historyErr == nil && (legacy.history.State == migrate.HistoryAbsent || legacy.history.State == migrate.HistoryRolledBack)
+		if beforeMigration && legacy.script != "" {
+			action = "Remove the hosts block first, then run node " + legacy.script + " env --write-" + scope + "."
+		}
+		errf("model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in %s [%s]; remedy: %s", strconv.Quote(u.File), state, action)
 	}
 	return failed
 }
@@ -688,4 +726,90 @@ func flattenErrors(err error) []error {
 		return out
 	}
 	return []error{err}
+}
+
+// reportResidue reports what a Node installation left behind; no finding is a failure, because a launcher or a hook
+// can outlast the Node process and proves neither who holds the port nor that anything is failing. A command or update
+// launcher in the gateway home is recognized without following a link: the pinned Node image is reported as a legacy
+// launcher, any other content, or an entry that cannot be read as a regular file, as an unrecognized launcher; the
+// trampoline and an absent launcher are not reported. Every hook of the user settings, of the current
+// project's and of each registered project's two settings files whose shell command is this install's legacy
+// readiness gate is reported with its file and complete command, once per file; the scan cannot reach projects that
+// are not registered, which is said once beside any finding.
+func reportResidue(logf func(string, ...any), store wiring.Store, docs []settingsDoc, gatewayHome string) {
+	if gatewayHome == "" {
+		return
+	}
+	for _, name := range [...]string{"model-gateway.js", "update.js"} {
+		launcher := filepath.Join(gatewayHome, name)
+		switch kind, err := selfinstall.RecognizeLauncher(launcher); {
+		case err != nil:
+			logf("unrecognized launcher %s: %s", strconv.Quote(launcher), strconv.Quote(cmp.Or(err.Error(), "unreadable")))
+		case kind == "node":
+			logf("legacy launcher %s is not the trampoline", strconv.Quote(launcher))
+		case kind == "unknown":
+			logf("unrecognized launcher %s: neither the trampoline nor a pinned Node launcher", strconv.Quote(launcher))
+		}
+	}
+
+	legacyHook := `node "` + filepath.Join(gatewayHome, "model-gateway.js") + `" ` + readinessArg
+	var files []string
+	for _, d := range docs {
+		if d.file != "" {
+			files = append(files, d.file)
+		}
+	}
+	if registered, err := store.RecordedProjects(); err == nil {
+		for _, project := range registered {
+			files = append(files, filepath.Join(project, ".claude", "settings.local.json"), filepath.Join(project, ".claude", "settings.json"))
+		}
+	}
+	found := false
+	seen := map[string]bool{}
+	for _, file := range files {
+		if seen[file] {
+			continue
+		}
+		seen[file] = true
+		_, root, ok := readWireJSON(file, maxSettingsBytes)
+		if ok && hasLegacyHook(root, legacyHook) {
+			logf("legacy hook string in %s: %s", strconv.Quote(file), strconv.Quote(legacyHook))
+			found = true
+		}
+	}
+	if found {
+		logf("legacy hook strings: unregistered projects cannot be checked")
+	}
+}
+
+// hasLegacyHook reports whether any hook event of a settings document has a command hook, without arguments, whose
+// shell command is exactly command.
+func hasLegacyHook(root jsonx.WireValue, command string) bool {
+	hooks, ok := wireMember(root, "hooks")
+	if !ok || hooks.Kind != '{' {
+		return false
+	}
+	for _, event := range hooks.Members {
+		if event.Value.Kind != '[' {
+			continue
+		}
+		for _, group := range event.Value.Elements {
+			inner, ok := wireMember(group, "hooks")
+			if !ok || inner.Kind != '[' {
+				continue
+			}
+			for _, hook := range inner.Elements {
+				kind, _ := wireMember(hook, "type")
+				cmdVal, _ := wireMember(hook, "command")
+				_, hasArgs := wireMember(hook, "args")
+				if ks, ok := wireString(kind); !ok || ks != "command" || hasArgs {
+					continue
+				}
+				if cs, ok := wireString(cmdVal); ok && cs == command {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

@@ -63,6 +63,27 @@ func (a Authority) ResolveReadOnly(ctx context.Context, name string, port uint16
 	return a.resolve(ctx, name, port, true)
 }
 
+// Observation is a read-only classification of a port's holder together with whether it rests on affirmative evidence
+// of the current holder.
+type Observation struct {
+	// Owner is exactly the Owner ResolveReadOnly returns on the same evidence.
+	Owner Owner
+	// Affirmative is set when the final inspection itself read the holder's process, its command line included, before
+	// the deadline, and Owner is that inspection's classification of it. It is false for a refusal whose holder was not
+	// affirmatively read by the final inspection, a holder kept from an earlier inspection, a failed or hidden identity,
+	// a vanished process, a timeout, a cancelled caller, a vacant port and a port whose holder could not be resolved. It
+	// is evidence for a diagnostic only and grants no authority.
+	Affirmative bool
+}
+
+// ObserveReadOnly is ResolveReadOnly that also reports whether the Owner rests on affirmative evidence of the current
+// holder. It makes exactly the observations ResolveReadOnly makes, within the same budget and with the same retry,
+// writes nothing, and returns the same Owner and error.
+func (a Authority) ObserveReadOnly(ctx context.Context, name string, port uint16) (Observation, error) {
+	owner, affirmative, err := a.observe(ctx, name, port, true)
+	return Observation{Owner: owner, Affirmative: affirmative}, err
+}
+
 // ReadAuthoritativeReadOnly is ReadAuthoritativeContext without the store's exclusion, and it writes nothing: it never
 // creates the record lock file or the state root, never waits for or takes the record lock, never looks up, writes or
 // removes the decimal mirror, never writes or removes the record, and creates no temporary file, also when it returns
