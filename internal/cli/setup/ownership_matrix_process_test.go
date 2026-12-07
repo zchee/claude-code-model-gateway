@@ -659,7 +659,8 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 						if !setupMatTHasJournalOutcome(t, f.stateDir, "setup-owner-unknown", "owner-unknown") {
 							t.Errorf("lifecycle.jsonl missing setup-owner-unknown event")
 						}
-						decoy.assertIntact(t, probe, &gwSignals)
+						// The fixture's identity check must not inherit setup's short listener deadline.
+						decoy.assertIntact(t, procinfo.New(nil), &gwSignals)
 					})
 				}
 			},
