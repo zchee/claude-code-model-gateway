@@ -244,14 +244,53 @@ func readCandidate(dirfd int, name string, add func(name string, line int, data 
 	return readLines(fd, name, st.Size, add)
 }
 
-// readCandidateBounded is readCandidate with the bounds and the read of the file passed in.
+// readCandidateBounded is readCandidate at promotion: the bounds, the read and the final name lookup of the file are
+// passed in, and a nil read or lookup is the system call itself. It refuses a file whose bytes delivered through end
+// of file differ from the size it had when it was opened. After end of file it examines the opened file again and
+// refuses any change of its type, identity, owner, group, mode, link count, size, modification time or change time,
+// and then refuses unless name, looked up below dirfd without following a link, still names the opened file's device
+// and inode. A file that fails any of these has no verification effect, even though add already saw its lines: the
+// caller discards everything it decoded. It neither repairs nor reverses a change it detects. The checks make each
+// file one stable object while it is read; they do not make the six files one snapshot.
 func readCandidateBounded(dirfd int, name string, bounds candidateReadBounds, add func(name string, line int, data []byte) error) error {
 	fd, st, err := openCandidate(dirfd, name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = unix.Close(fd) }()
-	return readLinesBounded(fd, name, st.Size, bounds, add)
+	if bounds.fileBytes > 0 && st.Size > bounds.fileBytes {
+		return fmt.Errorf("%s is longer than the byte bound", name)
+	}
+	if bounds.read == nil {
+		bounds.read = unix.Read
+	}
+	nameID := bounds.nameID
+	if nameID == nil {
+		nameID = candidateNameID
+	}
+	delivered, err := readLinesCounted(fd, name, st.Size, bounds, add)
+	if err != nil {
+		return err
+	}
+	if delivered != st.Size {
+		return fmt.Errorf("%s ended before its size when it was opened", name)
+	}
+	var end unix.Stat_t
+	if err := unix.Fstat(fd, &end); err != nil {
+		return fmt.Errorf("%s cannot be examined after it was read", name)
+	}
+	if end.Dev != st.Dev || end.Ino != st.Ino || end.Mode != st.Mode || end.Uid != st.Uid || end.Gid != st.Gid ||
+		end.Nlink != st.Nlink || end.Size != st.Size || end.Mtim != st.Mtim || end.Ctim != st.Ctim {
+		return fmt.Errorf("%s changed while it was read", name)
+	}
+	dev, ino, err := nameID(dirfd, name)
+	if err != nil {
+		return fmt.Errorf("%s cannot be looked up after it was read", name)
+	}
+	if dev != uint64(st.Dev) || ino != st.Ino {
+		return fmt.Errorf("%s names another file after it was read", name)
+	}
+	return nil
 }
 
 // openCandidate opens name through openRegularAt and checks that the file is owned by the effective user, with one
@@ -287,6 +326,15 @@ func readLines(fd int, name string, size int64, add func(name string, line int, 
 
 // readLinesBounded is readLines with the bounds and the read of the file passed in.
 func readLinesBounded(fd int, name string, size int64, bounds candidateReadBounds, add func(name string, line int, data []byte) error) error {
+	_, err := readLinesCounted(fd, name, size, bounds, add)
+	return err
+}
+
+// readLinesCounted is readLinesBounded that also returns the number of bytes delivered through end of file. It counts
+// every byte it is given, line feeds included, and refuses as soon as the count passes a nonzero byte bound or the
+// number of completed lines passes a nonzero row bound, so neither memory nor work grows past them while the file is
+// consumed. A zero bound is no bound.
+func readLinesCounted(fd int, name string, size int64, bounds candidateReadBounds, add func(name string, line int, data []byte) error) (int64, error) {
 	buf := make([]byte, readChunk)
 	var pending []byte
 	var total int64
@@ -297,39 +345,45 @@ func readLinesBounded(fd int, name string, size int64, bounds candidateReadBound
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("%s cannot be read", name)
+			return total, fmt.Errorf("%s cannot be read", name)
 		}
 		if n == 0 {
 			break
 		}
 		if total += int64(n); total > size {
-			return fmt.Errorf("%s grew while it was read", name)
+			return total, fmt.Errorf("%s grew while it was read", name)
+		}
+		if bounds.fileBytes > 0 && total > bounds.fileBytes {
+			return total, fmt.Errorf("%s is longer than the byte bound", name)
 		}
 		chunk := buf[:n]
 		for len(chunk) > 0 {
 			end := bytes.IndexByte(chunk, '\n')
 			if end < 0 {
 				if len(pending)+len(chunk) > maxRecordBytes {
-					return fmt.Errorf("%s line %d is longer than the record bound", name, line+1)
+					return total, fmt.Errorf("%s line %d is longer than the record bound", name, line+1)
 				}
 				pending = append(pending, chunk...)
 				break
 			}
 			if len(pending)+end > maxRecordBytes {
-				return fmt.Errorf("%s line %d is longer than the record bound", name, line+1)
+				return total, fmt.Errorf("%s line %d is longer than the record bound", name, line+1)
 			}
 			line++
+			if bounds.fileRows > 0 && line > bounds.fileRows {
+				return total, fmt.Errorf("%s holds more lines than the row bound", name)
+			}
 			if err := add(name, line, append(pending, chunk[:end]...)); err != nil {
-				return err
+				return total, err
 			}
 			pending = nil
 			chunk = chunk[end+1:]
 		}
 	}
 	if len(pending) != 0 {
-		return fmt.Errorf("%s ends without a line feed", name)
+		return total, fmt.Errorf("%s ends without a line feed", name)
 	}
-	return nil
+	return total, nil
 }
 
 // readStaged reads the clean absolute path of one staged measurement input. Every directory from the root down is

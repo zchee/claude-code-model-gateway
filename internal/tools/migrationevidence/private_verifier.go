@@ -743,12 +743,21 @@ func parsePrivateProjectionRecord(raw []byte) (privateProjectionRecord, error) {
 // verifyFullPrivate validates one closed candidate set against the preopened observation source and independent
 // oracle, writing exclusive 0600 "verified\n" status only after all checks pass. It writes at most one
 // "migration-evidence: <class>\n" line to stderr and never writes to stdout or modifies outside trees.
+//
+// Publication precondition, which the caller alone can establish and this function does not check: from before the
+// status entry's creating open until the publication or its withdrawal has finished, including any retry, the caller
+// has excluded every other producer, verifier and writer able to change the evidence directory's entries or the
+// marker. The directory's mode, a held descriptor, an inode or a sampled name do not establish that exclusion. A
+// caller that cannot establish it must not invoke this function on that directory, which is then not eligible for
+// promotion. A refusal at publication means the directory holds no verified publication whatever its entries show:
+// the caller discards the whole directory, does not retry it and does not consume a marker in it, also when the
+// withdrawal of this call's own entry could not be completed.
 func verifyFullPrivate(args []string, source observationSource, oracle privateOracle, stdout, stderr io.Writer) int {
 	return verifyFullPrivateWith(args, source, oracle, defaultPrivateVerifyIO(), stdout, stderr)
 }
 
 // verifyFullPrivateWith is verifyFullPrivate with the candidate read bounds and the status publication operations
-// passed in.
+// passed in, under the same publication precondition.
 func verifyFullPrivateWith(args []string, source observationSource, oracle privateOracle, vio privateVerifyIO, _, stderr io.Writer) int {
 	emit := func(code int, class string) int {
 		if stderr != nil {
@@ -799,10 +808,13 @@ func verifyFullPrivateWith(args []string, source observationSource, oracle priva
 		return emit(statusRefused, privateClassContainmentMismatch)
 	}
 
-	if err := createPrivateStatusMarkerWith(evDir, vio.status); err != nil {
-		return emit(statusRefused, privateClassStatusPublication)
-	}
-	if err := syncDirectory(evDir, vio.status); err != nil {
+	// The marker helper performs the directory sync itself, after the marker is closed and while it still pins the
+	// marker's identity, so that a failed sync is withdrawn inside that lifetime. Its directory sync here is
+	// syncDirectory of the same evidence directory through the original status operations; nothing syncs after the
+	// helper returns.
+	publish := vio.status
+	publish.syncDir = func(int) error { return syncDirectory(evDir, vio.status) }
+	if err := createPrivateStatusMarkerWith(evDir, publish); err != nil {
 		return emit(statusRefused, privateClassStatusPublication)
 	}
 	return 0
