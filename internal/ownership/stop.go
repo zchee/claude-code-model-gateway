@@ -93,6 +93,9 @@ type stopper struct {
 	// the start and the one removed at the retirement must equal it in every field, not only in process number,
 	// generation and start token. The check before each signal compares the whole stored record either way.
 	exact bool
+	// admit, when not nil, is the caller's condition, consulted under the store's exclusion after the check before each
+	// signal has found the stored record unchanged. Its refusal, or the caller's end at that point, prevents the signal.
+	admit func(context.Context) error
 }
 
 // matches reports whether stored is the record the stop expects: the whole record in exact mode, its process number,
@@ -205,7 +208,7 @@ func (s *stopper) unavailable(err error, what string) error {
 	return fmt.Errorf("record %s: %s, but %w, so the record was not touched and is kept as it was", s.name, what, errRecordsBusy)
 }
 
-func (a Authority) stop(ctx context.Context, name string, expected procinfo.Record, exact bool) error {
+func (a Authority) stop(ctx context.Context, name string, expected procinfo.Record, exact bool, admit func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -218,7 +221,7 @@ func (a Authority) stop(ctx context.Context, name string, expected procinfo.Reco
 	if expected.StartToken == "" {
 		return fmt.Errorf("%w: the expected record %s has no start token", ErrNotOwned, name)
 	}
-	s := &stopper{a: a, ctx: ctx, name: name, budget: a.NativeProbe().Timeout(), exact: exact}
+	s := &stopper{a: a, ctx: ctx, name: name, budget: a.NativeProbe().Timeout(), exact: exact, admit: admit}
 	stored, err := s.load()
 	if failed := s.unavailable(err, "its record was to be read and nothing was signalled"); failed != nil {
 		return failed
@@ -323,11 +326,25 @@ func (s *stopper) escalate(sig syscall.Signal) (done bool, err error) {
 	// The decision is only as fresh as the samples just taken, so the final check never waits: a record lock held by
 	// another operation refuses the signal instead of letting it fire on a decision that has gone stale meanwhile.
 	// The check reads only the authoritative file and repairs nothing. The signal call runs under the lock.
+	//
+	// With a condition, its refusal is kept in admission and the caller's end at that point in callerErr and
+	// callerCause, so that they are classified by what happened before any search of the lock's error chain, which a
+	// refusal's cause could match. The caller's error and cause are only kept under the lock, never formatted there:
+	// formatting runs their own methods, which could wait for an operation that needs the exclusion this stop holds.
+	var admission, callerErr, callerCause error
 	err = s.a.Records.locked(s.ctx, false, func(dir *atomicfile.Dir) error {
 		if !stillStored(dir, s.name, s.stored) {
 			return errReplaced
 		}
-		if err := s.ctx.Err(); err != nil {
+		if s.admit != nil {
+			admission, callerErr, callerCause = s.admitted(sig)
+			if callerErr != nil {
+				return callerErr
+			}
+			if admission != nil {
+				return admission
+			}
+		} else if err := s.ctx.Err(); err != nil {
 			return err
 		}
 		// Success is judged by the exit, not by the signal call: a call that fails because the process has just gone
@@ -340,6 +357,13 @@ func (s *stopper) escalate(sig syscall.Signal) (done bool, err error) {
 		}
 		return nil
 	})
+	// The caller's end was decided under the lock; only its diagnostic is built here, from the values kept then.
+	if callerErr != nil {
+		return false, fmt.Errorf("record %s: the %s was due and was not sent because the caller ended; %s: %w: %w", s.name, signalName(sig), s.attemptedText(), callerErr, callerCause)
+	}
+	if admission != nil {
+		return false, admission
+	}
 	if errors.Is(err, errReplaced) {
 		return false, fmt.Errorf("%w: record %s was replaced before the %v", ErrNotOwned, s.name, sig)
 	}
@@ -347,6 +371,22 @@ func (s *stopper) escalate(sig syscall.Signal) (done bool, err error) {
 		return false, failed
 	}
 	return false, err
+}
+
+// admitted consults the stop's condition before sig, synchronously and with the caller's own context, then checks
+// that context, whatever the condition answered. A caller that has ended wins: its error and its cause are returned
+// as they are, unformatted, and veto is nil. Otherwise a refusal is returned as veto, an *EffectVetoedError holding
+// the condition's error unchanged. All nil admits the signal. Nothing is signalled here, and a prevented signal is not
+// recorded as attempted.
+func (s *stopper) admitted(sig syscall.Signal) (veto, ctxErr, cause error) {
+	refusal := s.admit(s.ctx)
+	if ctxErr = s.ctx.Err(); ctxErr != nil {
+		return nil, ctxErr, context.Cause(s.ctx)
+	}
+	if refusal != nil {
+		return &EffectVetoedError{Name: s.name, Signal: sig, Cause: refusal}, nil, nil
+	}
+	return nil, nil, nil
 }
 
 // nativeEvidence reports whether p is the native probe, the only evidence the built-in delivery may act on.

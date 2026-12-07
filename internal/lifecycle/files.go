@@ -21,6 +21,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -188,8 +189,9 @@ var ErrNoStartupFailure = errors.New("no startup-failure record matches the proc
 // absence.
 var ErrStartupFailureCutoff = errors.New("the startup-failure lookup reached its deadline")
 
-// errStartupFailureWithinUnimplemented is the refusal of the declaration that precedes the implementation.
-var errStartupFailureWithinUnimplemented = errors.New("lifecycle: StartupFailureWithin is not implemented")
+// startupFailureReadLimit is the size of the largest whole serialized record StartupFailureWithin decodes. The read
+// takes one byte more, so that a longer record is seen to be longer without reading the rest of it.
+const startupFailureReadLimit = 65536
 
 // StartupFailureWithin returns the message of the startup-failure record of process pid in generation, with one
 // bounded synchronous read, for a caller that has until the absolute deadline. Only a record naming that exact process
@@ -212,7 +214,76 @@ var errStartupFailureWithinUnimplemented = errors.New("lifecycle: StartupFailure
 // is still live. A refusal returns no message. No reader outlives the call, and an in-flight read is not
 // interrupted.
 func (f Files) StartupFailureWithin(ctx context.Context, deadline time.Time, pid int, generation string) (string, error) {
-	return "", errStartupFailureWithinUnimplemented
+	now := clock(f.Now)
+	if err := startupFailureGate(ctx, now(), deadline); err != nil {
+		return "", err
+	}
+	message, err := f.boundedStartupFailure(pid, generation)
+	// Nothing read is handed back before this second check, which follows every outcome of the read, the file closed
+	// and the bytes decoded.
+	if err := startupFailureGate(ctx, now(), deadline); err != nil {
+		return "", err
+	}
+	if err != nil {
+		return "", err
+	}
+	return message, nil
+}
+
+// startupFailureGate checks the caller's context after a clock reading taken by its caller, then the reading against
+// the deadline: an ended caller wins with its error and its cause, and a reading at or after the deadline is a cutoff.
+func startupFailureGate(ctx context.Context, reading, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("startup-failure lookup: the caller ended: %w: %w", err, context.Cause(ctx))
+	}
+	if !reading.Before(deadline) {
+		return fmt.Errorf("%w: %w", ErrStartupFailureCutoff, context.DeadlineExceeded)
+	}
+	return nil
+}
+
+// boundedStartupFailure is the one synchronous read of StartupFailureWithin. It reads at most startupFailureReadLimit+1
+// bytes of a regular file opened without following a link, closes it before returning, and decodes only a record of
+// at most startupFailureReadLimit bytes. A failure of any kind is ErrNoStartupFailure; the I/O error is kept as text
+// only, so that it is not taken for evidence that the file or the process is absent.
+func (f Files) boundedStartupFailure(pid int, generation string) (string, error) {
+	if generation == "" {
+		return "", fmt.Errorf("%w: an empty generation matches no record", ErrNoStartupFailure)
+	}
+	if !validStateDir(f.StateDir) {
+		return "", fmt.Errorf("%w: the state directory %q is not an absolute clean path", ErrNoStartupFailure, f.StateDir)
+	}
+	data, err := readBounded(f.StateDir, failureFile, startupFailureReadLimit+1)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrNoStartupFailure, err.Error())
+	}
+	if len(data) > startupFailureReadLimit {
+		return "", fmt.Errorf("%w: the record is larger than %d bytes", ErrNoStartupFailure, startupFailureReadLimit)
+	}
+	var v failure
+	if !decodeRecord(data, &v) {
+		return "", fmt.Errorf("%w: the record is malformed", ErrNoStartupFailure)
+	}
+	if v.PID == nil || *v.PID != pid || v.Message == nil || v.Generation != generation {
+		return "", fmt.Errorf("%w: the record names another process or generation, or has no message", ErrNoStartupFailure)
+	}
+	return *v.Message, nil
+}
+
+// readBounded reads at most limit bytes of the regular file name in the directory at dirPath, opened through the held
+// directory without following a link, and closes the file and the directory before it returns.
+func readBounded(dirPath, name string, limit int64) ([]byte, error) {
+	dir, err := atomicfile.OpenDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	file, err := dir.OpenRegular(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	return io.ReadAll(io.LimitReader(file, limit))
 }
 
 // truthyChild applies the JavaScript test before JSON.stringify converts infinities to null.

@@ -180,7 +180,7 @@ func (a Authority) Resolve(ctx context.Context, name string, port uint16) (Owner
 // reading at the start is Store.ReadContext's, which repairs a stale or missing decimal mirror before the stored record
 // is compared with expected: a stop refused at that comparison, or later before any signal, may have written both.
 func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Record) error {
-	return a.stop(ctx, name, expected, false)
+	return a.stop(ctx, name, expected, false, nil)
 }
 
 // StopExact requires the whole expected record at load, signal revalidation and conditional retirement.
@@ -192,7 +192,7 @@ func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Reco
 // A replacement that keeps the process number, generation and start token but differs in another field is therefore
 // neither signalled as the expected record nor removed by its retirement.
 func (a Authority) StopExact(ctx context.Context, name string, expected procinfo.Record) error {
-	return a.stop(ctx, name, expected, true)
+	return a.stop(ctx, name, expected, true, nil)
 }
 
 // ErrEffectVetoed is matched by every EffectVetoedError. If the original caller ended, its outcome takes precedence;
@@ -227,9 +227,6 @@ func (e *EffectVetoedError) Unwrap() []error {
 	return []error{ErrEffectVetoed, e.Cause}
 }
 
-// errStopExactAdmittedUnimplemented is the refusal of the declaration that precedes the implementation.
-var errStopExactAdmittedUnimplemented = errors.New("ownership: StopExactAdmitted is not implemented")
-
 // StopExactAdmitted is StopExact with one more check before each signal, for a caller whose authority to stop can be
 // withdrawn while the stop runs. A nil admit is refused with ErrNoCondition before anything is read or signalled.
 //
@@ -248,5 +245,8 @@ var errStopExactAdmittedUnimplemented = errors.New("ownership: StopExactAdmitted
 // must not take a lock that is held while the store's exclusion is taken, and must not keep ctx after it returns.
 // Stop and StopExact are unchanged and never consult a condition.
 func (a Authority) StopExactAdmitted(ctx context.Context, name string, expected procinfo.Record, admit func(context.Context) error) error {
-	return errStopExactAdmittedUnimplemented
+	if admit == nil {
+		return ErrNoCondition
+	}
+	return a.stop(ctx, name, expected, true, admit)
 }
