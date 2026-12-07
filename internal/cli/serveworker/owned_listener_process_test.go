@@ -78,13 +78,15 @@ func (b *lineBuffer) String() string {
 	return b.buf.String()
 }
 
-// handoff is what a supervisor gives one supervised worker, prepared by the test in the supervisor's place. The
-// listener and the drain channel come from a real workerlink reservation, so that the port refuses connections only
-// once both copies of the listener are closed, as it does under the supervisor.
+// handoff is what a supervisor gives one supervised worker, prepared by the test in the supervisor's place. A real
+// workerlink reservation holds the TCP port and backs the drain channel. The listener slot normally gets a copy of
+// the reservation's listener, so the port refuses connections only when both copies close. The UDP refusal case
+// puts its paired UDP socket in that slot instead.
 //
 // The child's descriptor for files[i] is firstChildFD+i: the fixture runner puts its private directory at 3, and the
 // helper consumes it. A nil entry is closed in the child.
 type handoff struct {
+	t       *testing.T
 	env     gatewaytest.Environment
 	home    string
 	files   []*os.File
@@ -120,10 +122,34 @@ func fd(slot int) string { return strconv.Itoa(firstChildFD + slot) }
 // by its own variable.
 func newHandoff(t *testing.T) *handoff {
 	t.Helper()
+	return newHandoffWithListener(t, false)
+}
+
+// newHandoffWithListener optionally pairs the held TCP port with a UDP socket for the child's listener slot.
+func newHandoffWithListener(t *testing.T, pairUDP bool) *handoff {
+	t.Helper()
+	const tcpRequest = "127.0.0.1:0"
+	limit := 1
+	if pairUDP {
+		limit = 8
+	}
+	var candidates []uint16
+	attempts := 0
+	candidate, udpRequest, held := "unassigned", "unassigned", "none"
+	fail := func(op string, err error) {
+		t.Helper()
+		if pairUDP {
+			if errors.Is(err, syscall.EADDRINUSE) {
+				op += " (conflicting owner unavailable)"
+			}
+			t.Fatalf("%s: fixture arrangement / before worker launch: registry TCP port zero (tcp4 %s), UDP bind to same port (udp4 %s); operation=%s; attempts=%d/%d; candidate=%s; candidates tried=%v; held at failure=%s: %v", t.Name(), tcpRequest, udpRequest, op, attempts, limit, candidate, candidates, held, err)
+		}
+		t.Fatalf("%s: %v", op, err)
+	}
 	// The nested test name alone can exceed the Unix socket pathname limit.
 	home, err := os.MkdirTemp("", "mgw-own-")
 	if err != nil {
-		t.Fatal(err)
+		fail("create fixture home", err)
 	}
 	t.Cleanup(func() {
 		if err := os.RemoveAll(home); err != nil {
@@ -133,42 +159,113 @@ func newHandoff(t *testing.T) *handoff {
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
 	state := filepath.Join(env["CLAUDE_CONFIG_DIR"], "model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
-		t.Fatal(err)
+		fail("create worker state directory", err)
 	}
 	if err := os.WriteFile(filepath.Join(state, "control-token"), []byte(ownedToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+		fail("write worker control token file", err)
 	}
 	env["CODEX_GATEWAY_SOCKET_PATH"] = filepath.Join(home, "configured.sock")
 	var cfg net.ListenConfig
 	var dialer net.Dialer
 	reg := workerlink.NewRegistry(cfg.Listen, dialer.DialContext)
-	res, err := reg.Reserve(t.Context(), ownedGeneration, 0)
-	if err != nil {
-		t.Fatalf("reserve the worker's listener: %v", err)
-	}
-	t.Cleanup(func() { _ = res.End() })
-	listener, err := res.File()
-	if err != nil {
-		t.Fatalf("take the worker's copy of its listener: %v", err)
-	}
-	drain, child, err := res.DrainChannel()
-	if err != nil {
-		_ = listener.Close()
-		t.Fatalf("take the worker's drain channel: %v", err)
-	}
-	reportR, reportW := pipe(t)
-	liveR, liveW := pipe(t)
-	h := &handoff{
-		env: env, home: home, files: []*os.File{reportW, liveR, listener, child}, reportR: reportR, liveW: liveW,
-		reg: reg, res: res, drain: drain, reader: bufio.NewReader(drain), port: res.Port(),
+	ctx := t.Context()
+	var res *workerlink.Reservation
+	var udp net.PacketConn
+	for i := range limit {
+		attempts = i + 1
+		candidate, udpRequest, held = "unassigned", "unassigned", "none"
+		res, err = reg.Reserve(ctx, ownedGeneration, 0)
+		if err != nil {
+			fail("reserve the worker's listener and drain channel", err)
+		}
+		if !pairUDP {
+			break
+		}
+		candidates = append(candidates, res.Port())
+		candidate = strconv.Itoa(int(res.Port()))
+		udpRequest = net.JoinHostPort("127.0.0.1", candidate)
+		held = "tcp4 " + udpRequest + " and drain pair"
+		if err := ctx.Err(); err != nil {
+			fail("prepare to bind the worker's UDP socket", errors.Join(err, res.End()))
+		}
+		udp, err = cfg.ListenPacket(ctx, "udp4", udpRequest)
+		if err == nil {
+			held += ", udp4 " + udpRequest
+			break
+		}
+		// End removes the generation and releases the TCP listener and both drain ends before any retry.
+		op := "bind the worker's UDP socket"
+		if endErr := res.End(); endErr != nil {
+			fail(op+" and release the rejected reservation", errors.Join(err, endErr))
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			fail(op, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			fail(op+" before cancellation", errors.Join(err, ctxErr))
+		}
+		if attempts == limit {
+			fail(op+": candidate pairs exhausted", err)
+		}
 	}
 	t.Cleanup(func() {
-		for _, f := range h.files {
-			if f != nil {
-				_ = f.Close()
-			}
+		if err := res.End(); err != nil {
+			t.Errorf("release worker reservation: %v", err)
 		}
 	})
+	if udp != nil {
+		t.Cleanup(func() {
+			if err := udp.Close(); err != nil {
+				t.Errorf("close held UDP socket at %s: %v", udpRequest, err)
+			}
+		})
+		if err := ctx.Err(); err != nil {
+			fail("prepare the winning pair for handoff", err)
+		}
+	}
+	h := &handoff{t: t, env: env, home: home, files: make([]*os.File, drainSlot+1), reg: reg, res: res, port: res.Port()}
+	t.Cleanup(h.closeTransfer)
+	var listener *os.File
+	if udp != nil {
+		listener, err = udp.(*net.UDPConn).File()
+	} else {
+		listener, err = res.File()
+	}
+	if err != nil {
+		fail("duplicate the worker's listener-slot socket", err)
+	}
+	h.files[listenerSlot] = listener
+	drain, child, err := res.DrainChannel()
+	if err != nil {
+		fail("take the worker's drain channel", err)
+	}
+	h.files[drainSlot] = child
+	h.drain, h.reader = drain, bufio.NewReader(drain)
+	reportR, reportW, err := os.Pipe()
+	if err != nil {
+		fail("open the report pipe", err)
+	}
+	h.reportR, h.files[reportSlot] = reportR, reportW
+	t.Cleanup(func() {
+		if err := reportR.Close(); err != nil {
+			t.Errorf("close report reader: %v", err)
+		}
+	})
+	liveR, liveW, err := os.Pipe()
+	if err != nil {
+		fail("open the liveness pipe", err)
+	}
+	h.liveW, h.files[liveSlot] = liveW, liveR
+	t.Cleanup(func() {
+		if err := liveW.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("close liveness writer: %v", err)
+		}
+	})
+	if pairUDP {
+		if err := ctx.Err(); err != nil {
+			fail("finalize the paired handoff", err)
+		}
+	}
 	env["MODEL_GATEWAY_CONTROL_FDS"] = fd(reportSlot) + "," + fd(liveSlot)
 	env[workerlink.ListenerFDEnv] = fd(listenerSlot)
 	env[workerlink.DrainFDEnv] = fd(drainSlot)
@@ -233,10 +330,13 @@ func (h *handoff) launch(t *testing.T, mode string) *launched {
 
 // closeTransfer closes the parent's copies of what the child inherited.
 func (h *handoff) closeTransfer() {
+	h.t.Helper()
 	for i, f := range h.files {
 		if f != nil {
-			_ = f.Close()
 			h.files[i] = nil
+			if err := f.Close(); err != nil {
+				h.t.Errorf("close the parent's copy of worker descriptor %s: %v", fd(i), err)
+			}
 		}
 	}
 }
@@ -452,7 +552,15 @@ func TestWorkerModes(t *testing.T) {
 					if tt.mode == "node-fixture" {
 						h.env["NODE_TEST_CONTEXT"] = "child-v8"
 					}
-					liveR, liveW := pipe(t)
+					liveR, liveW, err := os.Pipe()
+					if err != nil {
+						t.Fatalf("open the fixture liveness pipe: %v", err)
+					}
+					t.Cleanup(func() {
+						if err := liveW.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+							t.Errorf("close the fixture liveness writer: %v", err)
+						}
+					})
 					h.liveW = liveW
 					h.env["NODE_CHANNEL_FD"] = h.add(liveR)
 				}
@@ -651,6 +759,7 @@ func TestSupervisedWorkerRefusesBadHandoff(t *testing.T) {
 		_ = h.files[slot].Close()
 		h.files[slot] = f
 	}
+	const udpRow = "error: listener descriptor is a UDP socket on the expected port"
 	tests := map[string]struct {
 		breakIt breakFunc
 		roles   []string
@@ -735,19 +844,7 @@ func TestSupervisedWorkerRefusesBadHandoff(t *testing.T) {
 		"error: listener descriptor is a connected TCP stream": {func(t *testing.T, h *handoff) {
 			replace(h, listenerSlot, connectedTCP(t))
 		}, listenerRole, wrongKind},
-		"error: listener descriptor is a UDP socket on the expected port": {func(t *testing.T, h *handoff) {
-			var cfg net.ListenConfig
-			pc, err := cfg.ListenPacket(t.Context(), "udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(h.port))))
-			if err != nil {
-				t.Fatalf("bind a UDP socket on the reserved port: %v", err)
-			}
-			t.Cleanup(func() { _ = pc.Close() })
-			f, err := pc.(*net.UDPConn).File()
-			if err != nil {
-				t.Fatal(err)
-			}
-			replace(h, listenerSlot, f)
-		}, listenerRole, wrongKind},
+		udpRow: {nil, listenerRole, wrongKind},
 		"error: listener descriptor listens on another port than the configured one": {func(t *testing.T, h *handoff) {
 			replace(h, listenerSlot, tcpListenerFile(t))
 		}, listenerRole, wrongKind},
@@ -803,8 +900,13 @@ func TestSupervisedWorkerRefusesBadHandoff(t *testing.T) {
 			if !portRows[name] {
 				t.Parallel()
 			}
-			h := newHandoff(t)
-			tc.breakIt(t, h)
+			var h *handoff
+			if name == udpRow {
+				h = newHandoffWithListener(t, true)
+			} else {
+				h = newHandoff(t)
+				tc.breakIt(t, h)
+			}
 			l := h.launch(t, ownedMode)
 			port := l.awaitReady(t)
 			h.closeTransfer()
