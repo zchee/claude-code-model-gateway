@@ -21,6 +21,7 @@ package ownership
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"time"
 
@@ -192,4 +193,60 @@ func (a Authority) Stop(ctx context.Context, name string, expected procinfo.Reco
 // neither signalled as the expected record nor removed by its retirement.
 func (a Authority) StopExact(ctx context.Context, name string, expected procinfo.Record) error {
 	return a.stop(ctx, name, expected, true)
+}
+
+// ErrEffectVetoed is matched by every EffectVetoedError. If the original caller ended, its outcome takes precedence;
+// seeing a veto type in the caller's cause does not classify this call as a veto. Otherwise use *EffectVetoedError to
+// identify a refused delivery, not ErrEffectVetoed or sentinels in the condition's cause.
+var ErrEffectVetoed = errors.New("the signal was refused by the caller's condition")
+
+// ErrNoCondition refuses a StopExactAdmitted call whose condition is nil, before anything is read or signalled.
+var ErrNoCondition = errors.New("StopExactAdmitted needs a condition")
+
+// EffectVetoedError reports a signal that the condition of StopExactAdmitted refused while the caller was still live.
+// The signal was not sent and no delivery of it is claimed; the stop goes no further and the record is kept. A
+// terminate that was sent before a refused kill stays attempted.
+type EffectVetoedError struct {
+	// Name is the record name of the stop.
+	Name string
+	// Signal is the signal that was due and was not sent.
+	Signal os.Signal
+	// Cause is the condition's error, unchanged.
+	Cause error
+}
+
+func (e *EffectVetoedError) Error() string {
+	return fmt.Sprintf("record %s: the %v was due and was not sent: %v: %v", e.Name, e.Signal, ErrEffectVetoed, e.Cause)
+}
+
+// Unwrap returns ErrEffectVetoed and the condition's error, omitting a nil one.
+func (e *EffectVetoedError) Unwrap() []error {
+	if e.Cause == nil {
+		return []error{ErrEffectVetoed}
+	}
+	return []error{ErrEffectVetoed, e.Cause}
+}
+
+// errStopExactAdmittedUnimplemented is the refusal of the declaration that precedes the implementation.
+var errStopExactAdmittedUnimplemented = errors.New("ownership: StopExactAdmitted is not implemented")
+
+// StopExactAdmitted is StopExact with one more check before each signal, for a caller whose authority to stop can be
+// withdrawn while the stop runs. A nil admit is refused with ErrNoCondition before anything is read or signalled.
+//
+// Every exact check of StopExact is kept as it is. Under the store's exclusion that the check before each signal
+// already holds, and only after that check found the stored record unchanged, admit is called synchronously with ctx
+// itself, the caller's original context; then the caller's context is checked, a nil result included; then the signal
+// is sent as StopExact sends it. This is done for the terminate and again, freshly, for the kill; admit is consulted
+// nowhere else, so a process found gone or ended is retired without it, and a record found replaced is refused as
+// StopExact refuses it, without it.
+//
+// The result is classified by what happened, never by searching admit's error: when the caller's context has ended at
+// that check, the caller wins whatever admit returned, and the error matches both the context's error and its cause;
+// otherwise a non-nil admit result is an *EffectVetoedError holding it unchanged. Every other result is StopExact's.
+//
+// admit must be read-only and return promptly; it must not wait for the store, for another stop or for a migration,
+// must not take a lock that is held while the store's exclusion is taken, and must not keep ctx after it returns.
+// Stop and StopExact are unchanged and never consult a condition.
+func (a Authority) StopExactAdmitted(ctx context.Context, name string, expected procinfo.Record, admit func(context.Context) error) error {
+	return errStopExactAdmittedUnimplemented
 }
