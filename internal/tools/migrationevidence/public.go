@@ -742,11 +742,7 @@ func checkStep(k cycleKey, s *step) error {
 	deferred := k.name == "neither" && k.branch == "start"
 	switch r.Step {
 	case "doctor":
-		want := uint64(1)
-		if k.name == "neither" {
-			want = 0
-		}
-		if !exitIs(r, want) {
+		if !exitIs(r, 1) {
 			return errors.New("doctor's exit status does not match the case")
 		}
 		if err := checkFindings(k.name, r.Diagnoses); err != nil {
