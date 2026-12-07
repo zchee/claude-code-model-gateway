@@ -82,6 +82,14 @@ var (
 // settingsMatcher is the matcher every settings hook is configured with.
 const settingsMatcher = "startup|resume"
 
+// occupiedListener is the listener the occupied-port control reports: the port is held, and the refusal does not
+// identify the holder. It is a public label of that one control only, outside listenerNames, so neither another step
+// nor the private state parser, which reads listenerNames, admits it.
+const (
+	occupiedListener = "occupied"
+	occupiedControl  = "node-listener-only"
+)
+
 // pluginHookSteps maps each step that dispatches one plugin's SessionStart hook to that plugin.
 var pluginHookSteps = map[string]string{
 	"old-hook":         "legacy",
@@ -124,7 +132,7 @@ var immutableSteps = []string{
 	"foreign-generation",
 }
 
-// pendingControls are the two controls that start from the same captured pending start.
+// pendingControls are the two controls that each start from a pending start captured for that control.
 var pendingControls = []string{"wrong-end-state", "foreign-generation"}
 
 // controlSteps are the negative controls. Each runs on a separate copy of its cycle's home, so it is not part of the
@@ -436,7 +444,7 @@ func checkCaseRow(r *caseRow) error {
 	case r.Signal != nil && *r.Signal == 0:
 		return errors.New("signal is not positive")
 	}
-	if !slices.Contains(listenerNames, r.Listener) {
+	if !slices.Contains(listenerNames, r.Listener) && (r.Listener != occupiedListener || r.Step != occupiedControl) {
 		return errors.New("unknown listener")
 	}
 	if (r.Listener == "go") != (r.Generation != "") {
@@ -759,8 +767,8 @@ func checkStep(k cycleKey, s *step) error {
 		if err := checkFindings(k.name, r.Diagnoses); err != nil {
 			return err
 		}
-	case "node-listener-only":
-		if r.Listener != "node" || len(r.Diagnoses) != 0 || !exitIs(r, 1) || r.Stdout != emptyDigest || r.Stderr != occupiedDigest {
+	case occupiedControl:
+		if r.Listener != occupiedListener || len(r.Diagnoses) != 0 || !exitIs(r, 1) || r.Stdout != emptyDigest || r.Stderr != occupiedDigest {
 			return errors.New("the listener-only control is not the occupied-port refusal")
 		}
 	case "hosts-block-only":
@@ -1043,18 +1051,18 @@ func checkGenerations(cycles map[cycleKey][]*step) error {
 	return nil
 }
 
-// checkPending requires each pending-generation control to report regular manifest and events images that it leaves
-// unchanged, and both controls to start from the same journal: for each role, the same digests before the control,
-// each as many times. Only the digests are compared across controls; the whole image is compared within each.
+// checkPending requires each pending-generation control to report at least one manifest and at least one events image
+// pair, and every such pair to be regular before the control with the whole image after equal to it. Each control
+// starts from a pending start captured for it alone, so nothing is compared across the controls: neither equal nor
+// different digests are required, and no digest stands for a private generation.
 func checkPending(steps []*step) error {
 	roles := []string{"manifest", "events"}
-	var first map[string][]string
 	for _, s := range steps {
 		if !slices.Contains(pendingControls, s.row.Step) {
 			continue
 		}
-		before := map[string][]string{}
 		for _, role := range roles {
+			reported := false
 			for _, f := range s.files {
 				if f.Role != role {
 					continue
@@ -1062,20 +1070,10 @@ func checkPending(steps []*step) error {
 				if f.Before.Kind != "regular" || f.Before != f.After {
 					return fmt.Errorf("line %d: a pending journal image is not regular and unchanged", f.line)
 				}
-				before[role] = append(before[role], f.Before.SHA256)
+				reported = true
 			}
-			if len(before[role]) == 0 {
+			if !reported {
 				return fmt.Errorf("a pending control does not report its %s", role)
-			}
-			slices.Sort(before[role])
-		}
-		if first == nil {
-			first = before
-			continue
-		}
-		for _, role := range roles {
-			if !slices.Equal(first[role], before[role]) {
-				return errors.New("the pending controls do not start from the same journal")
 			}
 		}
 	}

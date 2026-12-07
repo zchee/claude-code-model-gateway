@@ -414,12 +414,129 @@ type oracleReadBound struct {
 	waitReady func(fd int, remaining time.Duration) (bool, error)
 }
 
+// readOracle reads the oracle payload from fd, an owned duplicate of the inherited descriptor, through its end of
+// file. One budget of bound.timeout, measured on bound.now from a single start taken before the first input
+// operation (the discovery of a regular file's offset included), covers the whole read, and its deadline is
+// exclusive. The time left is checked before every wait, and the deadline again when the wait returns, so readiness
+// observed at or after it never starts a read; it is checked again when each read returns, before any progress or
+// end of file is accepted. A wait that reports not ready is followed by another wait with only what remains, never by
+// a read, and neither readiness, a read nor a partial payload renews the budget. It refuses an empty payload, more
+// than bound.limit bytes, a read or wait error and a deadline reached before end of file is accepted, whatever it has
+// read by then, a complete valid document included. Reaching the limit is not end of file. A nil bound.now or
+// bound.waitReady is the monotonic clock or poll(2). The deadline bounds which observations are accepted, not how long
+// a system call takes to return: a late wait or read is refused when it returns, and no reader is left behind to
+// enforce a return time.
+//
+// The descriptor and its open file description belong to the caller: no file status flag is changed, and a regular
+// file is read with pread(2) from the offset it had on entry, so the caller's offset is not moved either. Readiness
+// of a regular file does not bound the file system's service time. A pipe is read with read(2) on a readiness answer;
+// that read cannot block indefinitely only under conditions the caller establishes for the whole read (see
+// runVerifyWithDescriptors).
+func readOracle(fd int, regular bool, bound oracleReadBound) ([]byte, error) {
+	now, waitReady := bound.now, bound.waitReady
+	if now == nil {
+		now = time.Now
+	}
+	if waitReady == nil {
+		waitReady = pollReadable
+	}
+	if bound.limit <= 0 || bound.timeout <= 0 {
+		return nil, errors.New("no oracle bound")
+	}
+	start := now()
+	expired := func() bool { return now().Sub(start) >= bound.timeout }
+	errDeadline := errors.New("oracle has no accepted end of file within its budget")
+	var base int64
+	if regular {
+		off, err := unix.Seek(fd, 0, io.SeekCurrent)
+		if err != nil {
+			return nil, errors.New("oracle offset cannot be read")
+		}
+		if expired() {
+			return nil, errDeadline
+		}
+		base = off
+	}
+	buf := make([]byte, bound.limit+1)
+	got := 0
+	for {
+		remaining := bound.timeout - now().Sub(start)
+		if remaining <= 0 {
+			return nil, errDeadline
+		}
+		ready, err := waitReady(fd, remaining)
+		if err != nil {
+			return nil, errors.New("oracle readiness cannot be awaited")
+		}
+		if expired() {
+			return nil, errDeadline
+		}
+		if !ready {
+			continue
+		}
+		var n int
+		if regular {
+			n, err = unix.Pread(fd, buf[got:], base+int64(got))
+		} else {
+			n, err = unix.Read(fd, buf[got:])
+		}
+		if expired() {
+			return nil, errDeadline
+		}
+		switch {
+		case errors.Is(err, unix.EINTR), errors.Is(err, unix.EAGAIN):
+			continue
+		case err != nil:
+			return nil, errors.New("oracle cannot be read")
+		case n == 0:
+			if got == 0 {
+				return nil, errors.New("oracle is empty")
+			}
+			return buf[:got], nil
+		}
+		if got += n; got > bound.limit {
+			return nil, errors.New("oracle exceeds its byte limit")
+		}
+	}
+}
+
+// pollReadable waits at most remaining for fd to become readable through poll(2). End of file and an error condition
+// count as readable, since a read then returns at once. An interrupted wait reports not ready.
+func pollReadable(fd int, remaining time.Duration) (bool, error) {
+	ms := int((remaining + time.Millisecond - 1) / time.Millisecond)
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, ms)
+	if errors.Is(err, unix.EINTR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fds[0].Revents&unix.POLLNVAL != 0 {
+		return false, errors.New("not an open descriptor")
+	}
+	return n > 0 && fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0, nil
+}
+
+// runVerifyWithDescriptors verifies with the observation directory and the oracle handed over as the inherited
+// descriptor numbers obsFD and oracleFD. It never closes, retains or changes the status flags of either number; it
+// works only on close-on-exec duplicates of its own, closed on every return. The caller establishes, and this function
+// does not check:
+//   - both numbers are distinct and stay open, bound to the intended open file descriptions, until both duplicates are
+//     acquired; a caller that cannot keep that lifetime must not hand them off;
+//   - when the oracle is a pipe, that for the whole read this call is its single consumer, no new writer opens the
+//     stream after its end of file, and nothing changes the descriptor's shared status flags; a caller that cannot
+//     establish these conditions must not hand over a pipe;
+//   - the publication precondition of verifyFullPrivate on the evidence directory.
 func runVerifyWithDescriptors(inv invocation, obsFD, oracleFD int, stderr io.Writer) int {
 	return runVerifyWithDescriptorsBounded(inv, obsFD, oracleFD, oracleReadBound{limit: collectOutputLimit, timeout: privateOracleTimeout}, stderr)
 }
 
 // runVerifyWithDescriptorsBounded is runVerifyWithDescriptors with the bound of the oracle read passed in.
 func runVerifyWithDescriptorsBounded(inv invocation, obsFD, oracleFD int, bound oracleReadBound, stderr io.Writer) int {
+	// The examination of the borrowed numbers decides only whether they are available. Both are examined before either
+	// duplicate exists, so a duplicate cannot take a closed number and make it look available. The resources the
+	// verification uses are validated on the duplicates below.
 	var obsSt, orSt unix.Stat_t
 	if err := unix.Fstat(obsFD, &obsSt); err != nil {
 		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
@@ -427,16 +544,6 @@ func runVerifyWithDescriptorsBounded(inv invocation, obsFD, oracleFD int, bound 
 	}
 	if err := unix.Fstat(oracleFD, &orSt); err != nil {
 		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
-		return statusRefused
-	}
-	uid := uint32(os.Geteuid())
-	if uint32(obsSt.Mode)&unix.S_IFMT != unix.S_IFDIR || uint32(obsSt.Mode)&0o7777 != 0o700 || obsSt.Uid != uid {
-		refuse(stderr, privateClassInvalidSource)
-		return statusRefused
-	}
-	orType := uint32(orSt.Mode) & unix.S_IFMT
-	if (orType != unix.S_IFIFO && orType != unix.S_IFREG) || orSt.Uid != uid {
-		refuse(stderr, privateClassInvalidSource)
 		return statusRefused
 	}
 
@@ -453,11 +560,26 @@ func runVerifyWithDescriptorsBounded(inv invocation, obsFD, oracleFD int, bound 
 		refuse(stderr, privateClassInvalidSource)
 		return statusRefused
 	}
-	oracleFile := os.NewFile(uintptr(dupOracle), "oracle")
-	defer func() { _ = oracleFile.Close() }()
+	defer func() { _ = unix.Close(dupOracle) }()
 
-	rawOracle, err := io.ReadAll(io.LimitReader(oracleFile, int64(bound.limit)+1))
-	if err != nil || len(rawOracle) == 0 || len(rawOracle) > bound.limit {
+	uid := uint32(os.Geteuid())
+	if err := unix.Fstat(dupObs, &obsSt); err != nil ||
+		uint32(obsSt.Mode)&unix.S_IFMT != unix.S_IFDIR || uint32(obsSt.Mode)&0o7777 != 0o700 || obsSt.Uid != uid {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	if err := unix.Fstat(dupOracle, &orSt); err != nil {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+	orType := uint32(orSt.Mode) & unix.S_IFMT
+	if (orType != unix.S_IFIFO && orType != unix.S_IFREG) || orSt.Uid != uid {
+		refuse(stderr, privateClassInvalidSource)
+		return statusRefused
+	}
+
+	rawOracle, err := readOracle(dupOracle, orType == unix.S_IFREG, bound)
+	if err != nil {
 		refuse(stderr, privateClassInvalidSource)
 		return statusRefused
 	}
