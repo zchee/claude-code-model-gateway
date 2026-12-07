@@ -205,6 +205,9 @@ func TestEvidenceVerification(t *testing.T) {
 		rows  func(t *testing.T, r *rehEvTRows, draw func() string)
 		bytes func(t *testing.T, files map[string][]byte)
 		ok    bool
+		// sync runs the row's check synchronously under the fail-stop watchdog (evVerTCheckPublic) instead of the
+		// releasing helper; only rows whose candidates are all regular files set it.
+		sync bool
 	}{
 		// Catches a check that refuses a consistent public projection, for example by requiring an order, count or
 		// value the public evidence does not fix.
@@ -1429,11 +1432,12 @@ func TestEvidenceVerification(t *testing.T) {
 				c.insert(c.index(t, "foreign-generation")+1, s)
 			},
 		},
-		// Catches a check that does not require the Node listener at the listener-only control.
-		"error: node-listener-only without a Node listener": {
+		// Catches a check that does not require the occupied listener at the listener-only control.
+		"error: node-listener-only reports no listener": {
 			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
 				r.caseRow(t, "neither", "start", "node-listener-only").Listener = "none"
 			},
+			sync: true,
 		},
 		// Catches a check that does not compare the occupied-port refusal with its fixed digest.
 		"error: node-listener-only with another refusal message": {
@@ -1507,12 +1511,16 @@ func TestEvidenceVerification(t *testing.T) {
 				r.files = slices.Delete(r.files, i, i+1)
 			},
 		},
-		// Catches a check that does not compare the before images across the pending controls.
-		"error: pending controls start from different manifests": {
+		// Catches a check that still compares the manifest images across the pending controls: each control starts from
+		// its own captured pending start, so the second control's manifest, regular and unchanged across the control,
+		// holds other bytes than the first control's. Only the manifest pair changes.
+		"success: pending controls report independently captured manifests": {
 			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
 				f := r.fileRow(t, "neither", "start", "foreign-generation", "manifest")
 				f.Before, f.After = rehEvTRegular(rehEvTOtherManifest), rehEvTRegular(rehEvTOtherManifest)
 			},
+			ok:   true,
+			sync: true,
 		},
 		// Catches a check that does not require a pending control to leave the journal unchanged.
 		"error: a pending control changes the events prefix": {
@@ -1571,12 +1579,16 @@ func TestEvidenceVerification(t *testing.T) {
 				f.Before, f.After = rehEvTAbsent(), rehEvTAbsent()
 			},
 		},
-		// Catches a check that compares the manifests across pending controls but not the events prefixes.
-		"error: pending controls start from different events prefixes": {
+		// Catches a check that still compares the events prefixes across the pending controls: the second control's
+		// events image, regular and unchanged across the control, holds other bytes than the first control's. Only the
+		// events pair changes.
+		"success: pending controls report independently captured events prefixes": {
 			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
 				f := r.fileRow(t, "neither", "start", "foreign-generation", "events")
 				f.Before, f.After = rehEvTRegular(rehEvTOtherEvents), rehEvTRegular(rehEvTOtherEvents)
 			},
+			ok:   true,
+			sync: true,
 		},
 		// Catches a check that accepts a journal image of the manifest that is not a regular file. The symlink keeps the
 		// original digest before and after and a clean relative target, so only the regular-file requirement fails.
@@ -1785,8 +1797,13 @@ func TestEvidenceVerification(t *testing.T) {
 			if !tt.ok && gocmp.Equal(base, files) {
 				t.Fatal("the row left the specimen unchanged")
 			}
-			fx := rehEvTNewFixture(t, files)
-			status, ok := rehEvTCheck(t, fx, rehEvTRevision)
+			var status int
+			var ok bool
+			if tt.sync {
+				status, ok = evVerTCheckPublic(t, files)
+			} else {
+				status, ok = rehEvTCheck(t, rehEvTNewFixture(t, files), rehEvTRevision)
+			}
 			if !ok {
 				return
 			}
