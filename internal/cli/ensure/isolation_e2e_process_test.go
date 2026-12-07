@@ -26,7 +26,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"net"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -41,6 +41,7 @@ import (
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
@@ -64,6 +65,7 @@ type ensureTE2EFixture struct {
 	home          string
 	project       string
 	stateDir      string
+	startupDir    *os.File
 	exeBin        string
 	proxyBin      string
 	localSettings string
@@ -75,18 +77,23 @@ type ensureTE2EFixture struct {
 	spawnPIDs     []int
 }
 
-func ensureTFreePort(t *testing.T) string {
+const ensureTPortClaims = "method=cooperative file locks directory=os.TempDir() family=tcp4 host=127.0.0.1"
+
+func ensureTReserveStartPorts(t *testing.T) (public, proxy string) {
 	t.Helper()
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	const block = "range=%d-%d"
+	t.Logf("fixture arrangement: pre-launch reserve public; %s "+block+" public=unassigned proxy=unassigned worker=unassigned",
+		ensureTPortClaims, gatewaytest.PortBlockFirst, gatewaytest.PortBlockLast)
+	publicPort := gatewaytest.ReservePort(t, os.TempDir())
+	t.Logf("fixture arrangement: pre-launch reserve proxy; %s "+block+" public=%d proxy=unassigned worker=unassigned",
+		ensureTPortClaims, gatewaytest.PortBlockFirst, gatewaytest.PortBlockLast, publicPort)
+	proxyPort := gatewaytest.ReservePort(t, os.TempDir())
+	if publicPort < gatewaytest.PortBlockFirst || publicPort > gatewaytest.PortBlockLast ||
+		proxyPort < gatewaytest.PortBlockFirst || proxyPort > gatewaytest.PortBlockLast || publicPort == proxyPort {
+		t.Fatalf("fixture arrangement: pre-launch reserve returned invalid or non-distinct ports; %s "+block+" public=%d proxy=%d",
+			ensureTPortClaims, gatewaytest.PortBlockFirst, gatewaytest.PortBlockLast, publicPort, proxyPort)
 	}
-	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return port
+	return strconv.Itoa(publicPort), strconv.Itoa(proxyPort)
 }
 
 func ensureTCopySelf(t *testing.T, dst string) {
@@ -150,13 +157,14 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 		}
 	}
 
+	startupDir := ensureTOpenStartupDir(t, stateDir)
 	exeBin := filepath.Join(stateDir, "bin", "model-gateway")
 	proxyBin := filepath.Join(stateDir, "bin", "claude-code-proxy")
 	ensureTCopySelf(t, exeBin)
 	ensureTBuildMockProxy(t, proxyBin)
 
-	shimPort := ensureTFreePort(t)
-	proxyPort := ensureTFreePort(t)
+	// The children bind their own sockets. Keep only the cooperative number claims until after Stop and reaping.
+	shimPort, proxyPort := ensureTReserveStartPorts(t)
 
 	overrides := map[string]string{
 		"HOME":                      home,
@@ -182,6 +190,7 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 		home:          home,
 		project:       project,
 		stateDir:      stateDir,
+		startupDir:    startupDir,
 		exeBin:        exeBin,
 		proxyBin:      proxyBin,
 		localSettings: localSettings,
@@ -384,13 +393,606 @@ func (f *ensureTE2EFixture) lifecycle(ver string) ensure.Lifecycle {
 	}
 }
 
+const (
+	ensureTStartLimit      = 15 * time.Second
+	ensureTMirrorWait      = 10 * time.Second
+	ensureTSnapshotLimit   = 4096
+	ensureTDiagnosticLimit = 16 << 10
+)
+
+type ensureTStartup struct {
+	entry, returned time.Time
+	out             launch.Outcome
+}
+
+func (f *ensureTE2EFixture) startInitial(t *testing.T, ctx context.Context, version string) ensureTStartup {
+	t.Helper()
+	gw := f.gateway(version, io.Discard, true)
+	start := ensureTStartup{entry: time.Now()}
+	out, err := gw.Start(ctx, launch.StartRequest{Operation: "start", ResumeIntent: true})
+	start.returned, start.out = time.Now(), out
+	if err != nil || !out.OK {
+		t.Fatal(f.startupDiagnostic(t.Name(), start, nil, err))
+	}
+	return start
+}
+
+type ensureTPIDObservation struct {
+	at      time.Time
+	pid     int
+	decimal string
+	status  string
+}
+
+func ensureTParsePID(raw []byte, rejectPID int) ensureTPIDObservation {
+	decimal := string(bytes.TrimSpace(raw))
+	if decimal == "" {
+		return ensureTPIDObservation{status: "empty"}
+	}
+	pid, err := strconv.Atoi(decimal)
+	if err != nil {
+		return ensureTPIDObservation{status: "malformed (raw value omitted)"}
+	}
+	if len(decimal) > 24 {
+		decimal = strconv.Itoa(pid)
+	}
+	obs := ensureTPIDObservation{decimal: decimal}
+	switch {
+	case pid <= 0:
+		obs.status = "nonpositive"
+	case pid == rejectPID:
+		obs.status = "rejected PID"
+	default:
+		obs.pid, obs.status = pid, "accepted"
+	}
+	return obs
+}
+
+func (f *ensureTE2EFixture) observeStartupPID(name string, rejectPID int) ensureTPIDObservation {
+	obs := ensureTObservePID(f.readStartupFile(name, false), rejectPID)
+	obs.at = time.Now()
+	return obs
+}
+
+func ensureTObservePID(file ensureTStartupFile, rejectPID int) ensureTPIDObservation {
+	if file.data == nil {
+		return ensureTPIDObservation{status: file.status}
+	}
+	obs := ensureTParsePID(file.data, rejectPID)
+	if file.status != "read" {
+		if obs.pid > 0 {
+			obs.pid = 0
+			obs.status = file.status + "; positive decimal in ineligible snapshot"
+		} else if file.status != obs.status {
+			obs.status = file.status + "; " + obs.status
+		}
+	}
+	return obs
+}
+
+type ensureTFirstWait struct {
+	name                   string
+	rejectPID              int
+	entry, cutoff, decided time.Time
+	first, last, late      ensureTPIDObservation
+}
+
+// complete gives the cutoff and cancellation priority over any candidate from a read in flight.
+func (w *ensureTFirstWait) complete(ctx context.Context, obs ensureTPIDObservation) (int, error) {
+	if w.first.at.IsZero() {
+		w.first = obs
+	}
+	if !obs.at.Before(w.cutoff) {
+		w.late = obs
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return 0, context.DeadlineExceeded
+	}
+	w.last = obs
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return obs.pid, nil
+}
+
+func (f *ensureTE2EFixture) awaitFirstPID(t *testing.T, start ensureTStartup, name string, rejectPID int) int {
+	t.Helper()
+	entry := time.Now()
+	w := ensureTFirstWait{name: name, rejectPID: rejectPID, entry: entry, cutoff: entry.Add(ensureTMirrorWait)}
+	ctx := t.Context()
+	for {
+		err := ctx.Err()
+		if err == nil && !time.Now().Before(w.cutoff) {
+			err = context.DeadlineExceeded
+		}
+		if err == nil {
+			var pid int
+			pid, err = w.complete(ctx, f.observeStartupPID(name, rejectPID))
+			if pid > 0 {
+				return pid
+			}
+		}
+		if err == nil {
+			if remaining := time.Until(w.cutoff); remaining > 0 {
+				err = ensureTPauseFor(ctx, min(50*time.Millisecond, remaining))
+			}
+		}
+		if err != nil {
+			w.decided = time.Now()
+			t.Fatal(f.startupDiagnostic(t.Name(), start, &w, err))
+		}
+	}
+}
+
+type ensureTStartupFile struct {
+	data   []byte
+	status string
+	cut    bool
+}
+
+const ensureTStartupDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+
+// ensureTOpenStartupDir pins the private state directory before starting any child.
+func ensureTOpenStartupDir(t *testing.T, state string) *os.File {
+	t.Helper()
+	fd, err := unix.Open(state, ensureTStartupDirFlags, 0)
+	if err != nil {
+		t.Fatalf("fixture arrangement: pre-launch open startup state: %s", ensureTSafeStartError(err))
+	}
+	dir := os.NewFile(uintptr(fd), "fixture startup state")
+	t.Cleanup(func() { _ = dir.Close() })
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatalf("fixture arrangement: pre-launch stat startup state: %s", ensureTSafeStartError(err))
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o077 != 0 || int(st.Uid) != os.Geteuid() {
+		t.Fatal("fixture arrangement: pre-launch startup state is not a private fixture directory")
+	}
+	return dir
+}
+
+func ensureTIsStartupFile(st unix.Stat_t) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 && int(st.Uid) == os.Geteuid()
+}
+
+func ensureTSameStartupFile(a, b unix.Stat_t) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim &&
+		a.Mode == b.Mode && a.Nlink == b.Nlink && a.Uid == b.Uid
+}
+
+// readStartupFile reads only through the pinned state directory, even if its old path has been replaced.
+func (f *ensureTE2EFixture) readStartupFile(name string, tail bool) ensureTStartupFile {
+	leaf, inLogs := strings.CutPrefix(name, "logs/")
+	if leaf == "." || !filepath.IsLocal(leaf) || filepath.Base(leaf) != leaf {
+		return ensureTStartupFile{status: "refused path outside fixture"}
+	}
+	at := int(f.startupDir.Fd())
+	if inLogs {
+		logs, err := unix.Openat(at, "logs", ensureTStartupDirFlags, 0)
+		if err != nil {
+			return ensureTStartupFile{status: "logs directory: " + ensureTReadStatus(err)}
+		}
+		defer func() { _ = unix.Close(logs) }()
+		var st unix.Stat_t
+		if err := unix.Fstat(logs, &st); err != nil {
+			return ensureTStartupFile{status: "logs directory: " + ensureTReadStatus(err)}
+		}
+		if int(st.Uid) != os.Geteuid() {
+			return ensureTStartupFile{status: "refused non-fixture logs directory"}
+		}
+		at = logs
+	}
+	var entry unix.Stat_t
+	if err := unix.Fstatat(at, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return ensureTStartupFile{status: ensureTReadStatus(err)}
+	}
+	if !ensureTIsStartupFile(entry) {
+		return ensureTStartupFile{status: "refused nonregular or non-fixture file"}
+	}
+	fd, err := unix.Openat(at, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ensureTStartupFile{status: ensureTReadStatus(err)}
+	}
+	file := os.NewFile(uintptr(fd), leaf)
+	defer func() { _ = file.Close() }()
+	var opened unix.Stat_t
+	if err := unix.Fstat(fd, &opened); err != nil {
+		return ensureTStartupFile{status: ensureTReadStatus(err)}
+	}
+	if !ensureTIsStartupFile(opened) {
+		return ensureTStartupFile{status: "refused nonregular or non-fixture opened file"}
+	}
+	if !ensureTSameStartupFile(entry, opened) {
+		return ensureTStartupFile{status: "changing (entry changed before read)"}
+	}
+	size := opened.Size
+	cut := size > ensureTSnapshotLimit
+	if cut && !tail {
+		return ensureTStartupFile{status: "oversized (not read)"}
+	}
+	data := make([]byte, min(size, ensureTSnapshotLimit))
+	if _, err := file.ReadAt(data, size-int64(len(data))); err != nil {
+		if errors.Is(err, io.EOF) {
+			return ensureTStartupFile{status: "changing (truncated during read)"}
+		}
+		return ensureTStartupFile{status: ensureTReadStatus(err)}
+	}
+	var after unix.Stat_t
+	err = unix.Fstatat(at, leaf, &after, unix.AT_SYMLINK_NOFOLLOW)
+	return ensureTFinishStartupFile(data, cut, opened, after, err)
+}
+
+func ensureTFinishStartupFile(data []byte, cut bool, opened, after unix.Stat_t, err error) ensureTStartupFile {
+	status := "read"
+	if err != nil {
+		status = "changing after read: " + ensureTReadStatus(err)
+	} else if !ensureTSameStartupFile(opened, after) {
+		status = "changing during read"
+	} else if len(data) == 0 {
+		status = "empty"
+	}
+	return ensureTStartupFile{data: data, status: status, cut: cut}
+}
+
+func ensureTReadStatus(err error) string {
+	if errors.Is(err, fs.ErrNotExist) {
+		return "missing: " + ensureTSafeStartError(err)
+	}
+	return "unreadable: " + ensureTSafeStartError(err)
+}
+
+// ensureTSafeStartError describes wrapped causes without printing untrusted paths or error payloads.
+func ensureTSafeStartError(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var facts []string
+	if p, ok := errors.AsType[*os.PathError](err); ok {
+		switch p.Op {
+		case "open", "openat", "lstat", "stat", "fstat", "mkdir", "mkdirat", "read", "readat", "close", "fork/exec", "flock", "rename", "unlink":
+			facts = append(facts, p.Op)
+		}
+	}
+	if s, ok := errors.AsType[*os.SyscallError](err); ok {
+		switch s.Syscall {
+		case "bind", "connect", "fcntl", "flock", "kill", "listen", "socket", "wait", "wait4":
+			facts = append(facts, s.Syscall)
+		}
+	}
+	if e, ok := errors.AsType[syscall.Errno](err); ok {
+		name := unix.ErrnoName(e)
+		if name == "" {
+			name = "errno " + strconv.FormatUint(uint64(e), 10)
+		}
+		facts = append(facts, name)
+	}
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, fs.ErrNotExist, fs.ErrPermission, io.ErrUnexpectedEOF} {
+		if errors.Is(err, cause) {
+			facts = append(facts, cause.Error())
+		}
+	}
+	if len(facts) == 0 {
+		return fmt.Sprintf("%T (payload omitted)", err)
+	}
+	return strings.Join(facts, ": ")
+}
+
+func ensureTRecordSnapshot(file ensureTStartupFile) string {
+	if len(bytes.TrimSpace(file.data)) == 0 {
+		if file.status == "read" {
+			return "empty (whitespace only)"
+		}
+		return file.status
+	}
+	var rec struct {
+		PID  int     `json:"pid"`
+		Port *uint16 `json:"port"`
+		Role string  `json:"role"`
+	}
+	if json.Unmarshal(file.data, &rec) != nil || rec.PID <= 0 {
+		return file.status + "; malformed (expected object with positive pid)"
+	}
+	switch rec.Role {
+	case "supervisor", "worker", "proxy":
+	default:
+		rec.Role = "unknown or absent"
+	}
+	port := "not recorded"
+	if rec.Port != nil {
+		port = strconv.Itoa(int(*rec.Port))
+	}
+	return fmt.Sprintf("%s; parsed role=%s pid=%d port=%s", file.status, rec.Role, rec.PID, port)
+}
+
+func ensureTBindSummary(line string) string {
+	const endpoint = "127.0.0.1:"
+	var address, cause string
+	switch {
+	case strings.HasPrefix(line, "shim supervisor cannot bind "+endpoint):
+		address, cause, _ = strings.Cut(strings.TrimPrefix(line, "shim supervisor cannot bind "), ": ")
+		cause, _, _ = strings.Cut(cause, ";") // The remainder can contain a command or an owner hint.
+	case strings.HasPrefix(line, "proxy listen "):
+		port, detail, ok := strings.Cut(strings.TrimPrefix(line, "proxy listen "), ": listen tcp4 ")
+		if !ok {
+			return "proxy listen failure (detail omitted)"
+		}
+		address, cause, _ = strings.Cut(detail, ": bind: ")
+		if address != endpoint+port {
+			return "proxy listen failure (detail omitted)"
+		}
+	default:
+		return ""
+	}
+	port, err := strconv.ParseUint(strings.TrimPrefix(address, endpoint), 10, 16)
+	if err != nil || !strings.HasPrefix(address, endpoint) {
+		return "listener failure (detail omitted)"
+	}
+	for _, errno := range []syscall.Errno{syscall.EADDRINUSE, syscall.EADDRNOTAVAIL, syscall.EACCES, syscall.EPERM, syscall.EINVAL, syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM} {
+		if name := unix.ErrnoName(errno); cause == name || strings.EqualFold(cause, errno.Error()) {
+			return fmt.Sprintf("bind %s%d: %s", endpoint, port, name)
+		}
+	}
+	return fmt.Sprintf("bind %s%d: errno not identified (detail omitted)", endpoint, port)
+}
+
+func ensureTLogSummary(line []byte) string {
+	text := strings.TrimPrefix(strings.TrimSpace(string(line)), "model-gateway: ")
+	if bind := ensureTBindSummary(text); bind != "" {
+		return bind
+	}
+	switch {
+	case text == "proxy missing PORT":
+		return text
+	case strings.HasPrefix(text, "launch error:"):
+		return "guardian spawn failed (detail omitted)"
+	case strings.HasPrefix(text, "could not start the proxy:"):
+		return "proxy spawn failed (detail omitted)"
+	case strings.HasPrefix(text, "could not start the shim worker:"):
+		return "worker spawn failed (detail omitted)"
+	case strings.HasPrefix(text, "could not publish the worker pid record:"):
+		return "worker record publication failure (detail omitted)"
+	case strings.HasPrefix(text, "the proxy ") && strings.Contains(text, " is no longer this supervisor's child, so it is neither signalled nor waited for:"):
+		return "proxy child identity lost (detail omitted)"
+	case strings.HasPrefix(text, "could not identify the proxy "):
+		return "proxy identity failure (detail omitted)"
+	case strings.HasPrefix(text, "could not publish the record of the proxy "), strings.HasPrefix(text, "the record of the proxy "):
+		return "proxy record publication failure (detail omitted)"
+	case strings.HasPrefix(text, "the proxy ") && strings.HasSuffix(text, " exited before its record was published"):
+		return "proxy exited before publication"
+	default:
+		return ""
+	}
+}
+
+func ensureTJournalSummary(line []byte) string {
+	var rec struct {
+		Event    string `json:"event"`
+		Outcome  string `json:"outcome"`
+		PID      int    `json:"pid"`
+		ExitCode *int   `json:"exitCode"`
+		Child    struct {
+			PID int `json:"pid"`
+		} `json:"child"`
+	}
+	if json.Unmarshal(line, &rec) != nil {
+		return "malformed lifecycle line (payload omitted)"
+	}
+	switch rec.Event {
+	case "supervisor-started", "supervisor-exit", "worker-started", "worker-exit", "proxy-started", "proxy-exit",
+		"proxy-recovery-started", "proxy-recovery-finished", "proxy-stop-requested", "start-recovery-started", "start-recovery-finished", "start-owner-unknown":
+	default:
+		return ""
+	}
+	result := rec.Event
+	if rec.PID > 0 {
+		result += " pid=" + strconv.Itoa(rec.PID)
+	}
+	if rec.Child.PID > 0 {
+		result += " childPID=" + strconv.Itoa(rec.Child.PID)
+	}
+	if rec.ExitCode != nil {
+		result += " exitCode=" + strconv.Itoa(*rec.ExitCode)
+	}
+	switch rec.Event {
+	case "proxy-recovery-finished":
+		switch rec.Outcome {
+		case "healthy", "starting", "backing-off", "binary-missing", "owner-unknown", "port-owned", "foreign-port-owner", "port-stuck", "recovered", "stopped", "proxy-down":
+			result += " outcome=" + rec.Outcome
+		}
+	case "start-recovery-finished":
+		switch rec.Outcome {
+		case "ready", "starting", "failed":
+			result += " outcome=" + rec.Outcome
+		}
+	}
+	return result
+}
+
+// ensureTTailSummary keeps only complete, allowlisted lines in file order and gives each file its own output quota.
+func ensureTTailSummary(file ensureTStartupFile, summarize func([]byte) string) string {
+	const quota = 3 << 10
+	var out strings.Builder
+	out.WriteString(file.status)
+	data := file.data
+	if file.cut {
+		out.WriteString("; truncated to last 4096 bytes; leading span omitted (line start not observed)")
+		var found bool
+		_, data, found = bytes.Cut(data, []byte("\n"))
+		if !found {
+			out.WriteString("; no complete line in retained bytes")
+			return out.String()
+		}
+	}
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		out.WriteString("; trailing partial line omitted")
+		var found bool
+		data, _, found = bytes.CutLast(data, []byte("\n"))
+		if !found {
+			out.WriteString("; no complete line in retained bytes")
+			return out.String()
+		}
+	}
+	var lines []string
+	var omitted, size int
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if summary := summarize(line); summary != "" {
+			lines = append(lines, "\n  "+summary)
+			size += len(lines[len(lines)-1])
+		} else {
+			omitted++
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&out, "; %d unrecognized lines omitted", omitted)
+	}
+	if out.Len()+size > quota {
+		out.WriteString("; older summaries omitted by output quota")
+		for out.Len()+size > quota && len(lines) > 0 {
+			size -= len(lines[0])
+			lines = lines[1:]
+		}
+	}
+	for _, line := range lines {
+		out.WriteString(line)
+	}
+	return out.String()
+}
+
+func ensureTStartReason(reason string) (class string, prelaunch bool) {
+	text := strings.TrimPrefix(reason, "model-gateway: ")
+	if bind := ensureTBindSummary(text); bind != "" {
+		return bind, false
+	}
+	switch {
+	case text == "":
+		return "none", false
+	case text == "proxy binary missing (run setup)", text == "gateway intentionally stopped; run start to resume":
+		return text, true
+	case strings.HasPrefix(text, "PID ") && strings.Contains(text, " from a different install root ("):
+		return "foreign install root (command and path omitted)", true
+	case strings.HasPrefix(text, "refusing to stop PID ") && strings.Contains(text, "; it is the Node model-gateway of this install, not this gateway;"):
+		return "legacy Node gateway of this install (listener left untouched)", true
+	case strings.HasPrefix(text, "could not confirm the owner of :"):
+		return "owner not confirmed (detail omitted)", true
+	case strings.HasPrefix(text, "still starting after "):
+		return "still starting at the readiness limit", false
+	case strings.HasPrefix(text, "not healthy after "):
+		return "not healthy at the readiness limit", false
+	default:
+		return "unrecognized reason (payload omitted)", false
+	}
+}
+
+func ensureTPortSetting(port float64) string {
+	if math.IsNaN(port) || port < 0 || port > 65535 || port != math.Trunc(port) {
+		return "invalid"
+	}
+	return strconv.Itoa(int(port))
+}
+
+func ensureTDescribePID(obs ensureTPIDObservation, since time.Time) string {
+	if obs.at.IsZero() {
+		return "not yet read"
+	}
+	if obs.decimal != "" {
+		return fmt.Sprintf("%s, decimal=%q at +%v", obs.status, obs.decimal, obs.at.Sub(since))
+	}
+	return fmt.Sprintf("%s at +%v", obs.status, obs.at.Sub(since))
+}
+
+// startupDiagnostic observes each evidence source once after the failure verdict. These independent reads are not an atomic history.
+func (f *ensureTE2EFixture) startupDiagnostic(test string, start ensureTStartup, wait *ensureTFirstWait, cause error) string {
+	const headerQuota = 4 << 10
+	var out strings.Builder
+	// Long subtest names must not displace the failure facts or evidence sections.
+	if len(test) > 256 {
+		test = test[:256] + "...(name truncated)"
+	}
+	fmt.Fprintf(&out, "fixture arrangement failure in %q: operation=start; %s; range=%d-%d through fixture teardown (cooperating tests only)\n",
+		test, ensureTPortClaims, gatewaytest.PortBlockFirst, gatewaytest.PortBlockLast)
+	fmt.Fprintf(&out, "ports: allocated defaults public=%s proxy=%s; effective configured public=%s worker=%s proxy=%s (0 means kernel assigned; actual port only if observed)\n",
+		f.shimPort, f.proxyPort, ensureTPortSetting(config.PublicPort.Get(f.lookup)), ensureTPortSetting(config.SupervisorWorkerPort(f.lookup)), ensureTPortSetting(config.ProxyPort.Get(f.lookup)))
+	fmt.Fprintf(&out, "clock offsets from Start entry: entry=+0s return=+%v; Start bound=%v\n", start.returned.Sub(start.entry), ensureTStartLimit)
+	reason, prelaunch := ensureTStartReason(start.out.Reason)
+	startedShim := slices.Contains(start.out.Started, "shim")
+	fmt.Fprintf(&out, "Start outcome: OK=%t startedShim=%t stillStarting=%t supervisorPID=%d waitCutShort=%t recoveryAttempted=%t reason=%s\n",
+		start.out.OK, startedShim, start.out.StillStarting, start.out.SupervisorPID, start.out.WaitCutShort, start.out.RecoveryAttempted, reason)
+	var awaited ensureTPIDObservation
+	if wait == nil {
+		phase := "Start failed or refused (launch not necessarily absent)"
+		if prelaunch && !start.out.RecoveryAttempted && !startedShim {
+			phase = "Start pre-launch rejection"
+		}
+		fmt.Fprintf(&out, "phase=%s; cause=%s; no first-publication wait reached\n", phase, ensureTSafeStartError(cause))
+	} else {
+		role := strings.TrimSuffix(wait.name, ".pid")
+		if role == "shim" {
+			role = "worker"
+		}
+		fmt.Fprintf(&out, "phase=first %s publication after Start OK; read %s; rejectPID=%d; bound=%v; cause=%s\n",
+			role, wait.name, wait.rejectPID, ensureTMirrorWait, ensureTSafeStartError(cause))
+		fmt.Fprintf(&out, "wait entry=+%v cutoff=+%v failure fixed=+%v\n", wait.entry.Sub(start.entry), wait.cutoff.Sub(start.entry), wait.decided.Sub(start.entry))
+		fmt.Fprintf(&out, "first read: %s\nlast pre-cutoff read: %s\n", ensureTDescribePID(wait.first, start.entry), ensureTDescribePID(wait.last, start.entry))
+		if !wait.late.at.IsZero() {
+			fmt.Fprintf(&out, "in-flight read completed at/after cutoff (not eligible): %s\n", ensureTDescribePID(wait.late, start.entry))
+		}
+		awaited = f.observeStartupPID(wait.name, wait.rejectPID)
+		label := "after verdict"
+		if !awaited.at.Before(wait.cutoff) {
+			label = "after cutoff"
+		}
+		fmt.Fprintf(&out, "contemporaneous %s (%s, diagnostic only): %s\n", wait.name, label, ensureTDescribePID(awaited, start.entry))
+	}
+	if start.out.OK && startedShim {
+		out.WriteString("public health: ready during Start; current health not observed\n")
+	} else {
+		out.WriteString("public health: not observed in outcome\n")
+	}
+	if start.out.StillStarting && start.out.SupervisorPID > 0 {
+		fmt.Fprintf(&out, "guardian alive: PID %d observed alive at Start readiness limit; current liveness not observed\n", start.out.SupervisorPID)
+	} else {
+		out.WriteString("guardian alive: not observed\n")
+	}
+	out.WriteString("worker alive/health: not observed; mirrors, records, and log snapshots are not an atomic history\n")
+	header := out.String()
+	if len(header) > headerQuota {
+		const mark = "\n(header truncated)\n"
+		header = header[:headerQuota-len(mark)] + mark
+	}
+	var report strings.Builder
+	report.WriteString(header)
+	for _, name := range []string{"guardian.pid", "shim.pid", "proxy.pid"} {
+		if wait == nil || wait.name != name {
+			fmt.Fprintf(&report, "%s snapshot: %s\n", name, ensureTDescribePID(f.observeStartupPID(name, 0), start.entry))
+		}
+		fmt.Fprintf(&report, "%s.json authoritative snapshot: %s\n", name, ensureTRecordSnapshot(f.readStartupFile(name+".json", false)))
+	}
+	for _, name := range []string{"logs/guardian.log", "logs/proxy.log", "logs/lifecycle.jsonl"} {
+		summarize := ensureTLogSummary
+		if name == "logs/lifecycle.jsonl" {
+			summarize = ensureTJournalSummary
+		}
+		fmt.Fprintf(&report, "%s tail: %s\n", name, ensureTTailSummary(f.readStartupFile(name, true), summarize))
+	}
+	text := report.String()
+	if len(text) > ensureTDiagnosticLimit {
+		const mark = "\n(diagnostic truncated)"
+		return text[:ensureTDiagnosticLimit-len(mark)] + mark
+	}
+	return text
+}
+
 func ensureTAwaitPIDFile(t *testing.T, path string, rejectPID int, timeout time.Duration) int {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
 		if raw, err := os.ReadFile(path); err == nil {
-			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 && pid != rejectPID {
-				return pid
+			if obs := ensureTParsePID(raw, rejectPID); obs.pid > 0 {
+				return obs.pid
 			}
 		}
 		if !time.Now().Before(deadline) {
@@ -593,15 +1195,11 @@ func TestEnsureParallelHealthyReapsStaleOrphanWhileStreamSurvives(t *testing.T) 
 	ensureTAwaitProcessGone(t, parentPID, 5*time.Second)
 
 	// Start healthy 1.0.0 supervisor + worker + proxy.
-	startCtx, cancelStart := context.WithTimeout(t.Context(), 15*time.Second)
+	startCtx, cancelStart := context.WithTimeout(t.Context(), ensureTStartLimit)
 	defer cancelStart()
-	gw := f.gateway("1.0.0", io.Discard, true)
-	out, startErr := gw.Start(startCtx, launch.StartRequest{Operation: "start", ResumeIntent: true})
-	if startErr != nil || !out.OK {
-		t.Fatalf("initial Start = (%+v, %v)", out, startErr)
-	}
-	supPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), 0, 10*time.Second)
-	workerPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "shim.pid"), 0, 10*time.Second)
+	start := f.startInitial(t, startCtx, "1.0.0")
+	supPID := f.awaitFirstPID(t, start, "guardian.pid", 0)
+	workerPID := f.awaitFirstPID(t, start, "shim.pid", 0)
 
 	streamClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	defer streamClient.CloseIdleConnections()
@@ -715,15 +1313,12 @@ func TestEnsureSiblingRetiresDeadRecordsWithoutDeletingReplacement(t *testing.T)
 		_, _ = f.gateway("1.0.0", io.Discard, true).Stop(stopCtx)
 	})
 
-	startCtx, cancelStart := context.WithTimeout(t.Context(), 15*time.Second)
+	startCtx, cancelStart := context.WithTimeout(t.Context(), ensureTStartLimit)
 	defer cancelStart()
-	oldOut, oldErr := f.gateway("0.9.0", io.Discard, true).Start(startCtx, launch.StartRequest{Operation: "start", ResumeIntent: true})
-	if oldErr != nil || !oldOut.OK {
-		t.Fatalf("older Start = (%+v, %v)", oldOut, oldErr)
-	}
-	oldSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), 0, 10*time.Second)
-	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "shim.pid"), 0, 10*time.Second)
-	_ = ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "proxy.pid"), 0, 10*time.Second)
+	start := f.startInitial(t, startCtx, "0.9.0")
+	oldSupPID := f.awaitFirstPID(t, start, "guardian.pid", 0)
+	_ = f.awaitFirstPID(t, start, "shim.pid", 0)
+	_ = f.awaitFirstPID(t, start, "proxy.pid", 0)
 	ensureTAwaitFileText(t, filepath.Join(f.stateDir, "proxy-serving-version.txt"), "0.2.0", 15*time.Second)
 	ensureTAwaitHealth(t, f.shimPort, true, 25*time.Second)
 
@@ -813,14 +1408,11 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 				_, _ = f.gateway("1.0.0", io.Discard, true).Stop(stopCtx)
 			})
 
-			startCtx, cancelStart := context.WithTimeout(t.Context(), 15*time.Second)
+			startCtx, cancelStart := context.WithTimeout(t.Context(), ensureTStartLimit)
 			defer cancelStart()
-			out, startErr := f.gateway("1.0.0", io.Discard, true).Start(startCtx, launch.StartRequest{Operation: "start", ResumeIntent: true})
-			if startErr != nil || !out.OK {
-				t.Fatalf("initial Start = (%+v, %v)", out, startErr)
-			}
-			origSupPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "guardian.pid"), 0, 10*time.Second)
-			origProxyPID := ensureTAwaitPIDFile(t, filepath.Join(f.stateDir, "proxy.pid"), 0, 10*time.Second)
+			start := f.startInitial(t, startCtx, "1.0.0")
+			origSupPID := f.awaitFirstPID(t, start, "guardian.pid", 0)
+			origProxyPID := f.awaitFirstPID(t, start, "proxy.pid", 0)
 			if delayFlag != "" {
 				ensureTAwaitFileAbsent(t, delayFlag, 10*time.Second)
 			}
@@ -871,6 +1463,337 @@ func TestEnsureVersionChangeRestartReplacementProxy(t *testing.T) {
 			}
 			ensureTAwaitProcessGone(t, origSupPID, 5*time.Second)
 			ensureTAwaitProcessGone(t, newProxyPID, 5*time.Second)
+		})
+	}
+}
+
+// TestEnsureStartupPortClaims checks both shared locks while the fixtures may still need to rebind.
+func TestEnsureStartupPortClaims(t *testing.T) {
+	t.Run("success: distinct shared claims survive until fixture cleanup", func(t *testing.T) {
+		f := ensureTNewE2EFixture(t, "1.0.0", "0.2.0", nil)
+		check := func() {
+			t.Helper()
+			for key, text := range map[string]string{"CODEX_GATEWAY_PORT": f.shimPort, "CODEX_GATEWAY_PROXY_PORT": f.proxyPort} {
+				if value, ok := f.lookup(key); !ok || value != text {
+					t.Errorf("%s = %q (set=%t), want allocated default %q", key, value, ok, text)
+				}
+				port, err := strconv.Atoi(text)
+				if err != nil || port < gatewaytest.PortBlockFirst || port > gatewaytest.PortBlockLast {
+					t.Errorf("allocated port %q not in shared block: %v", text, err)
+					continue
+				}
+				held, err := gatewaytest.PortLockHeld(os.TempDir(), port)
+				if diff := gocmp.Diff(true, held); err != nil || diff != "" {
+					t.Errorf("shared lock for port %d (-want +got):\n%s; err=%v", port, diff, err)
+				}
+			}
+			if f.shimPort == f.proxyPort {
+				t.Errorf("public and proxy claims reused port %s", f.shimPort)
+			}
+			if value, ok := f.lookup("CODEX_GATEWAY_WORKER_PORT"); !ok || value != "" {
+				t.Errorf("worker port = %q (set=%t), want an empty default", value, ok)
+			}
+		}
+		t.Cleanup(check)
+		check()
+	})
+}
+
+// TestEnsureFirstPIDObservation checks eligibility and cancellation without racing a real clock or writer.
+func TestEnsureFirstPIDObservation(t *testing.T) {
+	opened := unix.Stat_t{Mode: unix.S_IFREG, Size: 1, Nlink: 1}
+	changed := opened
+	changed.Size = 2 // The previously sized read returned only the positive prefix of the replacement.
+	tests := map[string]struct {
+		final      unix.Stat_t
+		late       bool
+		cancel     bool
+		wantPID    int
+		wantStatus string
+		wantErr    error
+	}{
+		"success: stable complete positive decimal": {final: opened, wantPID: 7, wantStatus: "accepted"},
+		"error: changed positive prefix is not eligible": {
+			final: changed, wantStatus: "changing during read; positive decimal in ineligible snapshot",
+		},
+		"error: cancellation remains the cause when the read also finishes late": {
+			final: opened, late: true, cancel: true, wantStatus: "accepted", wantErr: context.Canceled,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			entry := time.Now()
+			w := ensureTFirstWait{entry: entry, cutoff: entry.Add(ensureTMirrorWait)}
+			snapshot := ensureTFinishStartupFile([]byte("7"), false, opened, tt.final, nil)
+			obs := ensureTObservePID(snapshot, 0)
+			obs.at = entry
+			if tt.late {
+				obs.at = w.cutoff.Add(time.Nanosecond)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+			pid, err := w.complete(ctx, obs)
+			if diff := gocmp.Diff(tt.wantPID, pid); diff != "" || !errors.Is(err, tt.wantErr) {
+				t.Errorf("publication PID (-want +got):\n%s; error=%v want=%v", diff, err, tt.wantErr)
+			}
+			if diff := gocmp.Diff(tt.wantStatus, obs.status); diff != "" {
+				t.Errorf("snapshot status (-want +got):\n%s", diff)
+			}
+			if tt.late && (w.late != obs || !w.last.at.IsZero()) {
+				t.Error("late candidate must be attached as evidence, not an eligible read")
+			}
+		})
+	}
+}
+
+func ensureTPrivateStartupState(t *testing.T) string {
+	t.Helper()
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Apply the exact mode even when the process umask masks owner permissions.
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// TestEnsureStartupSnapshot uses private files to check the pinned directory and the read bound.
+func TestEnsureStartupSnapshot(t *testing.T) {
+	const name = "proxy.pid"
+	t.Run("success: state path replacement does not redirect diagnostics", func(t *testing.T) {
+		parent := t.TempDir()
+		state := filepath.Join(parent, "state")
+		decoy := t.TempDir()
+		setupCliTWriteFile(t, filepath.Join(state, name), "29", 0o600)
+		setupCliTWriteFile(t, filepath.Join(decoy, name), "91", 0o600)
+		f := ensureTE2EFixture{root: state, stateDir: state, startupDir: ensureTOpenStartupDir(t, state)}
+		if err := os.Rename(state, filepath.Join(parent, "old-state")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, state); err != nil {
+			t.Fatal(err)
+		}
+		got := f.observeStartupPID(name, 0)
+		if diff := gocmp.Diff(29, got.pid); diff != "" || got.status != "accepted" {
+			t.Errorf("anchored PID (-want +got):\n%s; status=%s", diff, got.status)
+		}
+	})
+	tests := map[string]struct {
+		contents string
+		link     func(string, string) error
+		want     string
+	}{
+		"error: oversized positive decimal is not an eligible snapshot": {
+			contents: strings.Repeat(" ", ensureTSnapshotLimit) + "7", want: "oversized (not read)",
+		},
+		"error: symbolic mirror is not fixture evidence":        {link: os.Symlink, want: "refused nonregular or non-fixture file"},
+		"error: multiply-linked mirror is not fixture evidence": {link: os.Link, want: "refused nonregular or non-fixture file"},
+	}
+	for row, tt := range tests {
+		t.Run(row, func(t *testing.T) {
+			state := ensureTPrivateStartupState(t)
+			path := filepath.Join(state, name)
+			if tt.link == nil {
+				setupCliTWriteFile(t, path, tt.contents, 0o600)
+			} else {
+				target := filepath.Join(state, "other.pid")
+				setupCliTWriteFile(t, target, "77", 0o600)
+				if err := tt.link(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := ensureTE2EFixture{startupDir: ensureTOpenStartupDir(t, state)}
+			obs := f.observeStartupPID(name, 0)
+			if diff := gocmp.Diff(tt.want, obs.status); diff != "" || obs.pid != 0 {
+				t.Errorf("ineligible snapshot status (-want +got):\n%s; PID=%d", diff, obs.pid)
+			}
+		})
+	}
+}
+
+// TestEnsureStartupDiagnostic checks failure evidence without starting a child or waiting for a timeout.
+func TestEnsureStartupDiagnostic(t *testing.T) {
+	const secret = "sensitive-sentinel --private-command"
+	tests := map[string]struct {
+		mirror  string
+		present bool
+		last    string
+		publish bool
+	}{
+		"error: missing mirror with authoritative record":                 {last: "missing:"},
+		"error: malformed mirror":                                         {mirror: secret, present: true, last: "malformed (raw value omitted)"},
+		"error: publication observed at cutoff cannot rescue the verdict": {last: "missing:", publish: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := ensureTPrivateStartupState(t)
+			f := ensureTE2EFixture{
+				startupDir: ensureTOpenStartupDir(t, dir), shimPort: "21210", proxyPort: "21211",
+				env: gatewaytest.Environment{"CODEX_GATEWAY_PORT": "0", "CODEX_GATEWAY_WORKER_PORT": "0", "CODEX_GATEWAY_PROXY_PORT": "21211"},
+			}
+			write := func(name, data string) { setupCliTWriteFile(t, filepath.Join(dir, name), data, 0o600) }
+			if tt.present {
+				write("proxy.pid", tt.mirror)
+			}
+			write("proxy.pid.json", `{"role":"proxy","pid":123,"port":21211,"command":"`+secret+`"}`)
+			filler := strings.Repeat(secret+"\n", ensureTSnapshotLimit)
+			write("logs/guardian.log", filler+"model-gateway: shim supervisor cannot bind 127.0.0.1:21210: EADDRINUSE; run "+secret+"\n"+secret)
+			write("logs/proxy.log", filler+"proxy listen 21211: listen tcp4 127.0.0.1:21211: bind: address already in use\n"+secret)
+			write("logs/lifecycle.jsonl", `{"event":"proxy-exit","pid":122,"child":{"pid":123},"exitCode":1,"command":"`+secret+`"}`+"\n")
+
+			entry := time.Now().Add(-ensureTMirrorWait)
+			start := ensureTStartup{entry: entry, returned: entry, out: launch.Outcome{OK: true}}
+			w := ensureTFirstWait{name: "proxy.pid", entry: entry, cutoff: entry.Add(ensureTMirrorWait)}
+			last := f.observeStartupPID(w.name, w.rejectPID)
+			last.at = w.entry
+			if pid, err := w.complete(t.Context(), last); pid != 0 || err != nil {
+				t.Fatalf("before cutoff, unaccepted PID observation gave pid=%d err=%v", pid, err)
+			}
+			if tt.publish {
+				write("proxy.pid", " 123\n")
+				late := f.observeStartupPID(w.name, w.rejectPID)
+				late.at = w.cutoff
+				pid, err := w.complete(t.Context(), late)
+				if diff := gocmp.Diff(0, pid); diff != "" || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("verdict at cutoff (-want +got PID):\n%s; err=%v", diff, err)
+				}
+			}
+			w.decided = w.cutoff
+			got := f.startupDiagnostic(t.Name(), start, &w, context.DeadlineExceeded)
+			want := []string{
+				"phase=first proxy publication after Start OK; read proxy.pid; rejectPID=0; bound=10s; cause=context deadline exceeded",
+				"last pre-cutoff read: " + tt.last,
+				"proxy.pid.json authoritative snapshot: read; parsed role=proxy pid=123 port=21211",
+				"allocated defaults public=21210 proxy=21211; effective configured public=0 worker=0 proxy=21211",
+				"logs/guardian.log tail: read; truncated to last 4096 bytes",
+				"logs/proxy.log tail: read; truncated to last 4096 bytes",
+				"bind 127.0.0.1:21210: EADDRINUSE", "bind 127.0.0.1:21211: EADDRINUSE",
+				"trailing partial line omitted", "proxy-exit pid=122 childPID=123 exitCode=1",
+			}
+			if tt.publish {
+				want = append(want, `in-flight read completed at/after cutoff (not eligible): accepted, decimal="123"`,
+					`contemporaneous proxy.pid (after cutoff, diagnostic only): accepted, decimal="123"`)
+			} else {
+				want = append(want, "contemporaneous proxy.pid (after cutoff, diagnostic only): "+tt.last)
+			}
+			found := make([]string, 0, len(want))
+			for _, fact := range want {
+				if strings.Contains(got, fact) {
+					found = append(found, fact)
+				}
+			}
+			if diff := gocmp.Diff(want, found); diff != "" {
+				t.Errorf("diagnostic facts (-want +got):\n%s\nreport:\n%s", diff, got)
+			}
+			if len(got) > ensureTDiagnosticLimit || strings.Contains(got, "sensitive-sentinel") || strings.Contains(got, "--private-command") {
+				t.Errorf("diagnostic violates size or redaction (bytes=%d)", len(got))
+			}
+		})
+	}
+}
+
+// TestEnsureStartupDiagnosticProducerEvidence checks actual producer shapes and per-file summary quotas.
+func TestEnsureStartupDiagnosticProducerEvidence(t *testing.T) {
+	t.Run("error: legacy refusal keeps bounded producer evidence", func(t *testing.T) {
+		const secret = "private-payload --command-fragment"
+		dir := ensureTPrivateStartupState(t)
+		f := ensureTE2EFixture{startupDir: ensureTOpenStartupDir(t, dir)}
+		write := func(name, data string) { setupCliTWriteFile(t, filepath.Join(dir, name), data, 0o600) }
+		write("guardian.pid.json", `{"pid":120,"role":"supervisor"}`)
+		write("shim.pid.json", `{"pid":121,"role":"worker","port":null}`)
+		write("proxy.pid.json", `{"pid":123,"role":"proxy","port":0}`)
+		// The input fits within the read bound, but its recognized lines expand past the guardian's output quota.
+		write("logs/guardian.log", strings.Repeat("launch error: x\n", 220)+
+			"model-gateway: could not start the shim worker: "+secret+"\n"+
+			"model-gateway: could not publish the worker pid record: "+secret+"\n"+
+			"model-gateway: the proxy 123 is no longer this supervisor's child, so it is neither signalled nor waited for: "+secret+"\n")
+		write("logs/proxy.log", "proxy missing PORT\n")
+		write("logs/lifecycle.jsonl", `{"event":"proxy-recovery-finished","pid":120,"outcome":"starting"}`+"\n"+
+			`{"event":"proxy-recovery-finished","pid":120,"outcome":"recovered"}`+"\n"+
+			`{"event":"start-recovery-finished","pid":120,"outcome":"failed"}`+"\n"+
+			`{"event":"proxy-recovery-finished","pid":120,"outcome":"`+secret+`"}`+"\n")
+		entry := time.Now()
+		start := ensureTStartup{entry: entry, returned: entry, out: launch.Outcome{
+			Reason: "refusing to stop PID 88 on :21210; it is the Node model-gateway of this install, not this gateway; stop it with its own command; left the listener untouched",
+		}}
+		got := f.startupDiagnostic(t.Name(), start, nil, nil)
+		const guardianQuota = 3 << 10
+		_, guardianOnward, hasGuardian := strings.Cut(got, "\nlogs/guardian.log tail: ")
+		guardian, _, hasProxy := strings.Cut(guardianOnward, "\nlogs/proxy.log tail: ")
+		if !hasGuardian || !hasProxy {
+			t.Fatal("startup diagnostic is missing the guardian or proxy section boundary")
+		}
+		if len(guardian) > guardianQuota {
+			t.Errorf("guardian tail is %d bytes, want at most %d", len(guardian), guardianQuota)
+		}
+		want := []string{
+			"reason=legacy Node gateway of this install (listener left untouched)",
+			"phase=Start pre-launch rejection; cause=none; no first-publication wait reached",
+			"guardian.pid.json authoritative snapshot: read; parsed role=supervisor pid=120 port=not recorded",
+			"shim.pid.json authoritative snapshot: read; parsed role=worker pid=121 port=not recorded",
+			"proxy.pid.json authoritative snapshot: read; parsed role=proxy pid=123 port=0",
+			"logs/guardian.log tail: read; older summaries omitted by output quota",
+			"worker spawn failed (detail omitted)", "worker record publication failure (detail omitted)", "proxy child identity lost (detail omitted)",
+			"logs/proxy.log tail: read\n  proxy missing PORT",
+			"proxy-recovery-finished pid=120 outcome=starting", "proxy-recovery-finished pid=120 outcome=recovered",
+			"start-recovery-finished pid=120 outcome=failed", "proxy-recovery-finished pid=120\n",
+		}
+		var found []string
+		for _, fact := range want {
+			if strings.Contains(got, fact) {
+				found = append(found, fact)
+			}
+		}
+		if diff := gocmp.Diff(want, found); diff != "" {
+			t.Errorf("diagnostic facts (-want +got):\n%s", diff)
+		}
+		if len(got) > ensureTDiagnosticLimit || strings.Contains(got, secret) || strings.Contains(got, "stop it with its own command") {
+			t.Errorf("diagnostic violates size or redaction (bytes=%d)", len(got))
+		}
+	})
+}
+
+// TestEnsureStartupDiagnosticLogTail checks that only complete log lines reach the summary.
+func TestEnsureStartupDiagnosticLogTail(t *testing.T) {
+	const (
+		partial = "proxy missing PORT"
+		whole   = "launch error: omitted payload\n"
+		spawn   = "\n  guardian spawn failed (detail omitted)"
+	)
+	// Put an apparent event at the start of the retained bytes without retaining its actual line start.
+	cut := partial + "\n" + strings.Repeat("x", ensureTSnapshotLimit-len(partial)-len(whole)-2) + "\n" + whole
+	tests := map[string]struct {
+		contents string
+		want     string
+	}{
+		"error: leading fragment after truncation is not a complete line": {
+			contents: "outside the retained bytes: " + cut,
+			want:     "read; truncated to last 4096 bytes; leading span omitted (line start not observed); 1 unrecognized lines omitted" + spawn,
+		},
+		"error: trailing fragment after a complete line is omitted": {
+			contents: whole + partial,
+			want:     "read; trailing partial line omitted" + spawn,
+		},
+		"error: all-unterminated tail yields no summary": {
+			contents: partial,
+			want:     "read; trailing partial line omitted; no complete line in retained bytes",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := ensureTPrivateStartupState(t)
+			const logPath = "logs/guardian.log"
+			setupCliTWriteFile(t, filepath.Join(dir, logPath), tt.contents, 0o600)
+			f := ensureTE2EFixture{startupDir: ensureTOpenStartupDir(t, dir)}
+			got := ensureTTailSummary(f.readStartupFile(logPath, true), ensureTLogSummary)
+			if diff := gocmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("log tail (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
