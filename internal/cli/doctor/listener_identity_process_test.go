@@ -80,6 +80,11 @@ const (
 	docLstTHelperLimit = 30 * time.Second
 	// docLstTHandshake bounds the wait for a holder to report ready.
 	docLstTHandshake = 5 * time.Second
+	// docLstTHolderBound caps the time spent retrying before doctor runs.
+	// The run refuses an inconclusive fixture if the two proofs leave the stand-in too little time for doctor.
+	docLstTHolderBound = 3 * time.Second
+	// docLstTHolderPause spaces ownership inspections while a holder is not yet visible.
+	docLstTHolderPause = 50 * time.Millisecond
 	// docLstTRunBudget bounds one doctor run; docLstTReleaseMargin is kept between the run's deadline and its holder's
 	// end so that the holder can still be released; a run that would get less than docLstTMinRun is not started.
 	docLstTRunBudget     = 8 * time.Second
@@ -817,10 +822,17 @@ func docLstTArrange(t *testing.T, s docLstTScene) *docLstTWorld {
 		t.Fatalf("fixture error: unknown holder kind %q", s.kind)
 	}
 	f.env["CODEX_GATEWAY_PORT"] = w.publicPort
-	docLstTRequireHolder(t, f, storeRoot, w.publicPort, w.want, w.holderPID)
+	var ended <-chan struct{}
+	switch {
+	case w.node != nil:
+		ended = w.node.exited
+	case w.owned != nil:
+		ended = w.owned.exited
+	}
+	docLstTRequireHolder(t, f, storeRoot, w.publicPort, w.want, w.holderPID, ended)
 	if w.listingPort != w.publicPort {
 		// The worker port is held by this test process, which no record and no Node command line names.
-		docLstTRequireHolder(t, f, docLstTEmptyRoot(t), w.listingPort, ownership.Unknown, os.Getpid())
+		docLstTRequireHolder(t, f, docLstTEmptyRoot(t), w.listingPort, ownership.Unknown, os.Getpid(), nil)
 	}
 	if w.owned != nil {
 		if err := os.Remove(filepath.Join(f.stateDir, "guardian.pid")); err != nil {
@@ -923,25 +935,42 @@ func docLstTPublishGuardian(t *testing.T, f *docCliTFixture, pid int, port strin
 	}
 }
 
-// docLstTRequireHolder proves with the ownership package that the holder of port is of class want and, when wantPID
-// is not zero, is that process. A holder that is not is a broken fixture, never a finding about doctor.
-func docLstTRequireHolder(t *testing.T, f *docCliTFixture, storeRoot, port string, want ownership.Class, wantPID int) {
+// docLstTRequireHolder waits for ownership to prove the arranged class and PID before the row can exercise doctor.
+// A mismatch or a holder that never becomes provable is a broken fixture, never a finding about doctor.
+func docLstTRequireHolder(t *testing.T, f *docCliTFixture, storeRoot, port string, want ownership.Class, wantPID int, ended <-chan struct{}) {
 	t.Helper()
-	if err := docLstTProveHolder(t.Context(), f, storeRoot, port, want, wantPID); err != nil {
+	sample, err := docLstTHolderSampler(f, storeRoot, port)
+	if err != nil {
+		t.Fatalf("fixture error: %v", err)
+	}
+	if err := docLstTAwaitHolder(t.Context(), docLstTHolderWait{
+		port: port, want: want, wantPID: wantPID, sample: sample, ended: ended, bound: docLstTHolderBound, pause: docLstTHolderPause,
+	}); err != nil {
 		t.Fatalf("fixture error: %v", err)
 	}
 }
 
-// docLstTProveHolder returns nil when the ownership package finds the holder of port to be of class want and, when
-// wantPID is not zero, that process, and otherwise what it found.
-func docLstTProveHolder(ctx context.Context, f *docCliTFixture, storeRoot, port string, want ownership.Class, wantPID int) error {
+// docLstTHolderSampler prepares one ownership resolution using the row's home, environment and given record root.
+func docLstTHolderSampler(f *docCliTFixture, storeRoot, port string) (func(context.Context) (ownership.Owner, error), error) {
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
-		return fmt.Errorf("port %q: %w", port, err)
+		return nil, fmt.Errorf("port %q: %w", port, err)
 	}
 	probe := procinfo.New(func(k string) (string, bool) { v, ok := f.env[k]; return v, ok })
 	auth := ownership.Authority{Records: ownership.Store{Root: storeRoot}, Probe: &probe, Legacy: ownership.NodeGateway(f.gatewayHome, nil)}
-	owner, err := auth.Resolve(ctx, "guardian", uint16(n))
+	return func(ctx context.Context) (ownership.Owner, error) {
+		return auth.Resolve(ctx, "guardian", uint16(n))
+	}, nil
+}
+
+// docLstTProveHolder returns nil when one sample finds the holder of port to be of class want and, when wantPID is
+// not zero, that process, and otherwise what it found.
+func docLstTProveHolder(ctx context.Context, f *docCliTFixture, storeRoot, port string, want ownership.Class, wantPID int) error {
+	sample, err := docLstTHolderSampler(f, storeRoot, port)
+	if err != nil {
+		return err
+	}
+	owner, err := sample(ctx)
 	if err != nil || owner.Class != want || (wantPID != 0 && owner.PID != wantPID) {
 		return fmt.Errorf("the holder of :%s is class %q PID %d (cause %q, reason %q, err %w), want class %q PID %d", port, owner.Class, owner.PID, owner.Cause, owner.Reason, err, want, wantPID)
 	}

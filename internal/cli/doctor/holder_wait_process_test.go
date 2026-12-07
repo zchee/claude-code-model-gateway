@@ -48,7 +48,8 @@ type docLstTHolderWait struct {
 	// ended is closed once the process expected to hold the port has ended. It is nil when that process is not a
 	// child the row started.
 	ended <-chan struct{}
-	// bound limits the whole proof, measured from the call, and pause separates two samples.
+	// bound limits when another sample may start, measured from the call; a sample in flight keeps its own budget.
+	// pause separates the return of one sample from the start of the next.
 	bound time.Duration
 	pause time.Duration
 }
@@ -85,9 +86,52 @@ func (e *docLstTHolderError) Unwrap() []error {
 // docLstTAwaitHolder returns nil when the holder of w.port is of class w.want and, when w.wantPID is not zero, is
 // that process, and otherwise what it found.
 func docLstTAwaitHolder(ctx context.Context, w docLstTHolderWait) error {
-	owner, err := w.sample(ctx)
-	if err != nil || owner.Class != w.want || (w.wantPID != 0 && owner.PID != w.wantPID) {
-		return &docLstTHolderError{reason: errDocLstTHolderMismatch, port: w.port, want: w.want, wantPID: w.wantPID, owner: owner, probeErr: err, samples: 1, bound: w.bound}
+	deadline := time.Now().Add(w.bound)
+	last := docLstTHolderError{port: w.port, want: w.want, wantPID: w.wantPID, bound: w.bound}
+	interrupted := func() error {
+		select {
+		case <-w.ended:
+			last.reason = errDocLstTHolderEnded
+			return &last
+		default:
+			return ctx.Err()
+		}
 	}
-	return nil
+	for {
+		if err := interrupted(); err != nil {
+			return err
+		}
+		if last.samples > 0 && time.Until(deadline) <= 0 {
+			last.reason = errDocLstTHolderUnproved
+			return &last
+		}
+		last.owner, last.probeErr = w.sample(ctx)
+		pauseEnd := time.Now().Add(w.pause)
+		last.samples++
+		// A sample can finish after the child has exited or the caller has canceled.
+		if err := interrupted(); err != nil {
+			return err
+		}
+		owner := last.owner
+		if last.probeErr == nil && owner.Class == w.want && (w.wantPID == 0 || owner.PID == w.wantPID) {
+			return nil
+		}
+		if last.probeErr != nil || owner.Class != ownership.Unknown || owner.PID != 0 || owner.Cause != "unidentified" {
+			last.reason = errDocLstTHolderMismatch
+			return &last
+		}
+		if deadline.Before(pauseEnd) {
+			pauseEnd = deadline
+		}
+		if remaining := time.Until(pauseEnd); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-w.ended:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+			// Recheck both interruption and the deadline even if the timer won the select.
+		}
+	}
 }
