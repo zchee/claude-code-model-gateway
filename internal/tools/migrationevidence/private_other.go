@@ -23,6 +23,11 @@ import (
 
 // privateCreateExclusiveAt refuses on platforms without descriptor-relative, no-follow file access: it creates and
 // writes nothing and returns errors.ErrUnsupported.
-func privateCreateExclusiveAt(root *os.File, name string, data []byte) error {
+func privateCreateExclusiveAt(root *os.File, name string, data []byte, ops privateStatusOps) error {
 	return errors.ErrUnsupported
+}
+
+// defaultPrivateStatusOps returns no operations: nothing is published on these platforms.
+func defaultPrivateStatusOps() privateStatusOps {
+	return privateStatusOps{}
 }

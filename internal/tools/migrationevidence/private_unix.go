@@ -46,11 +46,11 @@ func privateBorrow(root *os.File, use func(dirfd int) error) error {
 // creation is exclusive and does not follow a link, so an existing entry of any type, a symbolic link included, is
 // refused and left as it was; nothing is ever replaced or removed. The new file ends at exactly mode 0600 whatever
 // the process umask, and its bytes are synced before it is closed. The only descriptor it opens is the new file's,
-// closed exactly once on every path.
-func privateCreateExclusiveAt(root *os.File, name string, data []byte) error {
+// closed exactly once on every path. The creating open, the write, the sync and the close go through ops.
+func privateCreateExclusiveAt(root *os.File, name string, data []byte, ops privateStatusOps) error {
 	return privateBorrow(root, func(dirfd int) error {
 		fd, err := privateRetry(func() (int, error) {
-			return unix.Openat(dirfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+			return ops.open(dirfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		})
 		if err != nil {
 			return fmt.Errorf("create %s: %w", name, err)
@@ -58,7 +58,7 @@ func privateCreateExclusiveAt(root *os.File, name string, data []byte) error {
 		closed := false
 		defer func() {
 			if !closed {
-				_ = unix.Close(fd)
+				_ = ops.close(fd)
 			}
 		}()
 
@@ -66,7 +66,7 @@ func privateCreateExclusiveAt(root *os.File, name string, data []byte) error {
 			return fmt.Errorf("set the mode of %s: %w", name, err)
 		}
 		for written := 0; written < len(data); {
-			n, err := privateRetry(func() (int, error) { return unix.Write(fd, data[written:]) })
+			n, err := privateRetry(func() (int, error) { return ops.write(fd, data[written:]) })
 			if err != nil {
 				return fmt.Errorf("write %s: %w", name, err)
 			}
@@ -75,15 +75,20 @@ func privateCreateExclusiveAt(root *os.File, name string, data []byte) error {
 			}
 			written += n
 		}
-		if _, err := privateRetry(func() (int, error) { return 0, unix.Fsync(fd) }); err != nil {
+		if _, err := privateRetry(func() (int, error) { return 0, ops.fsync(fd) }); err != nil {
 			return fmt.Errorf("sync %s: %w", name, err)
 		}
 		closed = true
-		if err := unix.Close(fd); err != nil {
+		if err := ops.close(fd); err != nil {
 			return fmt.Errorf("close %s: %w", name, err)
 		}
 		return nil
 	})
+}
+
+// defaultPrivateStatusOps returns the system calls the status publication performs in production.
+func defaultPrivateStatusOps() privateStatusOps {
+	return privateStatusOps{open: unix.Openat, write: unix.Write, fsync: unix.Fsync, close: unix.Close, syncDir: unix.Fsync}
 }
 
 // privateRetry repeats call while it is interrupted by a signal.

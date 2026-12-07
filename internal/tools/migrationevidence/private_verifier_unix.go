@@ -26,6 +26,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -267,7 +268,29 @@ func listExactDirNames(dirfd int, required []string, optional string) error {
 	return nil
 }
 
-func readCandidatesForVerify(evidenceDir, revision string) (*os.File, *evidence, string, error) {
+// The production bounds of one candidate file during verification.
+const (
+	candidateMaxFileBytes = 32 << 20
+	candidateMaxFileRows  = 1 << 16
+)
+
+// defaultCandidateReadBounds returns the production bounds of each candidate file and the read(2) system call.
+func defaultCandidateReadBounds() candidateReadBounds {
+	return candidateReadBounds{fileBytes: candidateMaxFileBytes, fileRows: candidateMaxFileRows, read: unix.Read, nameID: candidateNameID}
+}
+
+// candidateNameID returns the device and inode of name below dirfd from fstatat(2) without following a link.
+func candidateNameID(dirfd int, name string) (dev, ino uint64, err error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, 0, err
+	}
+	return uint64(st.Dev), st.Ino, nil
+}
+
+// readCandidatesForVerify reads and checks the six candidates of evidenceDir, each through bounds, and returns the
+// still open evidence directory, the decoded evidence and the digest of the go-test lines.
+func readCandidatesForVerify(evidenceDir, revision string, bounds candidateReadBounds) (*os.File, *evidence, string, error) {
 	if !cleanAbsolute(evidenceDir) || !isGitID(revision) {
 		return nil, nil, "", errors.New("invalid evidence path or revision")
 	}
@@ -293,7 +316,7 @@ func readCandidatesForVerify(evidenceDir, revision string) (*os.File, *evidence,
 	ev := &evidence{}
 	goTestHash := sha256.New()
 	for _, name := range candidateFiles {
-		if err := readCandidate(evfd, name, func(n string, line int, data []byte) error {
+		if err := readCandidateBounded(evfd, name, bounds, func(n string, line int, data []byte) error {
 			if n == goTestFile {
 				_, _ = goTestHash.Write(data)
 				_, _ = goTestHash.Write([]byte{'\n'})
@@ -310,9 +333,10 @@ func readCandidatesForVerify(evidenceDir, revision string) (*os.File, *evidence,
 	return evFile, ev, hex.EncodeToString(goTestHash.Sum(nil)), nil
 }
 
-func syncDirectory(dir *os.File) error {
+// syncDirectory syncs the borrowed directory dir through ops.syncDir.
+func syncDirectory(dir *os.File, ops privateStatusOps) error {
 	return privateBorrow(dir, func(dirfd int) error {
-		_, err := privateRetry(func() (int, error) { return 0, unix.Fsync(dirfd) })
+		_, err := privateRetry(func() (int, error) { return 0, ops.syncDir(dirfd) })
 		return err
 	})
 }
@@ -374,7 +398,28 @@ func parseInheritedFD(raw string) (int, error) {
 	return n, nil
 }
 
+// privateOracleTimeout is the production bound on the wait for the oracle payload and its end of file.
+const privateOracleTimeout = 10 * time.Second
+
+// oracleReadBound bounds the read of the verification oracle from its inherited descriptor.
+type oracleReadBound struct {
+	// limit is the largest payload accepted, in bytes.
+	limit int
+	// timeout is the longest wait for the payload and its end of file.
+	timeout time.Duration
+	// now reads the monotonic clock the wait is measured on; nil is the caller's default clock.
+	now func() time.Time
+	// waitReady waits at most remaining for fd to become readable and reports whether it did; nil is the caller's
+	// default wait.
+	waitReady func(fd int, remaining time.Duration) (bool, error)
+}
+
 func runVerifyWithDescriptors(inv invocation, obsFD, oracleFD int, stderr io.Writer) int {
+	return runVerifyWithDescriptorsBounded(inv, obsFD, oracleFD, oracleReadBound{limit: collectOutputLimit, timeout: privateOracleTimeout}, stderr)
+}
+
+// runVerifyWithDescriptorsBounded is runVerifyWithDescriptors with the bound of the oracle read passed in.
+func runVerifyWithDescriptorsBounded(inv invocation, obsFD, oracleFD int, bound oracleReadBound, stderr io.Writer) int {
 	var obsSt, orSt unix.Stat_t
 	if err := unix.Fstat(obsFD, &obsSt); err != nil {
 		refuse(stderr, "the independent checks of the stage are not available; nothing is verified")
@@ -411,8 +456,8 @@ func runVerifyWithDescriptors(inv invocation, obsFD, oracleFD int, stderr io.Wri
 	oracleFile := os.NewFile(uintptr(dupOracle), "oracle")
 	defer func() { _ = oracleFile.Close() }()
 
-	rawOracle, err := io.ReadAll(io.LimitReader(oracleFile, collectOutputLimit+1))
-	if err != nil || len(rawOracle) == 0 || len(rawOracle) > collectOutputLimit {
+	rawOracle, err := io.ReadAll(io.LimitReader(oracleFile, int64(bound.limit)+1))
+	if err != nil || len(rawOracle) == 0 || len(rawOracle) > bound.limit {
 		refuse(stderr, privateClassInvalidSource)
 		return statusRefused
 	}

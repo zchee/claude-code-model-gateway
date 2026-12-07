@@ -237,3 +237,272 @@ func TestStagedMeasurementReader(t *testing.T) {
 		})
 	}
 }
+
+// evVerTLines is the byte reader rows' file: three complete records of nine bytes in all. The byte reader is checked
+// on its own, so the records need not be candidate JSON.
+const evVerTLines = "a\nbb\nccc\n"
+
+// evVerTInterposed is a read operation for the bounded reader that hands every call to read(2), except that once,
+// right before the call that finds the file's delivered byte count equal to at, it runs mutate. With earlyEOF set it
+// instead answers that call and every later one with end of file, without touching the file. It counts what it
+// delivered and records whether it acted, so a row can tell a fixture that never reached its edge from a reader that
+// ignored it. When target is set, only reads of the file with that identity are counted or interposed; every other
+// read passes through.
+type evVerTInterposed struct {
+	target    *rehEvPrivTIdentity
+	at        int
+	mutate    func() error
+	earlyEOF  bool
+	delivered int
+	mutated   bool
+	err       error
+}
+
+func (r *evVerTInterposed) read(fd int, p []byte) (int, error) {
+	if r.target != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil || (rehEvPrivTIdentity{Dev: uint64(st.Dev), Ino: st.Ino}) != *r.target {
+			return unix.Read(fd, p)
+		}
+	}
+	if r.delivered >= r.at && (r.earlyEOF || r.mutate != nil) {
+		if r.earlyEOF {
+			r.mutated = true
+			return 0, nil
+		}
+		if !r.mutated {
+			r.mutated = true
+			r.err = r.mutate()
+		}
+	}
+	if r.earlyEOF && r.delivered < r.at {
+		// The early end of file comes after exactly at bytes, so the delivered prefix ends where the row put it.
+		p = p[:min(len(p), r.at-r.delivered)]
+	}
+	n, err := unix.Read(fd, p)
+	if n > 0 {
+		r.delivered += n
+	}
+	return n, err
+}
+
+// evVerTNameLookup is a name lookup for the bounded reader that answers from fstatat(2), except that for the name
+// faulted it reports the inode one above the real one: the name then seems to name another file while the opened
+// file and the directory stay as they are. It counts the lookups of each name.
+type evVerTNameLookup struct {
+	faulted string
+	calls   map[string]int
+}
+
+func (l *evVerTNameLookup) nameID(dirfd int, name string) (dev, ino uint64, err error) {
+	if l.calls == nil {
+		l.calls = map[string]int{}
+	}
+	l.calls[name]++
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, 0, err
+	}
+	if name == l.faulted {
+		return uint64(st.Dev), st.Ino + 1, nil
+	}
+	return uint64(st.Dev), st.Ino, nil
+}
+
+// evVerTIdentity returns the device and inode of path without following a link.
+func evVerTIdentity(t *testing.T, path string) rehEvPrivTIdentity {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		t.Fatalf("examine %s: %v", path, err)
+	}
+	return rehEvPrivTIdentity{Dev: uint64(st.Dev), Ino: st.Ino}
+}
+
+// evVerTOverwriteAged replaces the byte at offset 0 of path with b through a write that keeps the length, then sets
+// the file's times to rehEvPrivTOldTime, so its modification time differs from the one it was opened with whatever
+// the resolution of the file system's clock.
+func evVerTOverwriteAged(path string, b byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteAt([]byte{b}, 0); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ts := unix.NsecToTimespec(rehEvPrivTOldTime.UnixNano())
+	return unix.UtimesNanoAt(unix.AT_FDCWD, path, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// evVerTReplaceWithCopy writes a copy of data in scratch with mode 0600, pins the copy's identity in pinned, and only
+// then moves it over path.
+func evVerTReplaceWithCopy(path, scratch string, data []byte, pinned *rehEvPrivTIdentity) error {
+	copied := filepath.Join(scratch, "copy")
+	if err := os.WriteFile(copied, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(copied, 0o600); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(copied, &st); err != nil {
+		return err
+	}
+	*pinned = rehEvPrivTIdentity{Dev: uint64(st.Dev), Ino: st.Ino}
+	return os.Rename(copied, path)
+}
+
+func TestCandidateLineReaderBounds(t *testing.T) {
+	const name = "cases.jsonl"
+	tests := map[string]struct {
+		content string
+		// bytes and rows are the bounds of the file; zero keeps the production bound.
+		bytes int64
+		rows  int
+		// at, mutate and earlyEOF interpose on the read (see evVerTInterposed). mutate gets the file's path, a scratch
+		// directory on the same file system and the identity the row pins for a replacement.
+		at       int
+		mutate   func(path, scratch string, pinned *rehEvPrivTIdentity) error
+		earlyEOF bool
+		// nameFault makes the name lookup report another inode for the file's name.
+		nameFault bool
+		// replaced is whether the path names the pinned replacement after the call; otherwise the opened file.
+		replaced  bool
+		wantLines []string
+		wantErr   bool
+	}{
+		// Catches a reader whose bounds are off by one: the file holds exactly as many bytes and lines as allowed.
+		"success: complete lines at the byte bound and the row bound": {
+			content: evVerTLines, bytes: 9, rows: 3,
+			wantLines: []string{"a", "bb", "ccc"},
+		},
+		// Catches a reader whose only cap on a file's total is the size it had when it was opened.
+		"error: one byte over the byte bound": {content: evVerTLines, bytes: 8, rows: 3, wantErr: true},
+		// Catches a reader that bounds only the length of a line, not the number of lines.
+		"error: one row over the row bound": {content: evVerTLines, bytes: 9, rows: 2, wantErr: true},
+		// Catches a reader that delivers a final record without its line feed.
+		"error: a final line without its line feed": {content: "a\nbb\nccc", bytes: 8, rows: 3, wantErr: true},
+		// The control of the interposed rows: the read is interposed at the end of the file and the name lookup is
+		// counted, but nothing changes.
+		"success: an interposed read that changes nothing": {
+			content: evVerTLines, at: 9,
+			mutate:    func(string, string, *rehEvPrivTIdentity) error { return nil },
+			wantLines: []string{"a", "bb", "ccc"},
+		},
+		// Catches a reader that accepts fewer bytes than the file held when it was opened: the opened file is cut to
+		// its first two complete lines before the first read.
+		"error: the opened file shrinks before it is read": {
+			content: evVerTLines, at: 0,
+			mutate:  func(path, _ string, _ *rehEvPrivTIdentity) error { return os.Truncate(path, 5) },
+			wantErr: true,
+		},
+		// Catches a reader that does not count the bytes it was given: the read reports end of file after the first
+		// two complete lines while the file, its metadata and its name stay as they were.
+		"error: the read ends early after a complete prefix": {
+			content: evVerTLines, at: 5, earlyEOF: true,
+			wantErr: true,
+		},
+		// Catches a reader without a check after the read: every byte was delivered, then the opened file's mode
+		// changes before the read that finds its end.
+		"error: the opened file's mode changes during the read": {
+			content: evVerTLines, at: 9,
+			mutate:  func(path, _ string, _ *rehEvPrivTIdentity) error { return os.Chmod(path, 0o640) },
+			wantErr: true,
+		},
+		// Catches a reader that compares the opened file's size, mode and links but not its times: every byte was
+		// delivered, then one byte changes in place, keeping the length, and the modification time is set to a pinned
+		// old time.
+		"error: a same-length change with a new modification time during the read": {
+			content: evVerTLines, at: 9,
+			mutate:  func(path, _ string, _ *rehEvPrivTIdentity) error { return evVerTOverwriteAged(path, 'z') },
+			wantErr: true,
+		},
+		// Catches a reader that checks the opened file but not the name it was opened by: every byte was delivered,
+		// then a copy with the same bytes and mode, pinned before it is moved, replaces the name.
+		"error: the name is replaced during the read": {
+			content: evVerTLines, at: 9,
+			mutate: func(path, scratch string, pinned *rehEvPrivTIdentity) error {
+				return evVerTReplaceWithCopy(path, scratch, []byte(evVerTLines), pinned)
+			},
+			replaced: true,
+			wantErr:  true,
+		},
+		// Catches a reader that checks the opened file but not the name, in isolation: the file and the directory do
+		// not change, and only the name lookup reports another inode.
+		"error: the name lookup reports another file after a stable read": {
+			content: evVerTLines, nameFault: true,
+			wantErr: true,
+		},
+	}
+	for leaf, tt := range tests {
+		t.Run(leaf, func(t *testing.T) {
+			dir := filepath.Join(rehEvTRoot(t), "evidence")
+			rehEvTMkdir(t, dir, 0o700)
+			rehEvTCreate(t, dir, name, []byte(tt.content), 0o600)
+			path := filepath.Join(dir, name)
+			scratch := rehEvTRoot(t)
+			opened := evVerTIdentity(t, path)
+			dirfd := evidenceMoreTOpenDir(t, dir)
+
+			bounds := defaultCandidateReadBounds()
+			if tt.bytes != 0 {
+				bounds.fileBytes = tt.bytes
+			}
+			if tt.rows != 0 {
+				bounds.fileRows = tt.rows
+			}
+			var pinned rehEvPrivTIdentity
+			r := &evVerTInterposed{at: tt.at, earlyEOF: tt.earlyEOF}
+			if tt.mutate != nil {
+				r.mutate = func() error { return tt.mutate(path, scratch, &pinned) }
+			}
+			bounds.read = r.read
+			lookup := &evVerTNameLookup{}
+			if tt.nameFault {
+				lookup.faulted = name
+			}
+			bounds.nameID = lookup.nameID
+
+			var lines []string
+			var err error
+			disarm := rehEvPrivTArm()
+			returned := rehEvPrivTRecover(t, "readCandidateBounded", func() {
+				err = readCandidateBounded(dirfd, name, bounds, func(_ string, _ int, data []byte) error {
+					lines = append(lines, string(data))
+					return nil
+				})
+			})
+			disarm()
+			if !returned {
+				return
+			}
+			if (tt.mutate != nil || tt.earlyEOF) && (!r.mutated || r.err != nil) {
+				t.Fatalf("fixture fault: the interposed read acted %t at %d delivered bytes (err %v); the reader "+
+					"delivered %d bytes", r.mutated, tt.at, r.err, r.delivered)
+			}
+			want := opened
+			if tt.replaced {
+				want = pinned
+			}
+			if got := evVerTIdentity(t, path); got != want {
+				t.Fatalf("fixture fault: %s names %+v after the call, want %+v", name, got, want)
+			}
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("readCandidateBounded delivered %q and returned nil, want a refusal", lines)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("readCandidateBounded = %v, want nil (delivered %q)", err, lines)
+			}
+			if diff := gocmp.Diff(tt.wantLines, lines); diff != "" {
+				t.Errorf("delivered lines (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

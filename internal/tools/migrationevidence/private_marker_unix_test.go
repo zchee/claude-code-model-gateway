@@ -202,6 +202,21 @@ func rehEvPrivTModTime(t *testing.T, path string) time.Time {
 	return info.ModTime()
 }
 
+// evVerTAge gives the entry at path, without following a link, both times rehEvPrivTOldTime and returns its
+// modification time read back. The entry is one the row created itself.
+func evVerTAge(t *testing.T, path string) time.Time {
+	t.Helper()
+	ts := unix.NsecToTimespec(rehEvPrivTOldTime.UnixNano())
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, path, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		t.Fatalf("fixture fault: set the times of %s: %v", path, err)
+	}
+	got := rehEvPrivTModTime(t, path)
+	if !got.Equal(rehEvPrivTOldTime) {
+		t.Fatalf("fixture fault: %s has modification time %v after setting %v", path, got, rehEvPrivTOldTime)
+	}
+	return got
+}
+
 func TestPrivateEvidenceMarker(t *testing.T) {
 	tests := map[string]func(t *testing.T, m *rehEvPrivTMarked){
 		"success: status absent in an empty root": func(t *testing.T, m *rehEvPrivTMarked) {
@@ -276,6 +291,74 @@ func TestPrivateEvidenceMarker(t *testing.T) {
 				t.Errorf("createPrivateStatusMarker over a status symlink returned nil, want an error")
 			}
 			rehEvTUnchanged(t, before, after)
+		},
+		// Catches a primitive that opens an existing status without exclusivity: the regular status keeps its
+		// identity, its bytes and mode, and its old modification time, which an in-place rewrite of any bytes would
+		// change.
+		"error: a preexisting regular status keeps its bytes, mode and time": func(t *testing.T, m *rehEvPrivTMarked) {
+			rehEvTCreate(t, m.root, "status", []byte("unrelated\n"), 0o640)
+			status := filepath.Join(m.root, "status")
+			old := evVerTAge(t, status)
+			before, after, ok, err := m.mark(t)
+			if !ok {
+				return
+			}
+			if err == nil {
+				t.Errorf("createPrivateStatusMarker over a regular status returned nil, want an error")
+			}
+			rehEvTUnchanged(t, before, after)
+			if got := rehEvPrivTModTime(t, status); !got.Equal(old) {
+				t.Errorf("the regular status's modification time is %v after the call, want the unchanged %v", got, old)
+			}
+		},
+		// Catches a primitive that follows an existing status link: the link keeps its target and its time, and the
+		// file it names keeps its bytes and its time.
+		"error: a preexisting status symlink keeps its target and time": func(t *testing.T, m *rehEvPrivTMarked) {
+			elsewhere := filepath.Join(m.base, "elsewhere")
+			rehEvTMkdir(t, elsewhere, 0o700)
+			target := []byte("target\n")
+			rehEvTCreate(t, elsewhere, "target", target, 0o600)
+			// The read bound covers the old target bytes and anything a wrong body could write through the link.
+			m.fx.watch(elsewhere, map[string]int{"target": rehEvPrivTMarkerRead})
+			status := filepath.Join(m.root, "status")
+			if err := os.Symlink(filepath.Join("..", "elsewhere", "target"), status); err != nil {
+				t.Fatalf("fixture fault: create the status symlink: %v", err)
+			}
+			oldTarget := evVerTAge(t, filepath.Join(elsewhere, "target"))
+			oldLink := evVerTAge(t, status)
+			before, after, ok, err := m.mark(t)
+			if !ok {
+				return
+			}
+			if err == nil {
+				t.Errorf("createPrivateStatusMarker over a status symlink returned nil, want an error")
+			}
+			rehEvTUnchanged(t, before, after)
+			if got := rehEvPrivTModTime(t, status); !got.Equal(oldLink) {
+				t.Errorf("the status link's modification time is %v after the call, want the unchanged %v", got, oldLink)
+			}
+			if got := rehEvPrivTModTime(t, filepath.Join(elsewhere, "target")); !got.Equal(oldTarget) {
+				t.Errorf("the link target's modification time is %v after the call, want the unchanged %v", got, oldTarget)
+			}
+		},
+		// Pins the refusal of a status that is a directory: it keeps its identity, its mode, its emptiness and its
+		// time.
+		"error: a preexisting status directory": func(t *testing.T, m *rehEvPrivTMarked) {
+			status := filepath.Join(m.root, "status")
+			rehEvTMkdir(t, status, 0o700)
+			m.fx.watch(status, nil)
+			old := evVerTAge(t, status)
+			before, after, ok, err := m.mark(t)
+			if !ok {
+				return
+			}
+			if err == nil {
+				t.Errorf("createPrivateStatusMarker over a status directory returned nil, want an error")
+			}
+			rehEvTUnchanged(t, before, after)
+			if got := rehEvPrivTModTime(t, status); !got.Equal(old) {
+				t.Errorf("the status directory's modification time is %v after the call, want the unchanged %v", got, old)
+			}
 		},
 		// Catches a primitive that writes by the root's path: the old name now holds an empty directory, while the
 		// held descriptor still names the moved root, which alone may gain the marker.

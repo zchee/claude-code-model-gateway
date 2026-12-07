@@ -555,9 +555,10 @@ func (b *rehEvTBuilder) cleanup() rehEvTStep {
 	return b.command("cleanup", "fixture", 0, rehEvTEmpty, rehEvTEmpty, rehEvTInitial)
 }
 
-// nodeListenerOnly is the clone whose only obstacle is its live Node listener.
+// nodeListenerOnly is the clone whose only obstacle is its live Node listener. The control reports the port as
+// occupied: it refuses without identifying the listener's owner.
 func (b *rehEvTBuilder) nodeListenerOnly(c rehEvTContent) rehEvTStep {
-	return b.diagnosed("node-listener-only", "go", 1, rehEvTEmpty, rehEvTOccupied, rehEvTNode, nil, c.unchanged()...)
+	return b.diagnosed("node-listener-only", "go", 1, rehEvTEmpty, rehEvTOccupied, rehEvTState{listener: "occupied"}, nil, c.unchanged()...)
 }
 
 // hostsBlockOnly is the stopped clone whose only obstacle is the reinstated marked hosts block.

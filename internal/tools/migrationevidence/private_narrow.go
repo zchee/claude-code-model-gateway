@@ -297,10 +297,26 @@ func comparePrivateFixtureBytes(observed, expected privateFixtureBytes) bool {
 // replacement. The caller opens and closes root; the primitive neither closes nor retains
 // it, and owns and closes any child handles it opens on every path.
 func createPrivateStatusMarker(root *os.File) error {
+	return createPrivateStatusMarkerWith(root, defaultPrivateStatusOps())
+}
+
+// privateStatusOps are the descriptor operations of the status publication: the creating open of the status entry,
+// the write of its bytes, the sync and the close of its descriptor, and the sync of the directory that holds it.
+// Production passes the system calls themselves; a caller may pass operations that fail once.
+type privateStatusOps struct {
+	open    func(dirfd int, name string, flags int, mode uint32) (int, error)
+	write   func(fd int, p []byte) (int, error)
+	fsync   func(fd int) error
+	close   func(fd int) error
+	syncDir func(dirfd int) error
+}
+
+// createPrivateStatusMarkerWith is createPrivateStatusMarker with the descriptor operations passed in.
+func createPrivateStatusMarkerWith(root *os.File, ops privateStatusOps) error {
 	if root == nil {
 		return errors.New("no root descriptor")
 	}
-	return privateCreateExclusiveAt(root, privateStatusName, []byte(privateStatusVerified))
+	return privateCreateExclusiveAt(root, privateStatusName, []byte(privateStatusVerified), ops)
 }
 
 // The literal names and bytes of the private evidence files.
