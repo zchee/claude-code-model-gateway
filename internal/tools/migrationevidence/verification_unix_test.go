@@ -544,12 +544,6 @@ func TestEvidenceVerification(t *testing.T) {
 				c.Diagnoses = append(c.Diagnoses, rehEvTURLFinding("user", false, "node-env-user"))
 			},
 		},
-		// Catches a check that does not compare the doctor status with the case.
-		"error: doctor exits 1 with nothing to find": {
-			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
-				r.caseRow(t, "neither", "start", "doctor").Exit = new(uint64(1))
-			},
-		},
 		// Catches a check that accepts a healthy doctor while a hosts block exists.
 		"error: doctor exits 0 with a hosts block": {
 			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
@@ -1812,6 +1806,176 @@ func TestEvidenceVerification(t *testing.T) {
 			}
 			if !tt.ok && status == 0 {
 				t.Error("checkPublic = 0, want nonzero")
+			}
+		})
+	}
+}
+
+// TestEvidenceNeitherDoctorStatus holds the doctor step of every case and branch to a normal exit of exactly 1 with the
+// findings of its case. The runbook's doctor fails in the two branches without a compatibility finding as well: the
+// public evidence carries its reported status and its findings, not the reason for the status. Every error row changes
+// one requirement of one doctor row of the valid specimen and counts only while the unchanged specimen is accepted,
+// because the refusal of a specimen that is refused anyway shows nothing about the row's own requirement.
+func TestEvidenceNeitherDoctorStatus(t *testing.T) {
+	findings := map[string][]rehEvTDiagnosis{
+		"hosts":   rehEvTHostsDiagnoses(),
+		"url":     rehEvTURLDiagnoses(),
+		"both":    rehEvTBothDiagnoses(),
+		"neither": {},
+	}
+	// The remedies each scope of a legacy URL finding takes; a finding of any scope is effective or shadowed.
+	urlRemedies := map[string][]string{
+		"process":           {"unset-process"},
+		"user":              {"node-env-user"},
+		"local":             {"node-env-project"},
+		"registered-local":  {"node-env-project"},
+		"shared":            {"node-env-project", "manual-shared"},
+		"registered-shared": {"node-env-project", "manual-shared"},
+	}
+	type row struct {
+		name, branch string
+		// edit changes the doctor row of the cell; nil leaves the valid specimen as it is.
+		edit func(c *rehEvTCaseRow)
+		// sweep tries every normal exit status on the doctor row of the cell instead of one edit.
+		sweep bool
+		// accept marks an edit the check must still accept.
+		accept bool
+	}
+	tests := map[string]row{}
+	for name := range findings {
+		for _, branch := range []string{"start", "keep-stopped"} {
+			cell := name + "/" + branch
+			// Catches a specimen whose doctor row no longer states the contract, and a check that refuses it.
+			tests["success: "+cell+" doctor exits 1 with the findings of its case"] = row{name: name, branch: branch}
+			// Catches a check that accepts a healthy doctor in this cell.
+			tests["error: "+cell+" doctor exits 0"] = row{name: name, branch: branch, edit: func(c *rehEvTCaseRow) { c.Exit = new(uint64(0)) }}
+			// Catches a check that accepts any failing status in this cell.
+			tests["error: "+cell+" doctor exits 2"] = row{name: name, branch: branch, edit: func(c *rehEvTCaseRow) { c.Exit = new(uint64(2)) }}
+			// Catches a check that accepts some other failing status in this cell, for example a status above 128
+			// taken for a signal.
+			tests["error: "+cell+" doctor exits with any normal status other than 1"] = row{name: name, branch: branch, sweep: true}
+			// Catches a check that takes a doctor ended by a signal for a failing doctor.
+			tests["error: "+cell+" doctor is ended by a signal"] = row{name: name, branch: branch, edit: func(c *rehEvTCaseRow) {
+				c.Exit, c.Signal = nil, new(uint64(15))
+			}}
+			// Catches a check that compares the number of whichever outcome is present with 1.
+			tests["error: "+cell+" doctor is ended by signal 1"] = row{name: name, branch: branch, edit: func(c *rehEvTCaseRow) {
+				c.Exit, c.Signal = nil, new(uint64(1))
+			}}
+		}
+	}
+	for _, name := range []string{"hosts", "url", "both"} {
+		for _, branch := range []string{"start", "keep-stopped"} {
+			// Catches a check that lets the failing status of this cell stand in for the findings of its case: the
+			// first finding is the hosts block of the hosts and both cases and the effective process definition of
+			// the URL case.
+			tests["error: "+name+"/"+branch+" doctor exits 1 without the first finding of its case"] = row{name: name, branch: branch, edit: func(c *rehEvTCaseRow) {
+				c.Diagnoses = c.Diagnoses[1:]
+			}}
+		}
+	}
+	for _, branch := range []string{"start", "keep-stopped"} {
+		cell := "neither/" + branch
+		// Catches a check that refuses one finding in this cell but not several.
+		tests["error: "+cell+" doctor exits 1 with a hosts finding and a URL finding"] = row{name: "neither", branch: branch, edit: func(c *rehEvTCaseRow) {
+			c.Diagnoses = []rehEvTDiagnosis{rehEvTHostsFinding(), rehEvTURLFinding("process", true, "unset-process")}
+		}}
+		// Catches a check that takes a non-empty error stream for part of this cell's failing status: the version
+		// mismatch is logged, so a doctor with an empty error stream is as valid.
+		tests["success: "+cell+" doctor exits 1 with an empty error stream"] = row{name: "neither", branch: branch, accept: true, edit: func(c *rehEvTCaseRow) {
+			c.Stderr = rehEvTEmpty
+		}}
+		// Catches a check that lets the failing status of this cell cover a hosts finding.
+		tests["error: "+cell+" doctor exits 1 with a hosts finding"] = row{name: "neither", branch: branch, edit: func(c *rehEvTCaseRow) {
+			c.Diagnoses = rehEvTHostsDiagnoses()
+		}}
+		for scope, remedies := range urlRemedies {
+			for _, remedy := range remedies {
+				for _, effective := range []bool{true, false} {
+					state := "a shadowed"
+					if effective {
+						state = "an effective"
+					}
+					// Catches a check that lets the failing status of this cell cover a legacy URL of some scope,
+					// effectiveness or remedy.
+					tests["error: "+cell+" doctor exits 1 with "+state+" "+scope+" URL finding and the remedy "+remedy] = row{name: "neither", branch: branch, edit: func(c *rehEvTCaseRow) {
+						c.Diagnoses = []rehEvTDiagnosis{rehEvTURLFinding(scope, effective, remedy)}
+					}}
+				}
+			}
+		}
+	}
+
+	baseStatus, baseReturned := evVerTCheckPublic(t, rehEvTBasePlan(t).assemble().render(t))
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if !baseReturned {
+				t.Fatal("checkPublic did not return for the unchanged specimen")
+			}
+			if baseStatus != 0 {
+				t.Fatalf("checkPublic = %d for the unchanged specimen, want 0; without it a refusal shows nothing about %s/%s", baseStatus, tt.name, tt.branch)
+			}
+			r := rehEvTBasePlan(t).assemble()
+			c := r.caseRow(t, tt.name, tt.branch, "doctor")
+			if c.Exit == nil || *c.Exit != 1 || c.Signal != nil {
+				t.Fatalf("the specimen's %s/%s doctor row has exit %v and signal %v, want a normal exit of exactly 1", tt.name, tt.branch, c.Exit, c.Signal)
+			}
+			if diff := gocmp.Diff(findings[tt.name], c.Diagnoses); diff != "" {
+				t.Fatalf("the specimen's %s/%s doctor findings are not the findings of the case (-want +got):\n%s", tt.name, tt.branch, diff)
+			}
+			if tt.sweep {
+				// One decoded copy of the valid specimen is checked once per status; only this cell's exit differs.
+				ev := &evidence{}
+				if err := readCandidates(rehEvTNewFixture(t, r.render(t)).target, ev.add); err != nil {
+					t.Fatalf("read the unchanged specimen: %v", err)
+				}
+				var doctor *caseRow
+				for i := range ev.cases {
+					if d := &ev.cases[i]; d.Case == tt.name && d.Branch == tt.branch && d.Step == "doctor" {
+						doctor = d
+					}
+				}
+				if doctor == nil {
+					t.Fatalf("the decoded specimen has no %s/%s doctor row", tt.name, tt.branch)
+				}
+				if err := ev.check(rehEvTRevision); err != nil {
+					t.Fatalf("the decoded unchanged specimen is refused: %v", err)
+				}
+				var accepted []uint64
+				for status := range uint64(256) {
+					if status == 1 {
+						continue
+					}
+					doctor.Exit = new(status)
+					if ev.check(rehEvTRevision) == nil {
+						accepted = append(accepted, status)
+					}
+				}
+				doctor.Exit = new(uint64(1))
+				if err := ev.check(rehEvTRevision); err != nil {
+					t.Fatalf("the decoded specimen is refused after its exit was restored to 1: %v", err)
+				}
+				if len(accepted) != 0 {
+					t.Errorf("the check accepts a %s/%s doctor that exits %v, want only 1 accepted", tt.name, tt.branch, accepted)
+				}
+				return
+			}
+			if tt.edit == nil {
+				return
+			}
+			tt.edit(c)
+			status, ok := evVerTCheckPublic(t, r.render(t))
+			if !ok {
+				return
+			}
+			if tt.accept {
+				if status != 0 {
+					t.Errorf("checkPublic = %d for %s/%s with the changed doctor row (stderr %s), want 0", status, tt.name, tt.branch, c.Stderr)
+				}
+				return
+			}
+			if status == 0 {
+				t.Errorf("checkPublic = 0 for %s/%s with the changed doctor row (exit %v, signal %v, findings %+v), want nonzero", tt.name, tt.branch, c.Exit, c.Signal, c.Diagnoses)
 			}
 		})
 	}

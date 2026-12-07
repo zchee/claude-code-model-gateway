@@ -447,14 +447,15 @@ func runRehearsalCycle(
 	// legacy-settings exercises the 4 settings hook tuples in shell form.
 	mainSlot.runSettingsStep(t, ctx, fence, collector, nextSeq(), "legacy-settings", "shell")
 
-	// doctor inspects the pre-migration slot.
-	wantDocExit := uint64(1)
-	if caseName == "neither" {
-		wantDocExit = 0
-	}
+	// doctor inspects the pre-migration slot. The runbook runs the separately installed CLI's doctor, which is not
+	// this slot's Node gateway: the serving version comparison applies to it, so doctor exits 1 in every case, also
+	// where no compatibility finding exists.
 	sDoc := mainSlot.runDoctorStep(t, ctx, fence, collector, nextSeq(), caseName)
-	if sDoc.Exit == nil || *sDoc.Exit != wantDocExit {
-		t.Fatalf("%s/%s doctor exited %s, want %d:\n%s", caseName, branch, formatUint64Ptr(sDoc.Exit), wantDocExit, formatRehRow(sDoc))
+	if sDoc.Exit == nil || *sDoc.Exit != 1 {
+		t.Fatalf("%s/%s doctor exited %s (signal %s), want a normal exit of exactly 1:\n%s", caseName, branch, formatUint64Ptr(sDoc.Exit), formatUint64Ptr(sDoc.Signal), formatRehRow(sDoc))
+	}
+	if caseName == "neither" {
+		requireNeitherDoctorObservation(t, branch, sDoc)
 	}
 
 	// migrate-refusal checks refusal while Node listens and old plugin is enabled.
@@ -2287,6 +2288,66 @@ func formatRehRow(row rehCaseRow) string {
 		fmt.Fprintf(&b, "\nstderr: %s", s)
 	}
 	return b.String()
+}
+
+// The opening words of doctor's records. Every record is one physical line, so a record is recognized by how its line
+// begins; the same words inside another record's remedy are not a record.
+const (
+	rehDoctorMismatchRecord = "model-gateway: VERSION MISMATCH: CLI "
+	rehDoctorWaivedRecord   = "installed Go serving-version comparison: not applicable"
+	rehDoctorHostsRecord    = "model-gateway: ERROR: Node-managed hosts block in "
+	rehDoctorURLRecord      = "model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in "
+	rehDoctorHostsUnread    = "model-gateway: ERROR: cannot read hosts file "
+	rehDoctorWiringUnread   = "model-gateway: ERROR: cannot inspect gateway wiring in "
+)
+
+// requireNeitherDoctorObservation checks what the doctor of a slot without a compatibility finding actually printed.
+// Its log stream must hold the applicable serving version mismatch, which is why it exits 1; a comparison reported as
+// not applicable is not that record. Its error stream must hold neither a hosts block record nor a legacy URL record
+// of any scope, whatever file the record names. A hosts file or a wiring file doctor could not inspect leaves the
+// absence of that kind of finding unknown, so it fails the row as well. Other lines of either stream are not judged.
+func requireNeitherDoctorObservation(t *testing.T, branch string, row rehCaseRow) {
+	t.Helper()
+	var mismatches, waived []string
+	for line := range strings.SplitSeq(row.rawStdout, "\n") {
+		switch {
+		case strings.HasPrefix(line, rehDoctorMismatchRecord) && strings.Contains(line, ", serving shim "):
+			mismatches = append(mismatches, line)
+		case strings.HasPrefix(line, rehDoctorWaivedRecord):
+			waived = append(waived, line)
+		}
+	}
+	var hosts, urls, hostsUnread, wiringUnread []string
+	for line := range strings.SplitSeq(row.rawStderr, "\n") {
+		switch {
+		case strings.HasPrefix(line, rehDoctorHostsRecord):
+			hosts = append(hosts, line)
+		case strings.HasPrefix(line, rehDoctorURLRecord):
+			urls = append(urls, line)
+		case strings.HasPrefix(line, rehDoctorHostsUnread):
+			hostsUnread = append(hostsUnread, line)
+		case strings.HasPrefix(line, rehDoctorWiringUnread):
+			wiringUnread = append(wiringUnread, line)
+		}
+	}
+	if len(mismatches) == 0 {
+		t.Errorf("neither/%s doctor logged no serving version mismatch record (lines beginning %q); records saying the comparison is not applicable: %q", branch, rehDoctorMismatchRecord, waived)
+	}
+	if len(hostsUnread) != 0 {
+		t.Errorf("neither/%s doctor could not read the hosts file, so the absence of a hosts block is not established: %q", branch, hostsUnread)
+	}
+	if len(wiringUnread) != 0 {
+		t.Errorf("neither/%s doctor could not inspect gateway wiring, so the absence of a legacy URL is not established: %q", branch, wiringUnread)
+	}
+	if len(hosts) != 0 {
+		t.Errorf("neither/%s doctor reported %d hosts block record(s), want none: %q", branch, len(hosts), hosts)
+	}
+	if len(urls) != 0 {
+		t.Errorf("neither/%s doctor reported %d legacy URL record(s), want none: %q", branch, len(urls), urls)
+	}
+	if t.Failed() {
+		t.Fatalf("neither/%s doctor observation:\n%s", branch, formatRehRow(row))
+	}
 }
 
 // parseDiagnosesFromStderr extracts canonical structured diagnoses emitted on stderr by doctor and migrate.
