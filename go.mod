@@ -2,6 +2,8 @@ module github.com/zchee/claude-code-model-gateway
 
 go 1.27
 
+toolchain go1.27.5
+
 require (
 	github.com/andybalholm/brotli v1.3.0
 	github.com/google/go-cmp v0.7.0
