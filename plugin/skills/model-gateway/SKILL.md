@@ -33,15 +33,16 @@ absolute path, quoted as one shell word:
 ```
 
 The gateway's own invocations do not rely on `PATH`: the readiness hooks in settings and the gateway's advice
-call the same absolute path. Three exceptions run something else:
+call the same absolute path. Two exceptions run something else:
 
-- Before the stable binary exists, run the `claude-code-model-gateway` executable that `go install` built: for
-  the first `setup`, and on a home that still needs a migration from the Node plugin (see the last sections).
+- Before the stable binary exists on a fresh home, run the `claude-code-model-gateway` executable that `go install`
+  built for the first `setup`.
 - Provider sign-in for most proxy providers runs the proxy binary itself (see "Sign-in versus restart").
-- The Node gateway's own commands, only while migrating away from it.
 
-Superseded: the Node plugin told you to run `node ~/.claude/model-gateway/model-gateway.js <command>`. Do not
-use that form. `~/.claude/model-gateway/model-gateway.js` and `~/.claude/model-gateway/update.js` still exist,
+For a working Node installation, keep using the Node plugin and its own commands (see "Moving from the Node plugin").
+
+Superseded for the Go port: the Node plugin told you to run `node ~/.claude/model-gateway/model-gateway.js <command>`.
+Do not use that form with the Go port. `~/.claude/model-gateway/model-gateway.js` and `~/.claude/model-gateway/update.js` still exist,
 but only as compatibility launchers that hand their arguments to the stable binary (`update.js` takes no
 arguments and runs `setup --preserve-wiring`). They keep older callers and settings files that still hold the
 Node hook string working; they are not the entry point.
@@ -101,7 +102,7 @@ when their bytes or permissions differ (a file with the right bytes but the wron
 breadcrumb written for a newer schema is left alone. On success it exits 0 with no output. It never starts or
 recovers the gateway, never wires a project, never discovers models and never changes an endpoint.
 
-Two refusals are reported on stderr. Both exit 1; only the legacy refusal names its fix:
+Two refusals are reported on stderr. Both exit 1; the legacy refusal mentions the unfinished migration command:
 
 - `model-gateway: legacy installation; run migrate.`: the home holds a Node install that has not been
   migrated, or a migration is in progress or rolled back. Nothing was written; this is a refusal, not a failed
@@ -111,7 +112,7 @@ Two refusals are reported on stderr. Both exit 1; only the legacy refusal names 
 
 `setup`, `ensure` and the mutating `env` operations use the same eligibility check before publishing the
 command launcher or editing settings (`setup` refuses with
-`model-gateway: legacy installation detected; run migrate`).
+`model-gateway: legacy installation detected; run migrate`). These diagnostics are not instructions to switch a working Node installation.
 
 Superseded: the Node plugin's documentation said its SessionStart hook waited up to 12 seconds for the gateway
 and ran `ensure --quiet`. The Node hook itself only wrote the launchers and the breadcrumb, and the Go hook does
@@ -528,9 +529,11 @@ reboots, and for `ensure` and the readiness gate) until `start`:
   unused dynamic provider at the proxy if its catalog repeatedly delays listings.
 - **`Switched to <model> because <row> is not available` after picking a `From gateway` row**: the session
   may still be showing a retired or dropped id. An unlisted retired id takes native Anthropic fallback, not
-  an automatic provider or billing change. Run `doctor`: if the discovery cache is `stale`, run
-  `catalog --refresh` from a wired project, then restart Claude Code and pick the current row. If the cache
-  `matches live list`, just restart the session and select again; the session loads the picker cache at startup.
+  an automatic provider or billing change. If `doctor` reports `stale`, follow its remedy when one is shown.
+  If it reports `stored baseUrl differs from expected`, the picker rows match the live listing; a refresh from a
+  wired project does not rewrite the cache solely to change `baseUrl`. The refresh can write if its computed
+  picker rows differ, including rows from the saved Anthropic catalog or previous server choices. If the cache
+  `matches live list`, restart Claude Code and select the current row; the session reads the cache at startup.
 - `ensure` does nothing when the plugin is explicitly disabled or the gateway was stopped on purpose (it says
   `model-gateway is intentionally stopped; run start to resume.`), and it starts nothing in an unwired project.
 - `doctor` marks the winning source `[effective]` among the process environment, the project's two
@@ -605,52 +608,16 @@ The routing of that id is the gateway's normal routing; a complete spawn through
 
 ## Moving from the Node plugin
 
-A home that still holds the Node plugin `model-gateway@eigenwise-toolshed` must be migrated offline once. Run
-the Go `doctor` and `migrate` commands through the `claude-code-model-gateway` executable that `go install`
-built: the stable binary may be missing, or may be the previous one, until the migration has installed it. Migration needs the normal state directory: with
-`MODEL_GATEWAY_STATE_DIR` set to another directory it refuses before writing anything.
+Switching a working Node installation with `migrate` is unfinished and not supported yet. Keep using the Node plugin: do not disable it, stop its gateway, or run `migrate` on a working installation. See the [open points of the migration command](../../../docs/port/model-gateway-go-port.md#open-points-of-the-migration-command); if this skill was installed without the repository docs, see the same section in `docs/port/model-gateway-go-port.md` in the matching source checkout.
 
-1. Close every Claude Code session.
-2. Run `claude-code-model-gateway doctor`. It reports, without changing anything, a Node-managed hosts block and
-   every effective or shadowed `http://api.anthropic.com` definition, each with its own remedy; `migrate` repeats
-   both checks before its first change and refuses while the hosts block is present. Remove the hosts block with
-   the Node version's `remote-control disable --confirm` or by hand (the Go port never writes the hosts file).
-   Replace a legacy URL with the Node CLI before migrating, or with `env` after the migration commits; a
-   process definition is corrected in the shell. After correcting a URL, read each shadowed shared settings file
-   again: a Node write may leave the legacy value in a project's `.claude/settings.json`, and then it must be
-   corrected there by hand.
-3. Set the old plugin to `false` in `enabledPlugins` in all three files: `~/.claude/settings.json` and the
-   current project's `.claude/settings.local.json` and `.claude/settings.json` (disable it, do not uninstall
-   it). Then stop the Node gateway with its own CLI.
-4. Run the migration, choosing exactly one of the two end states. To start the Go gateway afterwards:
-
-   ```sh
-   claude-code-model-gateway migrate --start --sessions-closed
-   ```
-
-   Or, instead, to leave it stopped:
-
-   ```sh
-   claude-code-model-gateway migrate --keep-stopped --sessions-closed
-   ```
-
-   `--sessions-closed` is the operator's statement that no Claude Code session is open. It is required on macOS
-   and whenever the process list cannot show every session; it never overrides a session that is visible. It
-   prints `migration committed: <start|keep-stopped>` on success.
-
-To undo it, run:
-
-```sh
-claude-code-model-gateway migrate --rollback --sessions-closed
-```
+The following describes what the rollback command does, not when or how to run it.
 
 Rollback stops only the Go gateway the migration started and restores unchanged migration outputs. A settings
 file with unrelated edits and intact migrated hooks gets a selective restore (`migration preserved edits: <path>`).
 A changed owned hook or a retargeted file is reported as a conflict (`migration conflict: <path>`), as is an
 independently changed launcher or binary, and left untouched; the other safe restores continue, and rollback exits
 1.
-It never starts or signals a Node process; it prints the commands that remain, to re-enable the old plugin and,
-if the Node gateway should serve, to start it with its own CLI.
+Rollback never starts or signals Node. A clean result completes the product rollback only; it does not restore service or plugin enablement.
 
 ## Removed or not supported
 

@@ -22,7 +22,7 @@ Or build from a local checkout:
 make build
 ```
 
-Run initial setup from your project directory:
+If the Node plugin is already serving, keep it enabled and running. Do not run Go setup or follow a diagnostic telling you to run `migrate`; see [Migrating from the Node Plugin](#migrating-from-the-node-plugin). For a fresh installation, run setup from your project directory:
 
 ```sh
 claude-code-model-gateway setup
@@ -87,13 +87,7 @@ For a provider that needs a dev build of `claude-code-proxy`, `setup` can replac
 
 ## Migrating from the Node Plugin
 
-If `~/.claude/plugins/installed_plugins.json` contains a legacy `model-gateway@eigenwise-toolshed` install, a legacy `/etc/hosts` block, or legacy `http://api.anthropic.com` wiring, `setup` refuses to overwrite existing artifacts in place. Stop active sessions and run:
-
-```sh
-claude-code-model-gateway migrate --start --sessions-closed
-```
-
-Use `--keep-stopped` to migrate without starting the Go supervisor afterward, or `--rollback --sessions-closed` to restore the journaled pre-images under `migration/<timestamp>/` while preserving deliberate foreign settings edits.
+Switching a working Node installation with `migrate` is unfinished and not supported yet. Keep using the Node plugin: do not disable it, stop its gateway, or run `migrate` on a working installation. See the [open points of the migration command](docs/port/model-gateway-go-port.md#open-points-of-the-migration-command).
 
 ## Shadow Mode
 

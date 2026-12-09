@@ -22,7 +22,11 @@ When publishing `~/.claude/model-gateway/model-gateway.js`, `~/.claude/model-gat
 
 For the normal state location the Go port supports one protected `~/.claude` link, not general directory symlinks. Parent-owned protected updates use held directory descriptors. A child launched by pathname requires stable trusted ancestry; its later opens do not inherit the parent's inode guarantee. Concurrent administration from separate homes sharing one target is unsupported.
 
-Unlike the Node plugin, which updated settings and files in place, installing or repairing a home that still holds a legacy `model-gateway@eigenwise-toolshed` plugin entry, legacy `/etc/hosts` block, or legacy compatibility URL requires explicit offline migration (`model-gateway migrate --start|--keep-stopped --sessions-closed`, implemented in `internal/migrate` and `internal/cli/migrate`). Each forward migration snapshots every touched target (launchers, breadcrumb, settings files, stop marker, and prior stable binary hard link) into a `0700` `migration/<timestamp>/` journal before mutating anything, and `--rollback --sessions-closed` restores the exact pre-images while preserving deliberate foreign settings edits (`internal/migrate.TestForwardAndRollback`, `internal/migrate.TestRollbackConflicts`).
+Standalone `start`, `recover` and `stop` use the normal state pathname without checking the linked home’s ownership and modes; a successful command is not a substitute for the cutover guard.
+The `readiness-gate` hook can repair settings or register a wired project before recovery, and neither its repair nor its recovery checks the linked home’s ownership and modes.
+When `setup` checks the installed proxy in the normal state directory, it refuses a symlink at `proxy-serving-version.txt` even when `~/.claude` is a real directory.
+
+Unlike the Node plugin, which updated settings and files in place, the Go port checks migration history and legacy plugin registry/launcher evidence before installing or repairing a home. A detected legacy install requires explicit offline migration; a hosts block and legacy URL are separate diagnostics, not by themselves proof of a legacy install. The product's migration modes are described here (`model-gateway migrate --start|--keep-stopped --sessions-closed`, implemented in `internal/migrate` and `internal/cli/migrate`). The [migration command is unfinished](port/model-gateway-go-port.md#open-points-of-the-migration-command) and must not be used on a working installation yet. A fresh forward migration writes its journal during preparation. It records the pre-images of migration destinations (launchers, breadcrumb, settings files, stop marker, and any prior stable binary) before applying changes to those destinations, and `--rollback --sessions-closed` restores eligible pre-images, preserves compatible foreign settings edits, and reports conflicts without replacing the conflicting destinations (`internal/migrate.TestForwardAndRollback`, `internal/migrate.TestRollbackConflicts`).
 
 ### Shadow inspection without serving
 
@@ -35,8 +39,11 @@ Only the exact value `MODEL_GATEWAY_SHADOW=1` enables the Go-only shadow command
   canonical gateway URL. The same snapshot is used to compare rows. A wired caller with equal rows leaves the
   bytes unchanged even if the stored URL differs; a write uses the canonical URL. `catalog --refresh` does not
   force a discovery write. A worker serializes its own read through rename, not another process's writes.
-- Claude Code reads the picker cache at startup. If `doctor` calls it stale, refresh from a wired project before
-  restarting the session; if it matches the live list, restart and select again. The gateway does not rewrite
+- If `doctor` reports `stale`, follow its remedy when one is shown. If it reports
+  `stored baseUrl differs from expected`, the picker rows match the live listing; a refresh from a wired project
+  does not rewrite the cache solely to change `baseUrl`. The refresh can write if its computed picker rows differ,
+  including rows from the saved Anthropic catalog or previous server choices. If the cache `matches live list`,
+  restart Claude Code and select the current row; the session reads the cache at startup. The gateway does not rewrite
   pins or send an unlisted retired `google-ai/` choice to a replacement provider. Gemini API project billing,
   the Google AI Ultra plan's `antigravity/` subscription quota, and Vertex AI credentials and project are distinct.
 - The supervisor uses `/healthz` for proxy restart decisions; the worker and catalog still need `/v1/models` for

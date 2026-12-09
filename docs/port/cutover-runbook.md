@@ -1,5 +1,7 @@
 # Switch one machine from the checkout-run Node gateway to Go
 
+**This procedure is not signed for use.** The migration command it relies on is unfinished. Do not use this procedure to switch a working installation. See the [open points of the migration command](model-gateway-go-port.md#open-points-of-the-migration-command).
+
 ## 1. Decide whether this procedure applies
 
 **If `$HOME/.claude` is a symbolic link, stay on Node with this revision. Do not stop it.** Use a separately verified build supporting your particular trusted link, or have the owner independently convert the layout to a real directory and verify Node there first. Changing the config or state environment variable is not a workaround.
