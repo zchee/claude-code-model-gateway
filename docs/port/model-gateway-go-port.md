@@ -1,6 +1,6 @@
 # Go port of the model-gateway Claude Code plugin: work plan (v7)
 
-- **Status: phases 0 to 5 and the phase 6 rehearsal (T6.0) have landed on `main`; the rehearsal ran and passed, but reviews made after the landing left its gate unmet (see the phase table). The live shadow soak is parked: this release cannot serve in shadow mode.** Approval covers execution through the rehearsal; execution stops before T6.1.
+- **Status: phases 0 to 5, the phase 6 rehearsal (T6.0), and the operator's cutover runbook are on `main`. The rehearsal gate remains unmet and is parked. Remaining work is limited to daily use and one operator-run switch (§1.5); this release cannot serve in shadow mode.**
 - Mode: `/plan --direct --deliberate` (direct plan with deliberate-mode content: options, pre-mortem, expanded test plan, ADR).
 - Written: v6 on 2026-11-25; v7 on 2026-11-26, corrected after the test inventory on 2026-11-26 (from `date`). v1 and v2 were each reviewed by an architect lane and a
   critic lane (`claude-gpt-6.2-astra-fast[1m]`); verdicts were "sound with changes" and "revise" both times. v3, v4 and v5
@@ -114,6 +114,126 @@ shadow mode, `MODEL_GATEWAY_STATE_DIR`.
 4. **Worker routing**: use the simple or complex lanes in section 9, including for implementation.
 5. **Credentials stay out of the lead context.** Steps that read Codex or Grok tokens or call authenticated endpoints are
    run by the user; security review goes to the grok lane.
+
+### 1.5 Remaining scope: daily use and one switch
+
+Work is in scope only if a failure would affect the owner's daily use or the one switch from Node to Go. The daily
+narrowing is based on observed use: direct Anthropic, Codex through `claude-code-proxy`, Vertex, Grok, messages and
+`count_tokens`, lifecycle commands, the switch mod's `env`, `ensure --quiet` and `/healthz` contracts, the updater,
+and the readiness gate. [The daily acceptance matrix](daily-use.md) names assertions and real-account checks;
+[the cutover runbook](cutover-runbook.md) is the operator's procedure for eligible layouts. The owner runs any soak and
+the switch.
+
+The target is the owner's macOS (`darwin/arm64`), with a symlink at `$HOME/.claude`. The hosted `xcode-27` job
+provides the test evidence for this target. The Linux venue and hosted `ubuntu-26.04` job remain a shared test bench
+and are kept green. Linux-only and Windows-only work is not started; findings specific to those platforms are recorded
+as out of scope.
+
+**Landed on `main` through `1788a845`:**
+
+- `9e9f9fc1` mapped daily use; `3ab01312` asserted direct `xhigh`, `a7efd5cd` asserted the failed ensure journal,
+  and `dc2a8341` asserted preservation of a Codex continuation in `count_tokens`.
+- `c3f208da` added shadow refusal assertions. With `MODEL_GATEWAY_SHADOW=1`, `d60a806b` refuses `serve-shim`,
+  `serve-worker`, `stop`, `status`, and `doctor` before reading gateway state. `shadow preflight` and
+  `shadow report` only inspect.
+- `61c68071` added proxy-liveness assertions; `73bc923e` made the watchdog use `/healthz` on a fresh connection
+  and classify late listeners. A slow `/v1/models` no longer restarts a healthy proxy.
+- `ef0462ae` added the cutover and rollback runbook. At `1788a845` the build did not support migration or normal
+  gateway maintenance with a symlinked `~/.claude`; the runbook then said to leave Node running on that layout.
+- `93ed2b1c` added picker and provider assertions against the in-use Node plugin on `dev` (`e18fc7fbd`);
+  `9bea27dc` added assertions that a symlinked discovery cache grants no ownership. `00d19f4d` updated provider
+  labels, Flash Cyber rows, status guidance and discovery-cache ownership. `cb346bc6` corrected stale
+  expectations; `1788a845` corrected the direct discovery writer.
+
+The landing records include four venue tiers at the landing tips, expected failures matched by name on the
+assertion-only trees, three green hosted runs per landing on `ubuntu-26.04` and `xcode-27`, and an independent
+by-name check. Those records used go1.27.4. After `1788a845`, the venue moved to go1.27.5; hosted run 48321358972
+still used go1.27.4 on both runners.
+
+**Landed on `main` after `1788a845`:**
+
+- `3551f468` pinned the Linux venue to go1.27.5; `42200f34` corrected the two CLI ownership-probe fixtures
+  (see the failure record below).
+- `a3501e50` added the linked-layout assertions and `0b50047d` isolated the fixtures from the directories they
+  watch. `7d892427` accepts one caller-owned symlink at `$HOME/.claude` to an existing caller-owned directory
+  for normal state. The home and any existing gateway directory must also be caller-owned; directory ancestors
+  on both routes must be owned by the caller or root, must not be writable by group or others, and cannot be
+  symlinks. The linked layout's home, target and gateway directory must also disallow group and other write.
+  ACLs are not inspected. The catalog store, discovery cache, status sampler's record store and orphan sweep's
+  birth store stay path-based. Setup, ensure and nested start refuse a symlink at `worker-births` on the linked
+  layout before reaching the orphan sweep. Detached start hands off paths and assumes stable ancestry; see §3.4
+  for the ownership boundary.
+- `ac43fc2a` gives the non-race process suite `-timeout=18m` per package because the largest package ran within
+  seconds of the ten-minute default on the hosted macOS runner. The venue still has a 600-second outer scope
+  limit for non-race process runs. `c4c9a778` names go1.27.5 in `go.mod` so the hosted jobs install the same
+  patch release as the venue.
+- `40e97700` adds `TestConfigLinkMigrationStart`, which checks an actual `migrate --start --sessions-closed`
+  on both layouts. See [the daily acceptance matrix](daily-use.md#covered) for the assertions and
+  [observation limits](daily-use.md#scope-and-observation-limits) for what remains unobserved.
+- `8f0ddf64` revised the runbook for a home whose `.claude` is a single symlink that meets the product's rule,
+  with a read-only guard and documented limits for that layout.
+
+All four venue tiers passed on go1.27.5 at `40e97700`. The assertion-only tree failed exactly the 45 expected
+leaves; the tree with the product change before the migrate command received its working directory failed the
+expected linked migration-start leaf and one additional readiness fixture assertion. Both direct controls passed.
+Three hosted runs were green on both `ubuntu-26.04` and `xcode-27`; the macOS job was checked by test name.
+An independent by-name check confirmed the four passing tip tiers, all six hosted jobs, and the designed red and
+control outcomes; it also recorded the extra readiness failure and the Linux listener failure in a lost stream.
+
+**Parked or not started:**
+
+- Live shadow serving and its eleven wiring changes are parked; this release refuses serving instead.
+- The Node → Go → Node venue cycle is parked because the pinned Node plugin signals numeric process groups on a
+  shared host. `2cee3b54` preserves the assertions and `e1de88c7` the tooling. On `unit/explore-migration-cycle`,
+  `4a87c5e7` ran the existing `TestMigrationRehearsal` once in a confined hosted job (run 48260609165, passed; the
+  pre-migration `doctor` exited 1 in all eight cases, as expected). That is not a venue cycle result.
+- The rehearsal gate remains unmet (phase table). Its evidence tooling stays on `unit/prot-seams-4`,
+  `unit/ev-verify-deadline-rows-2`, and `unit/wf-parser-rows-2` for one later carry-over if they can land.
+- The venue-slot work is held outside the daily-use scope; `refs/wip/venue-slots` preserves snapshot `ef1c868c`,
+  which is not on `main`.
+- Recovery fixture stabilization is parked.
+  Descriptor-bound destinations for the catalog and discovery stores on both layouts, and for the status sampler
+  and orphan-sweep stores, are recorded follow-ups, not started.
+
+**Failures retained in the record:**
+
+- Main push run 48272283974 at `73bc923e`: the retired-worker-exits-early case in
+  `TestRecoveryLeavesReplacementRunning` failed on Ubuntu. Its fixture proceeded on TCP accept before the
+  supervisor retired the generation; this was not a product finding.
+- At `00d19f4d`, the post-approval picker checks recorded eight deterministic failures. `cb346bc6` corrected
+  stale expectations and `1788a845` fixed the direct discovery writer. The failed venue tiers and hosted run
+  48277670842 remain on record.
+- `TestCLIContract/auto_repair_preserves_endpoints` and `TestCLIContract/ensure_quiet_outcomes` failed together
+  with ‘the ownership probe exhausted its 500ms budget’ at `00d19f4d` and on the main tree tested with the go1.27.5
+  venue pin. They passed at `73bc923e`, at `1788a845` with go1.27.4, and in all recorded hosted runs. The saved
+  venue streams show process-race 39 pass, 6 fail; process 56 pass, 4 fail. Read-only diagnosis found no product
+  cause: the fixture shortened the ordinary 2000 ms listener ownership probe to 500 ms. Under the race detector on
+  a loaded host, it sometimes expired before the listener’s process was identified. In every examined race stream,
+  including passing streams, the repair script’s first quiet ensure expected to succeed printed a start refusal
+  that its assertions did not reject. The test-only change `42200f34` uses the ordinary allowance in the healthy
+  sections and rejects start refusals on quiet ensures that must succeed. At `42200f34` all four venue tiers passed
+  on go1.27.5, including both named leaves in process and process-race.
+- Hosted run 48321358972 on `unit/probe-budget-rows` failed on macOS: `internal/cli/serveshim` hit the ten-minute
+  package timeout at 600.084 s. On macOS, 148 expected process tests had no terminal result; 15 of them had
+  reported a start. No named test reported a failure.
+- The commit gate refused the first linked implementation for a direct working-directory read. Source inspection of
+  that correction showed that a linked-home migration needing its first child would roll back instead of starting it.
+  `7d892427` carries both corrections; `40e97700` adds the assertion that observes an actual start.
+- At `c4c9a778`, the venue's process-race stream was lost when the remote host closed the SSH connection; it is
+  not a tier result. The truncated stream records a failure of `internal/procinfo` test
+  `TestLinuxListenerWithoutLsof/identifiable`, which is not built on Darwin; the diagnostic showed two test
+  binaries listening on the same port number at different loopback addresses. The leaf passed in both process
+  tiers at `40e97700` and in every hosted Linux job checked for this stack; the Linux-only failure is out of scope
+  and was not pursued.
+- On the tree with the product change before the migrate command received its working directory,
+  `TestGateFastPathFallbacks/fallback_on_unhealthy_/healthz_ok=false_invokes_recovery_and_returns_event_exit_code`
+  failed once alongside the expected linked migration-start failure. The fixture's request log was missing,
+  the recovery behavior matched, and the cause was not proven. The leaf passed in both process tiers at
+  `40e97700` and in all six hosted jobs.
+- Three successive revisions of the linked-layout procedure were not approved; the remaining findings concerned
+  recovery helpers added by those revisions and a missing preflight check that the launcher could open the linked
+  layout's logs directory. The owner chose to remove those helpers and stop offline instead.
+  The bounded revision, `8f0ddf64`, was approved with the operator-safety statement at line 5.
 
 ---
 
@@ -974,7 +1094,7 @@ source as `hack/pinned-source` materializes it (`.cache/model-gateway-js/plugins
 | 3 | Supervisor and process layer | AC-5 (supervisor paths), AC-6 (start/stop/recover), AC-14, macOS Node baseline (T3.9), security review 1 (AC-13) | ✅ done: landed on `main` at `429148a` on 2026-12-02. Hosted runs 46741163451 (push), 46743618362 (`workflow_dispatch` with `conformance_phase=phase-3`, including `publish-conformance-export`) and 46746249222 (`workflow_dispatch`) are green on `ubuntu-26.04` and `xcode-27` at that commit, each on its first attempt, and so is the push run 46748994370 on `main`. The execution log of the gate records that `hack/parity-check results phase-3` passed for the export of the second run and that the four Go test tiers ran in the Linux venue with no failure and no data race; in the process race tier 12 leaf tests of `cli/serveshim` were stopped by the venue's 600 s limit and have hosted evidence only. The macOS Node baseline was measured by the `node-baseline-darwin` job of hosted run 46725915367 and is published in `docs/port/baseline-node.md`. The security reviews on record for the phase 3 candidate and for its two later deltas report no finding of high or critical severity |
 | 4 | CLI and settings | AC-6 (ensure/setup), AC-9, AC-12, AC-11 for the CLI set | ✅ done: landed on `main` at `9bc6f7e` on 2026-12-02. Hosted runs 46880657814 (push), 46883117145 (`workflow_dispatch` with `conformance_phase=phase-4`, including `publish-conformance-export`) and 46885743989 (`workflow_dispatch`) are green on both runners at that commit, each on its first attempt, and so is the push run 46888358458 on `main`. The execution log of the gate records 250 of 250 conformance cases and a passing `hack/parity-check results phase-4`. Linux venue, from the same log: the paired benchmark of AC-9 passed on `f0bf230` (Go at or below Node on readiness, time to first byte and idle resident memory), and the process, race and process-race tiers ran on `f0bf230` and the plain tier on `9bc6f7e`; the three commits between them change test files only |
 | 5 | Packaging, migration, shadow mode | AC-7, AC-15a, AC-16, security review 2 (AC-13) | ✅ done: landed on `main` at `6c9ce66` on 2026-12-03, together with the port of three later upstream commits that `docs/port/upstream-sync.md` records. Hosted runs 46908735986 (push), 46912228883 (`workflow_dispatch` with `conformance_phase=phase-5`, including `publish-conformance-export`) and 46916151695 (`workflow_dispatch`) are green on both runners at that commit, each on its first attempt, and so is the push run 46920262435 on `main`. The execution log of the gate records 251 of 251 conformance cases and a passing `hack/parity-check results phase-5`; in the Linux venue the four Go test tiers and the binary conformance run passed on `6c9ce66`. Security review 2 reported no finding of high or critical severity on the candidate before the upstream port. An independent review of the upstream port, made after the landing, compared the ported behaviour with the three upstream patches by reading both (it ran no test) and found no difference in it; it asked for changes to tests, operator texts, discovery metadata and one comment (two findings of medium severity, four of low). That follow-up is open. The historical landing did not establish a wired shadow serving path; see §3.7. |
-| 6 | Rehearsal, shadow soak and cutover | AC-10, AC-15b; phase 6 after the rehearsal is run by the user | 🔶 the rehearsal ran and passed, but its gate is not met; the rest of the phase is the user's and is not started. The rehearsal (T6.0) landed on `main` at `2521d30` on 2026-12-03. Hosted `migration-rehearsal.yaml` run 47106523038 (attempt 1) passed on `2521d30` itself: `TestMigrationRehearsal` and `TestMigrationKillRecovery` passed with no failure and no skip, and `hack/migration-evidence verify` promoted the evidence to `verified` (230 case rows, 1221 file rows, 144 hook rows); run 46982794935 had passed before the landing on a commit with the same tree. The push run 47042674989 of `2521d30` is green on its second attempt: on the first, `checks (ubuntu-26.04)` failed in one process test of `internal/launch` whose fixture could not start its stand-in executable (`text file busy`), and only the failed job was rerun. Independent reviews made after the landing found that this is not yet the evidence the gate asks for: the kill-recovery test does not kill before and after each journaled effect; the status `verified` is bound neither to independently observed behaviour nor to the kill-recovery suite; `migrate` has two open findings of high severity in how it resumes an interrupted start; and the security review of the rehearsal tooling has one open finding of high severity. Both rehearsal runs show that every leaf of the two tests ran and passed with the assertions those tests make, and no more. The rework is in progress. Live shadow serving and AC-10 are parked, not prerequisites for daily-use account checks. |
+| 6 | Rehearsal, shadow soak and cutover | AC-10, AC-15b; phase 6 after the rehearsal is run by the user | 🔶 the rehearsal ran and passed, but its gate remains unmet and is parked. The cutover runbook is on `main`; the operator has not switched. The rehearsal (T6.0) landed on `main` at `2521d30` on 2026-12-03. Hosted `migration-rehearsal.yaml` run 47106523038 (attempt 1) passed on `2521d30` itself: `TestMigrationRehearsal` and `TestMigrationKillRecovery` passed with no failure and no skip, and `hack/migration-evidence verify` promoted the evidence to `verified` (230 case rows, 1221 file rows, 144 hook rows); run 46982794935 had passed before the landing on a commit with the same tree. The push run 47042674989 of `2521d30` is green on its second attempt: on the first, `checks (ubuntu-26.04)` failed in one process test of `internal/launch` whose fixture could not start its stand-in executable (`text file busy`), and only the failed job was rerun. Independent reviews made after the landing found that this is not yet the evidence the gate asks for: the kill-recovery test does not kill before and after each journaled effect; the status `verified` is bound neither to independently observed behaviour nor to the kill-recovery suite; `migrate` has two open findings of high severity in how it resumes an interrupted start; and the security review of the rehearsal tooling has one open finding of high severity. Both rehearsal runs show that every leaf of the two tests ran and passed with the assertions those tests make, and no more. The rehearsal findings remain open. Live shadow serving and AC-10 are parked, not prerequisites for daily-use account checks. |
 
 Phase verification runs the cases marked `gate=phase` at that phase's exit gate, alongside the acceptance criteria above.
 Use the reviewed inventory after the remote-control reclassification: replace wholly removed cases with the approved
@@ -985,9 +1105,9 @@ requires the companion command-removal commit and a passing `internal/cli.TestRe
 The inventory assigns 151 cases to phase exits: 1, 2, 130, 3, 15 and 0 for phases 0 through 5, respectively. Phases 2–4
 have numbered gate tasks; phases 0, 1 and 5 use the exit gate in the table directly.
 
-Current stop point: phases 0 to 5 and the rehearsal (T6.0) are on `main`; the rehearsal's gate is open until the findings in
-the phase table are closed. The lead reports this table at every gate and starts the next phase when its predecessor
-lands, through T6.0. Execution of a live shadow soak is parked; cutover and removal of the old plugin remain separate operator decisions.
+Current stop point: before operator cutover. The [runbook](cutover-runbook.md) covers the linked layout as of
+`8f0ddf64`. The owner's authorization and the runbook's preconditions are still required before switching.
+Removing the old plugin is a separate decision.
 
 ### Phase 0: foundations
 
@@ -1164,8 +1284,8 @@ fixture's readiness ordering, not production retries.
 | Task | Work | Who | Needs |
 |---|---|---|---|
 | T6.0 | Rehearsal (Tier 2): in one isolated home with the pinned Node plugin installed, follow the runbook steps with fresh CLI processes and the hook commands of both plugins invoked as the host invokes them: rehearse hosts-block-only, legacy-URL-only, both and neither, including shadowed settings and a process definition. Check that diagnosis is read-only and each finding names its remedy. Apply the hosts-block remedy first and use the Node CLI for the legacy settings URL remedy (correct any process definition in the shell), then stop Node, migrate, roll back, start Node, migrate again | astra lane | phase 5 |
-| T6.1 | Parked: no live shadow soak in this release; preflight and report cannot satisfy AC-10. | the user | T6.0 |
-| T6.2 | Cutover in a maintenance window, from the runbook written at that time with complete commands: close all Claude Code sessions; check for the Node-managed hosts block and effective or shadowed legacy URL definitions; apply their separate remedies as in §3.6; disable the old plugin; stop the Node gateway with its own CLI; `claude-code-model-gateway migrate --start`; install and enable the new plugin; `doctor`; start Claude Code and fill in the AC-15b checklist. Rollback: `model-gateway migrate --rollback`, then the steps it prints | the user | separately authorized operator cutover; no live shadow soak |
+| T6.1 | Parked: `shadow preflight` and `shadow report` only inspect; this release refuses shadow serving and cannot satisfy AC-10. | the user | not a prerequisite for T6.2 |
+| T6.2 | Not started. Use the [cutover and rollback runbook](cutover-runbook.md) in a maintenance window and record the daily checks and AC-15b host checklist. If acceptance fails, keep consumers offline and follow the runbook’s return decision. Normal rollback requires an unambiguously committed forward migration; never invoke any migrate mode after a failed, interrupted or ambiguous attempt. | the user | eligible build and separate operator authorization; no live shadow soak |
 | T6.3 | Needs separate approval each: change `gateway-switch` to call the binary; uninstall the old plugin; remove the trampolines | the user decides | T6.2 |
 
 ---
