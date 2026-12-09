@@ -37,6 +37,7 @@ import (
 	climigrate "github.com/zchee/claude-code-model-gateway/internal/cli/migrate"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	doctordomain "github.com/zchee/claude-code-model-gateway/internal/doctor"
 	"github.com/zchee/claude-code-model-gateway/internal/install"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
@@ -590,7 +591,7 @@ func startMigratedGateway(ctx context.Context, p Process, opts engmigrate.Option
 		return errors.New("stable binary path is empty")
 	}
 	resolver := resolverForMigrateOptions(p.Lookup, opts)
-	gateway, err := launchGatewayWith(
+	gateway, err := launchGatewayWithCwd(
 		p.Lookup,
 		resolver,
 		argscan.Streams{Log: io.Discard, Output: io.Discard, Error: io.Discard},
@@ -599,6 +600,7 @@ func startMigratedGateway(ctx context.Context, p Process, opts engmigrate.Option
 		opts.Version,
 		nil,
 		true,
+		p.Cwd,
 	)
 	if err != nil {
 		return err
@@ -619,7 +621,7 @@ func startMigratedGateway(ctx context.Context, p Process, opts engmigrate.Option
 	return nil
 }
 
-func migrateAuthority(p Process, resolver paths.Resolver, stateDir string) (ownership.Authority, procinfo.Probe, error) {
+func migrateAuthority(p Process, resolver paths.Resolver, stateDir string, contexts ...context.Context) (ownership.Authority, procinfo.Probe, error) {
 	probe := procinfo.New(p.Lookup)
 	current, err := installationRoot(p.Lookup, resolver)
 	if err != nil {
@@ -632,8 +634,12 @@ func migrateAuthority(p Process, resolver paths.Resolver, stateDir string) (owne
 	if err != nil {
 		return ownership.Authority{}, procinfo.Probe{}, fmt.Errorf("could not resolve the plugin registries: %w", err)
 	}
+	records := ownership.Store{Root: stateDir}
+	if len(contexts) != 0 {
+		records = records.WithConfigAnchor(configanchor.From(contexts[0], stateDir))
+	}
 	return ownership.Authority{
-		Records:   ownership.Store{Root: stateDir},
+		Records:   records,
 		Processes: probe,
 		Probe:     &probe,
 		Legacy:    ownership.NodeGateway(current, install.RegistryDirectories(files)),
@@ -646,7 +652,7 @@ func observeMigratedGateway(ctx context.Context, p Process, opts engmigrate.Opti
 		return "", procinfo.Record{}, err
 	}
 	resolver := resolverForMigrateOptions(p.Lookup, opts)
-	auth, probe, err := migrateAuthority(p, resolver, opts.StateDir)
+	auth, probe, err := migrateAuthority(p, resolver, opts.StateDir, ctx)
 	if err != nil {
 		return "", procinfo.Record{}, err
 	}
@@ -712,7 +718,7 @@ func observeMigratedGateway(ctx context.Context, p Process, opts engmigrate.Opti
 
 func stopMigratedGateway(ctx context.Context, p Process, opts engmigrate.Options, expected procinfo.Record) error {
 	resolver := resolverForMigrateOptions(p.Lookup, opts)
-	auth, _, err := migrateAuthority(p, resolver, opts.StateDir)
+	auth, _, err := migrateAuthority(p, resolver, opts.StateDir, ctx)
 	if err != nil {
 		return err
 	}

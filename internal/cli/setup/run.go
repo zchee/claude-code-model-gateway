@@ -33,6 +33,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
@@ -84,7 +85,15 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 		return 1
 	}
 
-	eligible, err := selfinstall.Eligible(call.Paths)
+	anchor, err := configanchor.Observe(cfg.home)
+	if err != nil {
+		gatewayHome, _ := call.Paths.GatewayHome()
+		writePrefixedText(errOut, formatInstallError(&fs.PathError{Op: "verify", Path: gatewayHome, Err: err}))
+		return 1
+	}
+	defer func() { _ = anchor.Close() }()
+	ctx = configanchor.With(ctx, anchor)
+	eligible, err := selfinstall.EligibleIn(ctx, call.Paths)
 	if err != nil {
 		writePrefixedText(errOut, formatInstallError(err))
 		return 1
@@ -92,6 +101,12 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 	if !eligible {
 		writePrefixedError(errOut, errors.New("model-gateway: legacy installation detected; run migrate"))
 		return 1
+	}
+	if cfg.stateDir == anchor.GatewayPath() && anchor.Gateway() == nil {
+		if err := selfinstall.InitializeHome(ctx, anchor); err != nil {
+			writePrefixedError(errOut, err)
+			return 1
+		}
 	}
 
 	lock := lifecycle.Lock{StateDir: cfg.stateDir, PID: os.Getpid()}
@@ -120,8 +135,13 @@ func runLocked(
 		return err
 	}
 
+	gatewayHome, err := call.Paths.GatewayHome()
+	if err != nil {
+		return err
+	}
+	anchor := configanchor.From(ctx, gatewayHome)
 	beforeInputs, _ := pins.ReadInputs(cfg.stateDir)
-	store := newWiringStore(call, cfg.project, beforeInputs)
+	store := newWiringStore(call, cfg.project, beforeInputs).WithConfigAnchor(anchor)
 	shadowedLegacy, err := hasShadowedLegacyUser(store)
 	if err != nil {
 		return err
@@ -149,15 +169,27 @@ func runLocked(
 	if err != nil {
 		return err
 	}
+	if swap.close != nil {
+		defer swap.close()
+	}
+	sweep := func() error {
+		if swap.sweep != nil {
+			return swap.sweep()
+		}
+		sweepOldProxyBackups(filepath.Join(cfg.stateDir, "bin"), swap.backupPath)
+		return nil
+	}
 
 	if preserveWiring && stopped {
-		sweepOldProxyBackups(filepath.Join(cfg.stateDir, "bin"), swap.backupPath)
+		if err := sweep(); err != nil {
+			return err
+		}
 		_, _ = fmt.Fprintln(logOut, "Model Gateway updated; intentional stop preserved. Run start to resume.")
 		return nil
 	}
 
 	authority := ownership.Authority{
-		Records: ownership.Store{Root: cfg.stateDir},
+		Records: (ownership.Store{Root: cfg.stateDir}).WithConfigAnchor(configanchor.From(ctx, cfg.stateDir)),
 		Probe:   new(procinfo.New(call.Lookup)),
 		Legacy:  cfg.legacyPred,
 	}
@@ -181,7 +213,9 @@ func runLocked(
 		}
 	}
 
-	sweepOldProxyBackups(filepath.Join(cfg.stateDir, "bin"), swap.backupPath)
+	if err := sweep(); err != nil {
+		return err
+	}
 	if swap.stagedRaw != "" {
 		_, _ = fmt.Fprintf(logOut, "model-gateway: installed: %s\n", swap.stagedRaw)
 	}
@@ -195,9 +229,20 @@ func runLocked(
 		ResumeIntent:    !preserveWiring,
 		PreserveRunning: preserveRunning,
 	}
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+	}
+	if err := configanchor.From(ctx, cfg.stateDir).CheckWorkerBirths(); err != nil {
+		return err
+	}
 	outcome, startErr := lc.Start(ctx, call, req, func(msg string) {
 		writePrefixedText(errOut, msg)
 	})
+	if anchor != nil {
+		startErr = errors.Join(startErr, anchor.Check())
+	}
 	if startErr != nil {
 		return startErr
 	}
@@ -211,10 +256,14 @@ func runLocked(
 	}
 
 	upStore := upstreamstate.Store{Dir: cfg.stateDir}
-	upStore.ClearBlocked()
-	upStore.ClearUnavailable()
+	if err := upStore.ClearAfterSetup(anchor); err != nil {
+		return err
+	}
 
 	snap, err := readSetupStatus(ctx, lc, call)
+	if anchor != nil {
+		err = errors.Join(err, anchor.Check())
+	}
 	if err != nil {
 		return err
 	}
@@ -225,6 +274,11 @@ func runLocked(
 
 	_, _ = fmt.Fprintln(logOut, "model-gateway: ChatGPT auth: valid")
 	store = refreshAndLogPins(ctx, call, cfg, store, beforeInputs, environ, logOut)
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+	}
 
 	if preserveWiring {
 		_, _ = fmt.Fprintf(logOut, "model-gateway: update leaves wiring as recorded and never wires the directory it runs from. To wire a project, run %q env --write-project inside it.\n", stableCmd)
@@ -233,9 +287,23 @@ func runLocked(
 	}
 
 	if snap.Shim.State == shimstate.RunningOurs {
+		if anchor != nil {
+			if err := anchor.Check(); err != nil {
+				return err
+			}
+		}
 		_, _ = catalog.Refresh(ctx, call)
+		if anchor != nil {
+			if err := anchor.Check(); err != nil {
+				return err
+			}
+		}
 	}
-	return printSetupStatus(lc, call, snap)
+	err = printSetupStatus(lc, call, snap)
+	if anchor != nil {
+		err = errors.Join(err, anchor.Check())
+	}
+	return err
 }
 
 func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
@@ -284,23 +352,23 @@ func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
 }
 
 func installAndPublish(ctx context.Context, call cmdctx.Call, home, version string, environ []string) error {
-	if call.Executable != nil {
-		execPath, err := call.Executable()
-		if err != nil {
-			return err
-		}
-		if execPath != "" {
-			if _, err := selfinstall.Install(ctx, selfinstall.Options{
-				Paths:      call.Paths,
-				Executable: execPath,
-				Version:    version,
-				Environ:    environ,
-			}); err != nil {
+	return selfinstall.WithEligibleHome(ctx, call.Paths, func(pubCtx context.Context) error {
+		if call.Executable != nil {
+			execPath, err := call.Executable()
+			if err != nil {
 				return err
 			}
+			if execPath != "" {
+				if _, err := selfinstall.Install(pubCtx, selfinstall.Options{
+					Paths:      call.Paths,
+					Executable: execPath,
+					Version:    version,
+					Environ:    environ,
+				}); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	return selfinstall.WithEligibleHome(ctx, call.Paths, func(pubCtx context.Context) error {
 		return selfinstall.PublishCommand(pubCtx, call.Paths, selfinstall.Publication{
 			Home:    home,
 			Version: version,
@@ -342,7 +410,7 @@ func refreshAndLogPins(
 		Timeout:    probeTimeout,
 		TTL:        pinTTL,
 	}, true)
-	_, _ = pins.RefreshCatalogPins(cfg.stateDir)
+	_, _ = pins.RefreshCatalogPinsIn(ctx, cfg.stateDir)
 
 	afterInputs, err := pins.ReadInputs(cfg.stateDir)
 	if err != nil {

@@ -123,6 +123,13 @@ type writer struct {
 	// settingsVeto, when set, ends the final check of a settings replacement; see
 	// [ReplaceSettingsInfoChecked].
 	settingsVeto func(parent fs.FileInfo, leaf string, current fs.FileInfo) error
+	guard        func() error
+}
+
+// Guarded checks an operation's retained bindings before staging, publication,
+// and optional cleanup. Failed publication cleans up only a verified owned sibling.
+func Guarded(check func() error) WriteOption {
+	return func(w *writer) { w.guard = check }
 }
 
 // noteStaged records path as a staged sibling of role that the replacement named, when the writer
@@ -148,6 +155,12 @@ const StagingDirName = ".model-gateway-staging"
 // here, and a missing or refused subdirectory fails the write. [CreateStagingDir] creates it.
 func PrivateStaging() WriteOption {
 	return func(w *writer) { w.privateStaging = true }
+}
+
+// PrivateStagingFrom stages in a borrowed, already verified staging directory.
+// The caller must hold it through the write and supply a binding guard.
+func PrivateStagingFrom(dir *Dir) WriteOption {
+	return func(w *writer) { w.stage = &dir.root }
 }
 
 func newWriter(opts ...WriteOption) writer {

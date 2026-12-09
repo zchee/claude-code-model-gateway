@@ -33,6 +33,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
+	engmigrate "github.com/zchee/claude-code-model-gateway/internal/migrate"
 	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
 )
 
@@ -51,17 +53,20 @@ type migrateInstallBackup struct {
 }
 
 func readBoundedRegularNoFollow(path string, limit int64) ([]byte, error) {
+	return readBoundedRegularAt(nil, path, limit)
+}
+
+func readBoundedRegularAt(parent *os.File, path string, limit int64) ([]byte, error) {
 	if path == "" || !filepath.IsAbs(path) {
 		return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrInvalid}
 	}
-	var fd int
-	var err error
-	for {
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
+	at, name := unix.AT_FDCWD, path
+	if parent != nil {
+		at, name = int(parent.Fd()), filepath.Base(path)
 	}
+	fd, err := retryInstallEINTR(func() (int, error) {
+		return unix.Openat(at, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	})
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -101,32 +106,47 @@ func installBinary(ctx context.Context, sourceBinary, stableBinary, journalDir s
 		}
 	}
 
-	backupRaw, err := readBoundedRegularNoFollow(filepath.Join(journalDir, "install-backup.json"), maxMigrateFileBytes)
+	after, binFile, journal, err := engmigrate.HeldInstallParents(ctx, sourceBinary, stableBinary, journalDir)
+	if err != nil {
+		return err
+	}
+	backupPath := filepath.Join(journalDir, "install-backup.json")
+	backupRaw, err := readBoundedRegularAt(journal, backupPath, maxMigrateFileBytes)
 	if err != nil {
 		return fmt.Errorf("read install-backup.json: %w", err)
 	}
 
 	binDir := filepath.Dir(stableBinary)
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
+	if binFile == nil {
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			return err
+		}
+		binFile, err = openOwnedDir(binDir)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = binFile.Close() }()
+	}
+	if err := engmigrate.CheckScope(ctx); err != nil {
 		return err
 	}
-	binFile, err := openOwnedDir(binDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = binFile.Close() }()
-
 	lock, err := acquireBinInstallLock(ctx, binFile)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = lock.Close() }()
+	defer func() {
+		_, _ = retryInstallEINTR(func() (int, error) { return 0, unix.Flock(int(lock.Fd()), unix.LOCK_UN) })
+		_ = lock.Close()
+	}()
 
+	if err := engmigrate.CheckScope(ctx); err != nil {
+		return err
+	}
 	if err := ensureInstallBackup(stableBinary, int(binFile.Fd()), backupRaw); err != nil {
 		return err
 	}
 
-	srcFD, srcSize, err := openSourceForInstall(sourceBinary)
+	srcFD, srcSize, err := openSourceForInstall(sourceBinary, after)
 	if err != nil {
 		return err
 	}
@@ -142,34 +162,63 @@ func installBinary(ctx context.Context, sourceBinary, stableBinary, journalDir s
 		return &os.PathError{Op: "create", Path: stagePath, Err: err}
 	}
 	stageFile := os.NewFile(uintptr(stageFD), stagePath)
+	var staged unix.Stat_t
+	if err := unix.Fstat(stageFD, &staged); err != nil {
+		return errors.Join(err, stageFile.Close())
+	}
+	var pin *os.File
 	published := false
 	defer func() {
-		if !published {
-			_ = os.Remove(stagePath)
+		if !published && migrationStageMatches(binFile, stageName, &staged) {
+			_, _ = retryInstallEINTR(func() (int, error) { return 0, unix.Unlinkat(int(binFile.Fd()), stageName, 0) })
 		}
+		if pin != nil {
+			_ = pin.Close()
+		}
+		_ = stageFile.Close()
 	}()
 
 	if err := copyInstallExact(ctx, stageFile, srcFile, srcSize); err != nil {
-		return errors.Join(err, stageFile.Close())
+		return err
 	}
 	if err := stageFile.Chmod(0o755); err != nil {
-		return errors.Join(err, stageFile.Close())
+		return err
 	}
 	if err := stageFile.Sync(); err != nil {
-		return errors.Join(err, stageFile.Close())
+		return err
+	}
+	pinFD, _, err := openSourceForInstall(stagePath, binFile)
+	if err != nil {
+		return err
+	}
+	pin = os.NewFile(uintptr(pinFD), stagePath)
+	var pinSt unix.Stat_t
+	if err := unix.Fstat(pinFD, &pinSt); err != nil || pinSt.Dev != staged.Dev || pinSt.Ino != staged.Ino {
+		return errors.Join(configanchor.ErrChanged, err)
 	}
 	if err := stageFile.Close(); err != nil {
 		return err
 	}
 
+	if err := engmigrate.CheckScope(ctx); err != nil {
+		return err
+	}
 	if selfinstall.CheckRelease(ver) == nil {
-		if err := verifyInstalledRelease(ctx, stagePath, binDir, environ, ver); err != nil {
+		if anchor := configanchor.From(ctx, filepath.Dir(binDir)); anchor != nil {
+			physicalBin := filepath.Join(anchor.PhysicalGateway(), filepath.Base(binDir))
+			if err := verifyInstalledRelease(ctx, filepath.Join(physicalBin, stageName), physicalBin, environ, ver); err != nil {
+				return errors.Join(engmigrate.CheckScope(ctx), err)
+			}
+		} else if err := verifyInstalledRelease(ctx, stagePath, binDir, environ, ver); err != nil {
 			return err
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(ctx.Err(), engmigrate.CheckScope(ctx)); err != nil {
 		return err
+	}
+	if !migrationStageMatches(binFile, stageName, &staged) {
+		return &fs.PathError{Op: "verify", Path: stagePath, Err: configanchor.ErrChanged}
 	}
 	if _, err := retryInstallEINTR(func() (int, error) {
 		return 0, unix.Renameat(int(binFile.Fd()), stageName, int(binFile.Fd()), filepath.Base(stableBinary))
@@ -178,6 +227,14 @@ func installBinary(ctx context.Context, sourceBinary, stableBinary, journalDir s
 	}
 	published = true
 	return fsyncDirFD(int(binFile.Fd()))
+}
+
+func migrationStageMatches(parent *os.File, name string, expected *unix.Stat_t) bool {
+	var named unix.Stat_t
+	_, err := retryInstallEINTR(func() (int, error) {
+		return 0, unix.Fstatat(int(parent.Fd()), name, &named, unix.AT_SYMLINK_NOFOLLOW)
+	})
+	return err == nil && named.Dev == expected.Dev && named.Ino == expected.Ino && named.Mode&unix.S_IFMT == unix.S_IFREG
 }
 
 func openOwnedDir(dir string) (*os.File, error) {
@@ -266,10 +323,19 @@ func ensureInstallBackup(stableBinary string, binFD int, backupRaw []byte) error
 	if err := json.Unmarshal(trimmed, &rec); err != nil {
 		return fmt.Errorf("decode install-backup.json: %w", err)
 	}
-	var dstSt unix.Stat_t
-	if err := unix.Lstat(stableBinary, &dstSt); err == nil && uint64(dstSt.Dev) == rec.Dev && dstSt.Ino == rec.Ino {
-		if _, err := os.Lstat(rec.Path); errors.Is(err, fs.ErrNotExist) {
-			if err := os.Link(stableBinary, rec.Path); err != nil {
+	base, backup := filepath.Base(stableBinary), filepath.Base(rec.Path)
+	counter, ok := strings.CutPrefix(backup, base+".old-prior-")
+	if filepath.Dir(rec.Path) != filepath.Dir(stableBinary) || !ok || counter == "" || strings.Trim(counter, "0123456789") != "" {
+		return errors.New("journal is inconsistent")
+	}
+	stat := func(name string, st *unix.Stat_t) error {
+		_, err := retryInstallEINTR(func() (int, error) { return 0, unix.Fstatat(binFD, name, st, unix.AT_SYMLINK_NOFOLLOW) })
+		return err
+	}
+	var dstSt, bkSt unix.Stat_t
+	if err := stat(base, &dstSt); err == nil && dstSt.Mode&unix.S_IFMT == unix.S_IFREG && uint64(dstSt.Dev) == rec.Dev && dstSt.Ino == rec.Ino {
+		if err := stat(backup, &bkSt); errors.Is(err, fs.ErrNotExist) {
+			if _, err := retryInstallEINTR(func() (int, error) { return 0, unix.Linkat(binFD, base, binFD, backup, 0) }); err != nil {
 				return fmt.Errorf("create backup hard link: %w", err)
 			}
 			if syncErr := fsyncDirFD(binFD); syncErr != nil {
@@ -277,19 +343,22 @@ func ensureInstallBackup(stableBinary string, binFD int, backupRaw []byte) error
 			}
 		}
 	}
-	var bkSt unix.Stat_t
-	if err := unix.Lstat(rec.Path, &bkSt); err != nil {
+	if err := stat(backup, &bkSt); err != nil {
 		return fmt.Errorf("missing required backup %s: %w", rec.Path, err)
 	}
-	if uint64(bkSt.Dev) != rec.Dev || bkSt.Ino != rec.Ino {
+	if bkSt.Mode&unix.S_IFMT != unix.S_IFREG || uint64(bkSt.Dev) != rec.Dev || bkSt.Ino != rec.Ino {
 		return errors.New("journal is inconsistent")
 	}
 	return nil
 }
 
-func openSourceForInstall(path string) (int, int64, error) {
+func openSourceForInstall(path string, parents ...*os.File) (int, int64, error) {
+	at, name := unix.AT_FDCWD, path
+	if len(parents) != 0 && parents[0] != nil {
+		at, name = int(parents[0].Fd()), filepath.Base(path)
+	}
 	fd, err := retryInstallEINTR(func() (int, error) {
-		return unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		return unix.Openat(at, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	})
 	if err != nil {
 		return 0, 0, &os.PathError{Op: "open", Path: path, Err: err}

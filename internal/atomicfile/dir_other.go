@@ -22,6 +22,9 @@ import (
 	"os"
 )
 
+// DupDir returns errors.ErrUnsupported on non-Unix platforms.
+func DupDir(*os.File) (*Dir, error) { return nil, errors.ErrUnsupported }
+
 // OpenDir returns errors.ErrUnsupported on non-Unix platforms.
 func OpenDir(path string) (*Dir, error) { return nil, errors.ErrUnsupported }
 
@@ -30,6 +33,12 @@ func OpenDirCreate(path string, perm fs.FileMode) (*Dir, error) { return nil, er
 
 // CreateStagingDir returns errors.ErrUnsupported on non-Unix platforms.
 func CreateStagingDir(path string, perm fs.FileMode) error { return errors.ErrUnsupported }
+
+// OpenPreparedStaging returns errors.ErrUnsupported on non-Unix platforms.
+func (*Dir) OpenPreparedStaging() (*Dir, error) { return nil, errors.ErrUnsupported }
+
+// PrepareStaging returns errors.ErrUnsupported on non-Unix platforms.
+func (d *Dir) PrepareStaging() error { return errors.ErrUnsupported }
 
 // OpenDirCreateStaging returns errors.ErrUnsupported on non-Unix platforms.
 func OpenDirCreateStaging(path string, perm fs.FileMode) (*Dir, error) {
@@ -47,6 +56,11 @@ func (d *Dir) ReadFile(name string) ([]byte, error) { return nil, fs.ErrClosed }
 // WriteFile returns fs.ErrClosed because no Dir can be opened on this platform.
 func (d *Dir) WriteFile(name string, data []byte, mode fs.FileMode, opts ...WriteOption) error {
 	return fs.ErrClosed
+}
+
+// RewriteFileChecked returns fs.ErrClosed on non-Unix platforms.
+func (d *Dir) RewriteFileChecked(name string, data []byte, _ func() error) error {
+	return d.RewriteFile(name, data)
 }
 
 // RewriteFile returns fs.ErrClosed because no Dir can be opened on this platform.
@@ -71,6 +85,11 @@ func (d *Dir) Stat() (fs.FileInfo, error) { return nil, fs.ErrClosed }
 
 // OpenChildDir returns fs.ErrClosed because no Dir can be opened on this platform.
 func (d *Dir) OpenChildDir(name string, create bool, perm fs.FileMode) (*Dir, error) {
+	return nil, fs.ErrClosed
+}
+
+// OpenChildDirNoFollow returns fs.ErrClosed because no Dir can be opened on this platform.
+func (d *Dir) OpenChildDirNoFollow(string, bool, fs.FileMode) (*Dir, error) {
 	return nil, fs.ErrClosed
 }
 

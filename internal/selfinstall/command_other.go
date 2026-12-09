@@ -19,6 +19,8 @@ package selfinstall
 import (
 	"errors"
 	"io/fs"
+
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 type homeLock struct{}
@@ -29,7 +31,7 @@ func readBoundedRegular(string, int64) ([]byte, bool, error) {
 }
 
 // acquireHomeLock returns errors.ErrUnsupported on non-Unix platforms.
-func acquireHomeLock(home, _ string) (*homeLock, error) {
+func acquireHomeLock(home, _ string, _ ...*configanchor.Anchor) (*homeLock, error) {
 	return nil, &prefixedPathError{
 		prefix: diagLockPrefix,
 		err:    &fs.PathError{Op: "lock", Path: home, Err: errors.ErrUnsupported},

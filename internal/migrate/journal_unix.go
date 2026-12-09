@@ -27,6 +27,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 // Layout of a published journal under the state directory.
@@ -69,6 +71,26 @@ func openMigrationRoot(stateDir string) (root *migrationRoot, found bool, err er
 		return nil, false, err
 	}
 	defer func() { _ = unix.Close(state) }()
+	return openMigrationRootAt(state, stateDir)
+}
+
+func openAnchoredMigrationRoot(anchor *configanchor.Anchor) (*migrationRoot, bool, error) {
+	if err := anchor.Check(); err != nil {
+		return nil, false, err
+	}
+	state := anchor.Gateway()
+	if state == nil {
+		return nil, false, nil
+	}
+	fd := int(state.Fd())
+	defer runtime.KeepAlive(state)
+	if err := checkOwned(fd, anchor.GatewayPath(), unix.S_IFDIR, 0, 0); err != nil {
+		return nil, false, err
+	}
+	return openMigrationRootAt(fd, anchor.GatewayPath())
+}
+
+func openMigrationRootAt(state int, stateDir string) (*migrationRoot, bool, error) {
 	path := filepath.Join(stateDir, migrationDirName)
 	fd, err := openAt(state, migrationDirName, readFlags|unix.O_DIRECTORY)
 	if errors.Is(err, unix.ENOENT) {

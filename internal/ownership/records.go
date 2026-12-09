@@ -24,6 +24,7 @@ import (
 	"strconv"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
 
@@ -73,7 +74,14 @@ type Store struct {
 	// is nil otherwise, and then nothing differs. At a lookup or a write it is called before the step; an error it
 	// returns is that step's error, and the step does not happen. At a release it is called after the release; an
 	// error it returns is joined to the operation's error as an error of that release.
-	fault func(step storeStep, name string) error
+	fault  func(step storeStep, name string) error
+	anchor *configanchor.Anchor
+}
+
+// WithConfigAnchor scopes migration's record exclusion to the held state directory.
+func (s Store) WithConfigAnchor(anchor *configanchor.Anchor) Store {
+	s.anchor = anchor
+	return s
 }
 
 // MutationAdmission authorizes one imminent filesystem mutation on its action context and returns its release.
@@ -376,6 +384,11 @@ func (s Store) remove(ctx context.Context, dir *atomicfile.Dir, name string) err
 // admit authorizes one imminent mutation on ctx through AdmitMutation and returns its release; without AdmitMutation
 // every mutation is authorized and the release does nothing.
 func (s Store) admit(ctx context.Context) (func(), error) {
+	if s.anchor != nil {
+		if err := s.anchor.Check(); err != nil {
+			return nil, err
+		}
+	}
 	if s.AdmitMutation == nil {
 		return func() {}, nil
 	}
@@ -419,12 +432,30 @@ func (s Store) locked(ctx context.Context, wait bool, op func(dir *atomicfile.Di
 	if ctx.Err() != nil {
 		return lockWaitEnded(ctx)
 	}
-	dir, err := atomicfile.OpenDir(s.Root)
+	var dir *atomicfile.Dir
+	if s.anchor == nil {
+		dir, err = atomicfile.OpenDir(s.Root)
+	} else {
+		if s.Root != s.anchor.GatewayPath() {
+			return procinfo.ErrStateRoot
+		}
+		if err := s.anchor.Check(); err != nil {
+			return err
+		}
+		if s.anchor.Gateway() == nil {
+			return fs.ErrNotExist
+		}
+		dir, err = atomicfile.DupDir(s.anchor.Gateway())
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
-	release, err := lockRecords(ctx, dir, s.Root, wait, s.AdmitMutation)
+	admit := s.AdmitMutation
+	if s.anchor != nil {
+		admit = s.admit
+	}
+	release, err := lockRecords(ctx, dir, s.Root, wait, admit)
 	if err != nil {
 		return err
 	}
@@ -435,5 +466,12 @@ func (s Store) locked(ctx context.Context, wait bool, op func(dir *atomicfile.Di
 		reported := s.step(storeRelease, recordLockName)
 		err = errors.Join(err, released, reported)
 	}()
+	if s.anchor != nil {
+		if err := s.anchor.Check(); err != nil {
+			return err
+		}
+		opErr := op(dir)
+		return errors.Join(opErr, s.anchor.Check())
+	}
 	return op(dir)
 }

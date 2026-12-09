@@ -31,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
 
@@ -45,35 +46,58 @@ func openAt(dir *os.File, name string, flags int, mode uint32) (*os.File, error)
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func readOwner(dir *os.File) *Owner {
+// openOwner pins a validated token so reap can verify the same entry after the process probe.
+func openOwner(dir *os.File) (owner *Owner, token *os.File) {
 	names, err := dir.Readdirnames(2)
 	if err != nil || len(names) != 1 {
-		return nil
+		return nil, nil
 	}
 	file, err := openAt(dir, names[0], unix.O_RDONLY|unix.O_NOCTTY, 0)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if token == nil {
+			_ = file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return nil
+		return nil, nil
 	}
 	data, err := io.ReadAll(file)
-	var owner Owner
-	if err != nil || !decodeRecord(data, &owner) || owner.Token != names[0] {
-		return nil
+	var record Owner
+	if err != nil || !decodeRecord(data, &record) || record.Token != names[0] {
+		return nil, nil
 	}
-	return &owner
+	return &record, file
 }
 
-func removeOwned(parent, dir *os.File, name, token string) {
-	if unix.Unlinkat(int(dir.Fd()), token, 0) == nil {
-		// Never remove a replacement owner's file, even if this release is delayed.
-		_ = unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR)
-		runtime.KeepAlive(parent)
+func removeOwned(parent, dir *os.File, name, token string, pins ...*os.File) {
+	if len(pins) != 0 && !sameLockEntry(dir, pins[0], token, unix.S_IFREG) {
+		return
 	}
+	if !sameLockDirectory(parent, dir, name) {
+		return
+	}
+	if unix.Unlinkat(int(dir.Fd()), token, 0) == nil && sameLockDirectory(parent, dir, name) {
+		_ = unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR)
+	}
+	runtime.KeepAlive(parent)
 	runtime.KeepAlive(dir)
+}
+
+func sameLockDirectory(parent, dir *os.File, name string) bool {
+	return sameLockEntry(parent, dir, name, unix.S_IFDIR)
+}
+
+func sameLockEntry(parent, leaf *os.File, name string, kind uint32) bool {
+	var held, named unix.Stat_t
+	if unix.Fstat(int(leaf.Fd()), &held) != nil || held.Nlink == 0 {
+		return false
+	}
+	return unix.Fstatat(int(parent.Fd()), name, &named, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		named.Dev == held.Dev && named.Ino == held.Ino && uint32(named.Mode)&unix.S_IFMT == kind
 }
 
 func (l Lock) reap(ctx context.Context, parent *os.File) {
@@ -82,8 +106,15 @@ func (l Lock) reap(ctx context.Context, parent *os.File) {
 		return
 	}
 	defer func() { _ = dir.Close() }()
-	if owner := readOwner(dir); Stale(ctx, owner, l.Host, l.Processes) {
-		removeOwned(parent, dir, lockName, owner.Token)
+	owner, token := openOwner(dir)
+	if token != nil {
+		defer func() { _ = token.Close() }()
+	}
+	if Stale(ctx, owner, l.Host, l.Processes) {
+		if anchor := configanchor.From(ctx, l.StateDir); anchor != nil && anchor.Check() != nil {
+			return
+		}
+		removeOwned(parent, dir, lockName, owner.Token, token)
 	}
 }
 
@@ -115,7 +146,20 @@ func (l Lock) Acquire(ctx context.Context) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	parent, err := atomicfile.OpenDirectoryFile(l.StateDir, 0o777)
+	anchor := configanchor.From(ctx, l.StateDir)
+	var parent *os.File
+	if anchor == nil {
+		parent, err = atomicfile.OpenDirectoryFile(l.StateDir, 0o777)
+	} else {
+		if err := anchor.Check(); err != nil {
+			return nil, err
+		}
+		gateway := anchor.Gateway()
+		if gateway == nil {
+			return nil, fs.ErrNotExist
+		}
+		parent, err = openAt(gateway, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -129,28 +173,41 @@ func (l Lock) Acquire(ctx context.Context) (release func(), err error) {
 	// leave this candidate name bound to our directory until installation.
 	candidate := lockName + ".candidate-" + uuid.NewV4().String()
 	fd := int(parent.Fd())
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return nil, err
+		}
+	}
 	if err := unix.Mkdirat(fd, candidate, 0o700); err != nil {
 		return nil, err
 	}
 	dir, err := openAt(parent, candidate, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
-		_ = unix.Unlinkat(fd, candidate, unix.AT_REMOVEDIR)
 		return nil, err
 	}
+	var tokenFile *os.File
 	defer func() {
 		if release == nil {
-			_ = unix.Unlinkat(int(dir.Fd()), token, 0)
-			_ = unix.Unlinkat(fd, candidate, unix.AT_REMOVEDIR)
+			if tokenFile != nil {
+				removeOwned(parent, dir, candidate, token, tokenFile)
+				_ = tokenFile.Close()
+			} else if sameLockDirectory(parent, dir, candidate) {
+				_ = unix.Unlinkat(fd, candidate, unix.AT_REMOVEDIR)
+			}
 			_ = dir.Close()
 		}
 	}()
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return nil, err
+		}
+	}
 	// This file is private until the directory rename publishes its complete contents.
-	file, err := openAt(dir, token, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
+	tokenFile, err = openAt(dir, token, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	_, err = file.Write(data)
-	if err = errors.Join(err, file.Close()); err != nil {
+	if _, err := tokenFile.Write(data); err != nil {
 		return nil, err
 	}
 	timeout := 15 * time.Second
@@ -163,11 +220,28 @@ func (l Lock) Acquire(ctx context.Context) (release func(), err error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		switch {
+		case !sameLockDirectory(parent, dir, candidate) || !sameLockEntry(dir, tokenFile, token, unix.S_IFREG):
+			return nil, configanchor.ErrChanged
+		case anchor != nil:
+			if err := anchor.Check(); err != nil {
+				return nil, err
+			}
+		}
 		// os.Rename and os.Root.Rename refuse even an empty directory on Unix.
 		err := unix.Renameat(fd, candidate, fd, lockName)
 		if err == nil {
+			if anchor != nil {
+				if err := anchor.Check(); err != nil {
+					removeOwned(parent, dir, lockName, token, tokenFile)
+					_ = tokenFile.Close()
+					tokenFile = nil
+					return nil, err
+				}
+			}
 			return sync.OnceFunc(func() {
-				removeOwned(parent, dir, lockName, token)
+				removeOwned(parent, dir, lockName, token, tokenFile)
+				_ = tokenFile.Close()
 				_ = dir.Close()
 				_ = parent.Close()
 			}), nil

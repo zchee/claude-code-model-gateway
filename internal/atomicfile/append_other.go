@@ -21,7 +21,11 @@ import (
 	"io/fs"
 )
 
-// AppendFile returns errors.ErrUnsupported on non-Unix platforms.
+// AppendFileChecked returns errors.ErrUnsupported on non-Unix platforms.
+func (d *Dir) AppendFileChecked(name string, data []byte, mode fs.FileMode, _ func() error) error {
+	return d.AppendFile(name, data, mode)
+}
+
 func AppendFile(path string, data []byte, mode fs.FileMode) error { return errors.ErrUnsupported }
 
 // AppendFile returns an error matching errors.ErrUnsupported and fs.ErrClosed

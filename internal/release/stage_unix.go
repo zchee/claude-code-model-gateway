@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,10 +47,11 @@ func idOf(st *unix.Stat_t) fileID {
 // each file's identity on its descriptor, and checks by lookup through this descriptor which inode a name holds
 // before it renames or removes that name.
 type stage struct {
-	path string
-	dir  *os.File
-	fd   int
-	id   fileID
+	path  string
+	dir   *os.File
+	fd    int
+	id    fileID
+	guard func() error
 }
 
 // tempFile is a file this call created in the stage. f is its writable descriptor until it is closed; name is
@@ -94,7 +96,40 @@ func openStage(path string) (*stage, error) {
 	return &stage{path: path, dir: os.NewFile(uintptr(fd), path), fd: fd, id: idOf(&st)}, nil
 }
 
+func openHeldStage(dir *os.File, guard func() error) (*stage, error) {
+	if err := guard(); err != nil {
+		return nil, err
+	}
+	var fd int
+	err := retryEINTR(func() (err error) {
+		fd, err = unix.FcntlInt(dir.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+		return err
+	})
+	runtime.KeepAlive(dir)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := retryEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil || st.Nlink == 0 ||
+		st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != uint32(unix.Geteuid()) || st.Mode&0o7777 != 0o700 { //nolint:gosec // A user ID is never negative.
+		_ = unix.Close(fd)
+		return nil, errInvalidStage
+	}
+	return &stage{path: dir.Name(), dir: os.NewFile(uintptr(fd), dir.Name()), fd: fd, id: idOf(&st), guard: guard}, nil
+}
+
 func (s *stage) close() { _ = s.dir.Close() }
+
+func (s *stage) checkBinding() error {
+	if s.guard != nil {
+		return s.guard()
+	}
+	var st unix.Stat_t
+	if err := retryEINTR(func() error { return unix.Lstat(s.path, &st) }); err != nil || idOf(&st) != s.id {
+		return errStageChanged
+	}
+	return nil
+}
 
 // lstat reads the binding of name in the stage without following a link.
 func (s *stage) lstat(name string, st *unix.Stat_t) error {
@@ -120,6 +155,11 @@ func (s *stage) checkAbsent() error {
 // file with one link that the effective user owns.
 func (s *stage) createTemp(prefix string) (*tempFile, error) {
 	for range 16 {
+		if s.guard != nil {
+			if err := s.guard(); err != nil {
+				return nil, err
+			}
+		}
 		name := prefix + hex.EncodeToString(randomBytes())
 		var fd int
 		err := retryEINTR(func() (err error) {
@@ -210,6 +250,11 @@ func (s *stage) discard(t *tempFile) error {
 // only when a lookup shows the candidate's inode, and removes nothing it cannot identify. An ended parent is a
 // failure at either point. All of this holds within the cooperative boundary described on stage.
 func (s *stage) publish(ctx context.Context, t *tempFile, syncFile func(*os.File) error) (string, error) {
+	if s.guard != nil {
+		if err := s.guard(); err != nil {
+			return "", err
+		}
+	}
 	if err := t.f.Chmod(0o755); err != nil {
 		return "", fmt.Errorf("set staged proxy mode: %w", err)
 	}
@@ -237,6 +282,11 @@ func (s *stage) publish(ctx context.Context, t *tempFile, syncFile func(*os.File
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if s.guard != nil {
+		if err := s.guard(); err != nil {
+			return "", err
+		}
+	}
 	if err := s.lstat(t.name, &st); err != nil || idOf(&st) != t.id {
 		return "", errStageChanged
 	}
@@ -256,6 +306,11 @@ func (s *stage) publish(ctx context.Context, t *tempFile, syncFile func(*os.File
 		_ = s.removeOwned(proxyName, t.id)
 		return "", cause
 	}
+	if s.guard != nil {
+		if err := s.guard(); err != nil {
+			return rollback(err)
+		}
+	}
 	if err := syncFile(s.dir); err != nil {
 		return rollback(fmt.Errorf("sync proxy staging directory: %w", err))
 	}
@@ -270,8 +325,8 @@ func (s *stage) publish(ctx context.Context, t *tempFile, syncFile func(*os.File
 		return rollback(errStageChanged)
 	}
 	// The returned path must still lead to the directory that received the executable.
-	if err := retryEINTR(func() error { return unix.Lstat(s.path, &st) }); err != nil || idOf(&st) != s.id {
-		return rollback(errStageChanged)
+	if err := s.checkBinding(); err != nil {
+		return rollback(err)
 	}
 	return filepath.Join(s.path, proxyName), nil
 }

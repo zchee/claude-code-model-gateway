@@ -16,7 +16,15 @@
 
 package migrate
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
+)
+
+func openAnchoredMigrationRoot(*configanchor.Anchor) (*migrationRoot, bool, error) {
+	return nil, false, errors.ErrUnsupported
+}
 
 // migrationRoot is not available here: the history cannot be read without
 // following symlinks, so it is never classified.

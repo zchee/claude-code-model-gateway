@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	rand "math/rand/v2"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 // fenceRetry is the pause between two attempts on a fence another holder has. The fence is held only around short
@@ -62,7 +64,8 @@ func (f *StartFence) Acquire(ctx context.Context) (release func() error, err err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fd, err := f.open()
+	anchor := configanchor.From(ctx, f.stateDir)
+	fd, err := f.open(anchor)
 	if err != nil {
 		return nil, err
 	}
@@ -117,12 +120,28 @@ func (f *StartFence) Acquire(ctx context.Context) (release func() error, err err
 // truncated, and anything but a regular file is refused, judged by fstat of the opened descriptor. An open answered
 // with ENOENT is repeated within fenceCreateRetries while the state root's directory is still linked; any other
 // error, or ENOENT once the repeats are used up, is returned as before.
-func (f *StartFence) open() (int, error) {
-	dir, err := atomicfile.OpenDirectoryFile(f.stateDir, 0o777)
-	if err != nil {
-		return -1, err
+func (f *StartFence) open(anchors ...*configanchor.Anchor) (int, error) {
+	var anchor *configanchor.Anchor
+	if len(anchors) != 0 {
+		anchor = anchors[0]
 	}
-	defer func() { _ = dir.Close() }()
+	var dir *os.File
+	var err error
+	if anchor == nil {
+		dir, err = atomicfile.OpenDirectoryFile(f.stateDir, 0o777)
+		if err != nil {
+			return -1, err
+		}
+		defer func() { _ = dir.Close() }()
+	} else {
+		if err := anchor.Check(); err != nil {
+			return -1, err
+		}
+		dir = anchor.Gateway()
+		if dir == nil {
+			return -1, fs.ErrNotExist
+		}
+	}
 	path := filepath.Join(f.stateDir, fenceName)
 	dirfd := int(dir.Fd())
 	openFence := func() (int, error) {

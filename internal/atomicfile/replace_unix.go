@@ -107,13 +107,23 @@ func (w writer) creationMode(root *directory, base string, mode fs.FileMode, sta
 	if mode.Perm()&^0o600 == 0 {
 		return stage.Mode().Perm() & mode.Perm(), nil
 	}
+	if w.guard != nil {
+		if err := w.guard(); err != nil {
+			return 0, err
+		}
+	}
 	probe, name, err := createSibling(root, base, mode.Perm())
 	w.noteStaged(root.path(name), StageModeProbe)
 	if err != nil {
 		return 0, err
 	}
 	info, statErr := probe.Stat()
-	cleanupErr := root.removeIfPresent(name)
+	var cleanupErr error
+	if w.guard == nil {
+		cleanupErr = root.removeIfPresent(name)
+	} else if named, err := root.lstatRetry(name); statErr == nil && err == nil && sameLeaf(named, info) {
+		cleanupErr = root.removeIfPresent(name)
+	}
 	if cleanupErr != nil {
 		cleanupErr = &StageCleanupError{Staged: root.path(name), Err: cleanupErr}
 	}
@@ -155,6 +165,11 @@ func verifyMetadata(f *os.File, path string, mode fs.FileMode, owner ownership) 
 }
 
 func (w writer) replace(root *directory, base string, data []byte, mode fs.FileMode, oldOwner *ownership, retainMode bool, check func(preparedFile) error) (err error) {
+	if w.guard != nil {
+		if err := w.guard(); err != nil {
+			return err
+		}
+	}
 	staging := root
 	var dest *directory
 	if w.stage != nil {
@@ -166,15 +181,25 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 		return err
 	}
 	stage := stagedFile{root: staging, name: name, target: base, dest: dest}
+	info, err := file.Stat()
+	if w.guard != nil {
+		defer func() { err = errors.Join(err, file.Close()) }()
+	}
+	owned := func() bool {
+		if info == nil {
+			return false
+		}
+		named, err := staging.lstatRetry(name)
+		return err == nil && named.Mode&unix.S_IFMT == unix.S_IFREG && sameLeaf(named, info)
+	}
 	published := false
 	defer func() {
-		if !published {
+		if !published && (w.guard == nil || owned()) {
 			if cleanupErr := w.remove(stage); cleanupErr != nil {
 				err = errors.Join(err, &StageCleanupError{Staged: stage.Name(), Err: cleanupErr})
 			}
 		}
 	}()
-	info, err := file.Stat()
 	if err == nil && oldOwner != nil {
 		err = preserveOwner(file, root.path(base), ownerOf(info), *oldOwner)
 	}
@@ -197,7 +222,10 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 	if err == nil && !w.skipSync {
 		err = file.Sync()
 	}
-	if err = errors.Join(err, file.Close()); err != nil {
+	if w.guard == nil {
+		err = errors.Join(err, file.Close())
+	}
+	if err != nil {
 		return err
 	}
 	delays := [...]time.Duration{20 * time.Millisecond, 60 * time.Millisecond, 140 * time.Millisecond, 300 * time.Millisecond}
@@ -207,10 +235,23 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 				return err
 			}
 		}
+		if w.guard != nil {
+			if err := w.guard(); err != nil {
+				return err
+			}
+			if !owned() {
+				return &os.PathError{Op: "verify staged file", Path: stage.Name(), Err: fs.ErrInvalid}
+			}
+		}
 		// A competing editor can still write between this final read and the rename.
 		err = w.commit(stage, root.path(base))
 		if err == nil {
 			published = true
+			if w.guard != nil {
+				if err := w.guard(); err != nil {
+					return err
+				}
+			}
 			// A private staging directory is swept instead of the destination's, so the sweep
 			// adds no event in the directory a reader watches.
 			sweep(staging, base, name, w.now())
@@ -329,8 +370,44 @@ func (w writer) replaceSettingsInfo(path string, edit func([]byte, fs.FileInfo) 
 	return w.replaceSettingsLoop(path, maxSettingsBytes, edit, afterStage)
 }
 
+// ReplaceSettingsAt runs a settings replacement through a held logical parent.
+// A supported final link is resolved from that parent and the target parent is
+// retained from the initial read through the replacement.
+func ReplaceSettingsAt(parent *Dir, path string, edit func([]byte, fs.FileInfo) ([]byte, error), guard func() error, veto func(fs.FileInfo, string, fs.FileInfo) error) error {
+	w := newWriter(Guarded(guard))
+	w.settingsVeto = veto
+	return w.replaceSettingsAnchored(path, maxSettingsBytes, edit, nil, parent, guard)
+}
+
 func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byte, fs.FileInfo) ([]byte, error), afterStage func(preparedFile, string)) error {
-	root, base, err := openSettingsParent(path, true)
+	return w.replaceSettingsAnchored(path, maxBytes, edit, afterStage, nil, nil)
+}
+
+func (w writer) replaceSettingsAnchored(path string, maxBytes int64, edit func([]byte, fs.FileInfo) ([]byte, error), afterStage func(preparedFile, string), scoped *Dir, guard func() error, bindings ...*settingsBinding) error {
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	open := openSettingsParent
+	if scoped != nil {
+		open = func(path string, create bool) (*directory, string, error) {
+			return openSettingsParentAt(path, create, scoped)
+		}
+	}
+	var root *directory
+	var base string
+	var err error
+	if len(bindings) != 0 {
+		b := bindings[0]
+		var dup *Dir
+		dup, err = DupDir(b.target.root.handle)
+		if err == nil {
+			root, base = &dup.root, b.base
+		}
+	} else {
+		root, base, err = open(path, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -342,6 +419,11 @@ func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byt
 	target := root.path(base)
 	conflict := &settingsConflict{path}
 	for range 3 {
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
 		before, err := readSettingsLimit(root, base, path, maxBytes, conflict, nil)
 		if errors.Is(err, conflict) {
 			continue
@@ -356,6 +438,11 @@ func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byt
 		if err != nil {
 			return err
 		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
 		check := func(f preparedFile) error {
 			var duringRead func()
 			if f != nil && afterStage != nil {
@@ -368,7 +455,7 @@ func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byt
 			if (before.info == nil) != (after.info == nil) || before.info != nil && (!os.SameFile(before.info, after.info) || before.info.Mode() != after.info.Mode() || ownerOf(before.info) != ownerOf(after.info)) || !bytes.Equal(before.data, after.data) {
 				return conflict
 			}
-			current, name, err := openSettingsParent(path, false)
+			current, name, err := open(path, false)
 			if errors.Is(err, fs.ErrNotExist) {
 				return conflict
 			}
@@ -391,7 +478,12 @@ func (w writer) replaceSettingsLoop(path string, maxBytes int64, edit func([]byt
 				return conflict
 			}
 			if w.settingsVeto != nil {
-				return w.settingsVeto(dir, name, after.info)
+				if err := w.settingsVeto(dir, name, after.info); err != nil {
+					return err
+				}
+			}
+			if guard != nil {
+				return guard()
 			}
 			return nil
 		}

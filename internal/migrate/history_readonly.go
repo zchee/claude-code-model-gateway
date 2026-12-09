@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 // HistoryState is what a readable migration history shows about the latest published journal.
@@ -73,6 +75,7 @@ type HistoryError struct {
 	Problem HistoryProblem
 	Path    string
 	Err     error
+	replay  bool
 }
 
 func (e *HistoryError) Error() string { return "migration history " + e.Path + ": " + e.Err.Error() }
@@ -93,6 +96,42 @@ func (e *HistoryError) Unwrap() error { return e.Err }
 // starts nothing more. An opened root is closed by a deferred call registered before that check. Nothing it starts
 // outlives the call.
 func ReadHistory(ctx context.Context, home string) (History, error) {
+	return readHistory(ctx, home, nil)
+}
+
+// ReadNormalHistory reads normal gateway history for an explicit home without taking a lock.
+func ReadNormalHistory(ctx context.Context, home, stateDir string) (History, error) {
+	if err := ctx.Err(); err != nil {
+		return History{}, err
+	}
+	if stateDir != filepath.Join(home, ".claude", "model-gateway") {
+		return ReadHistory(ctx, stateDir)
+	}
+	anchor, err := configanchor.Observe(home)
+	if err != nil {
+		return History{}, &HistoryError{Problem: HistoryUnreadable, Path: filepath.Join(stateDir, "migration"), Err: err}
+	}
+	defer func() { _ = anchor.Close() }()
+	return readHistory(ctx, stateDir, anchor)
+}
+
+// AnchoredPublisherAllowed classifies the same history as doctor through a borrowed observation.
+func AnchoredPublisherAllowed(ctx context.Context, anchor *configanchor.Anchor, legacy bool) (bool, error) {
+	h, err := readHistory(ctx, anchor.GatewayPath(), anchor)
+	if historyErr, ok := errors.AsType[*HistoryError](err); ok {
+		switch {
+		case historyErr.Problem == HistoryAmbiguous:
+			return false, fmt.Errorf("migration %w", historyErr.Err)
+		case historyErr.replay:
+			return false, fmt.Errorf("migration journal %s: %w", filepath.Base(historyErr.Path), historyErr.Err)
+		default:
+			return false, historyErr.Err
+		}
+	}
+	return err == nil && (h.State == HistoryCommitted || (h.State == HistoryAbsent && !legacy)), err
+}
+
+func readHistory(ctx context.Context, home string, anchor *configanchor.Anchor) (result History, err error) {
 	root := filepath.Join(home, "migration")
 	if err := checkClean("gateway home", home); err != nil {
 		return History{}, &HistoryError{Problem: HistoryUnreadable, Path: root, Err: err}
@@ -100,7 +139,23 @@ func ReadHistory(ctx context.Context, home string) (History, error) {
 	if err := ctx.Err(); err != nil {
 		return History{}, err
 	}
-	dir, found, err := openMigrationRoot(home)
+	var dir *migrationRoot
+	var found bool
+	if anchor == nil {
+		dir, found, err = openMigrationRoot(home)
+	} else {
+		dir, found, err = openAnchoredMigrationRoot(anchor)
+		defer func() {
+			if err == nil {
+				checkErr := anchor.Check()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					result, err = History{}, ctxErr
+				} else if checkErr != nil {
+					result, err = History{}, &HistoryError{Problem: HistoryUnreadable, Path: root, Err: checkErr}
+				}
+			}
+		}()
+	}
 	if dir != nil {
 		defer dir.close()
 	}
@@ -135,7 +190,7 @@ func ReadHistory(ctx context.Context, home string) (History, error) {
 			}
 			at, err := time.Parse(journalNameLayout, name)
 			if err != nil || at.Format(journalNameLayout) != name {
-				return History{}, &HistoryError{Problem: HistoryInvalid, Path: root, Err: fmt.Errorf("entry %q is not a journal named by a valid UTC timestamp", name)}
+				return History{}, &HistoryError{Problem: HistoryInvalid, Path: root, Err: fmt.Errorf("migration root entry %q is not a journal named by a valid UTC timestamp", name)}
 			}
 			journal := filepath.Join(root, name)
 			manifest, events, err := dir.readJournal(name)
@@ -150,7 +205,7 @@ func ReadHistory(ctx context.Context, home string) (History, error) {
 				return History{}, err
 			}
 			if err != nil {
-				return History{}, &HistoryError{Problem: HistoryInvalid, Path: journal, Err: err}
+				return History{}, &HistoryError{Problem: HistoryInvalid, Path: journal, Err: err, replay: true}
 			}
 			older, olderState := name, state
 			if latest == "" || at.After(latestAt) {

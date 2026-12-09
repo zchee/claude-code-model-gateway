@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -314,6 +315,44 @@ func (s Store) replaceInfo(ctx context.Context, file string, change func(*docume
 		switch {
 		case s.replaceSettingsInfo != nil:
 			replaceFn = s.replaceSettingsInfo
+		case s.bindings != nil:
+			replaceFn = func(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
+				guard := func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := s.anchor.Check(); err != nil {
+						return err
+					}
+					return s.bindings.Check()
+				}
+				return s.bindings.Replace(path, edit, guard, veto)
+			}
+		case s.anchor != nil:
+			replaceFn = func(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
+				guard := func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return s.anchor.Check()
+				}
+				var dir *atomicfile.Dir
+				if filepath.Dir(path) == filepath.Dir(s.anchor.GatewayPath()) {
+					if err := guard(); err != nil {
+						return err
+					}
+					if s.anchor.Config() == nil {
+						return fs.ErrNotExist
+					}
+					var err error
+					dir, err = atomicfile.DupDir(s.anchor.Config())
+					if err != nil {
+						return err
+					}
+					defer func() { _ = dir.Close() }()
+				}
+				return errors.Join(atomicfile.ReplaceSettingsAt(dir, path, edit, guard, veto), guard())
+			}
 		case veto != nil:
 			replaceFn = func(path string, edit func([]byte, fs.FileInfo) ([]byte, error)) error {
 				return atomicfile.ReplaceSettingsInfoChecked(path, edit, veto)

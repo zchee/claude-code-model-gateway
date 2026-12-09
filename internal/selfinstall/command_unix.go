@@ -30,10 +30,13 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 type homeLock struct {
 	file        *os.File
+	anchor      *configanchor.Anchor
+	ownAnchor   bool
 	home        string
 	gatewayHome string
 	id          identity
@@ -80,49 +83,43 @@ func readBoundedRegular(path string, limit int64) (data []byte, found bool, err 
 
 // acquireHomeLock opens the existing user home directory without following a symlink, verifies ownership and
 // permissions, and acquires a nonblocking exclusive flock on it.
-func acquireHomeLock(home, gatewayHome string) (*homeLock, error) {
+func acquireHomeLock(home, gatewayHome string, anchors ...*configanchor.Anchor) (*homeLock, error) {
 	lockFail := func(op string, err error) (*homeLock, error) {
 		return nil, &prefixedPathError{prefix: diagLockPrefix, err: &fs.PathError{Op: op, Path: home, Err: err}}
 	}
 	if !filepath.IsAbs(home) || filepath.Clean(home) != home {
 		return lockFail("lock", errors.New("home directory is not a clean absolute path"))
 	}
-	fd, err := retryEINTR(func() (int, error) {
-		return unix.Open(home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	})
-	if err != nil {
-		return lockFail("open", err)
+	var anchor *configanchor.Anchor
+	owns := len(anchors) == 0
+	if owns {
+		var err error
+		anchor, err = configanchor.Observe(home)
+		if err != nil {
+			return lockFail("verify", err)
+		}
+	} else {
+		anchor = anchors[0]
 	}
-	if err := unix.SetNonblock(fd, false); err != nil {
-		_ = unix.Close(fd)
-		return lockFail("fcntl", err)
-	}
-	file := os.NewFile(uintptr(fd), home)
-	st, err := fstatFile(file)
-	if err == nil {
-		err = checkOwned(&st, home, "home directory", unix.S_IFDIR)
-	}
-	if err == nil && st.Nlink == 0 {
-		err = errors.New("home directory is unlinked")
-	}
-	if err != nil {
-		_ = file.Close()
-		return lockFail("verify", err)
-	}
-	_, err = retryEINTR(func() (int, error) { return 0, unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
-	if err != nil {
-		_ = file.Close()
+	if err := anchor.LockHome(true); err != nil {
+		if owns {
+			_ = anchor.Close()
+		}
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, &prefixedPathError{prefix: diagBusyPrefix, err: &fs.PathError{Op: "lock", Path: home, Err: err}}
 		}
 		return lockFail("lock", err)
 	}
-	return &homeLock{
-		file:        file,
-		home:        home,
-		gatewayHome: gatewayHome,
-		id:          identityOf(&st),
-	}, nil
+	file := anchor.Home()
+	st, err := fstatFile(file)
+	if err != nil {
+		unlockErr := anchor.UnlockHome()
+		if owns {
+			unlockErr = errors.Join(unlockErr, anchor.Close())
+		}
+		return lockFail("verify", errors.Join(err, unlockErr))
+	}
+	return &homeLock{file: file, home: home, gatewayHome: gatewayHome, id: identityOf(&st), anchor: anchor, ownAnchor: owns}, nil
 }
 
 // releaseHomeLock marks the lock released, unlocks the flock on the descriptor that took it and then closes that
@@ -138,12 +135,14 @@ func releaseHomeLock(lock *homeLock) error {
 	if lock.file == nil {
 		return nil
 	}
-	var unlockErr error
-	if _, err := retryEINTR(func() (int, error) { return 0, unix.Flock(int(lock.file.Fd()), unix.LOCK_UN) }); err != nil {
-		unlockErr = &prefixedPathError{prefix: diagReleasePrefix, err: &fs.PathError{Op: "unlock", Path: lock.home, Err: err}}
+	err := lock.anchor.UnlockHome()
+	if lock.ownAnchor {
+		err = errors.Join(err, lock.anchor.Close())
 	}
-	_ = lock.file.Close()
-	return unlockErr
+	if err != nil {
+		return &prefixedPathError{prefix: diagReleasePrefix, err: &fs.PathError{Op: "unlock", Path: lock.home, Err: err}}
+	}
+	return nil
 }
 
 // revalidateHomeLock verifies that lock is still active, matches home and gatewayHome, and refers to the same
@@ -162,12 +161,7 @@ func revalidateHomeLock(lock *homeLock, home, gatewayHome string) bool {
 	if checkOwned(&heldSt, home, "home directory", unix.S_IFDIR) != nil {
 		return false
 	}
-	var diskSt unix.Stat_t
-	_, err = retryEINTR(func() (int, error) { return 0, unix.Lstat(home, &diskSt) })
-	if err != nil || identityOf(&diskSt) != lock.id {
-		return false
-	}
-	return checkOwned(&diskSt, home, "home directory", unix.S_IFDIR) == nil
+	return lock.anchor.HomeMatches()
 }
 
 // publishImagesAt verifies or atomically writes each launcher image inside gatewayHome and syncs gatewayHome once
@@ -176,11 +170,12 @@ func publishImagesAt(lock *homeLock, gatewayHome string, images []Image) error {
 	if len(images) == 0 {
 		return nil
 	}
-	dir, err := atomicfile.OpenDirCreate(gatewayHome, 0o700)
+	if err := lock.anchor.Initialize(); err != nil {
+		return publishFailure(images[0].Path, err)
+	}
+	gateway := lock.anchor.Gateway()
+	dir, err := atomicfile.DupDir(gateway)
 	if err != nil {
-		if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
-			return errPublicationLockNotHeld
-		}
 		return publishFailure(images[0].Path, err)
 	}
 	defer func() { _ = dir.Close() }()
@@ -214,18 +209,25 @@ func publishImagesAt(lock *homeLock, gatewayHome string, images []Image) error {
 		return nil
 	}
 	for _, img := range pending {
-		if err := dir.WriteFile(filepath.Base(img.Path), img.Data, img.Mode); err != nil {
+		if err := lock.anchor.Check(); err != nil {
+			return publishFailure(img.Path, err)
+		}
+		if err := dir.WriteFile(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(lock.anchor.Check)); err != nil {
 			return publishFailure(img.Path, err)
 		}
 	}
-	if err := syncDirectory(gatewayHome, dirInfo); err != nil {
-		return publishFailure(pending[len(pending)-1].Path, err)
+	target := pending[len(pending)-1].Path
+	if err := lock.anchor.Check(); err != nil {
+		return publishFailure(target, err)
+	}
+	if err := gateway.Sync(); err != nil {
+		return publishFailure(target, err)
 	}
 	return nil
 }
 
 // commandLauncherMatches reports whether base in dir is already an owned regular file with the exact mode and bytes.
-func commandLauncherMatches(dir *atomicfile.Dir, target, base string, data []byte, mode fs.FileMode) (bool, error) {
+func commandLauncherMatches(dir *atomicfile.Dir, _, base string, data []byte, mode fs.FileMode) (bool, error) {
 	f, err := dir.OpenRegular(base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -253,31 +255,11 @@ func commandLauncherMatches(dir *atomicfile.Dir, target, base string, data []byt
 	if !bytes.Equal(existing, data) {
 		return false, nil
 	}
-	var lstat unix.Stat_t
-	_, err = retryEINTR(func() (int, error) { return 0, unix.Lstat(target, &lstat) })
+	current, err := dir.OpenRegular(base)
 	if err != nil {
 		return false, nil
 	}
-	return uint64(lstat.Dev) == uint64(st.Dev) && lstat.Ino == st.Ino, nil
-}
-
-// syncDirectory fsyncs path after verifying it still names the directory described by wantInfo.
-func syncDirectory(path string, wantInfo fs.FileInfo) error {
-	fd, err := retryEINTR(func() (int, error) {
-		return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	})
-	if err != nil {
-		return &fs.PathError{Op: "open", Path: path, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, wantInfo) {
-		return fmt.Errorf("%s changed during publication", path)
-	}
-	return f.Sync()
+	defer func() { _ = current.Close() }()
+	currentInfo, err := current.Stat()
+	return err == nil && os.SameFile(info, currentInfo), nil
 }

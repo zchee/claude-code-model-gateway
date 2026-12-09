@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
@@ -33,6 +34,8 @@ type Gateway struct {
 	ProxyBinary string
 	// Executable is the absolute path a launch starts with the single argument serve-shim.
 	Executable string
+	// Cwd supplies the absolute working directory for a detached launch through a linked configuration.
+	Cwd func() (string, error)
 	// StableCommand is the executable path a remedy names.
 	StableCommand string
 	// Version is this CLI's version.
@@ -59,14 +62,38 @@ type Gateway struct {
 	NewGeneration func() string
 	// Log, Output and Error are the command's streams, as argscan routes them.
 	Log, Output, Error io.Writer
+	anchor             *configanchor.Anchor
+}
+
+func (g Gateway) files() lifecycle.Files {
+	return (lifecycle.Files{StateDir: g.StateDir}).WithConfigAnchor(g.anchor)
+}
+
+func (g Gateway) checkScope() error {
+	if g.anchor != nil {
+		return g.anchor.Check()
+	}
+	return nil
 }
 
 // Start runs one start under the lifecycle lock, which it takes, or joins when ctx already holds it.
 func (g Gateway) Start(ctx context.Context, req StartRequest) (Outcome, error) {
+	g.anchor = configanchor.From(ctx, g.StateDir)
+	g.Readiness.Files = g.Readiness.Files.WithConfigAnchor(g.anchor)
+	if g.anchor != nil {
+		g.Authority.Records = g.Authority.Records.WithConfigAnchor(g.anchor)
+		g.Shim.Authority = g.Authority
+	}
 	var outcome Outcome
 	err := g.Lock.With(ctx, func(ctx context.Context) error {
+		if err := g.checkScope(); err != nil {
+			return err
+		}
 		var err error
 		outcome, err = g.start(ctx, req)
+		if checkErr := g.checkScope(); checkErr != nil {
+			return checkErr
+		}
 		return err
 	})
 	return outcome, err

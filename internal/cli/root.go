@@ -573,12 +573,20 @@ func launchGatewayFromCall(call cmdctx.Call, notice func(string), requireLockHos
 			ver = v
 		}
 	}
-	return launchGatewayWith(call.Lookup, call.Paths, call.Streams, call.Executable, call.Environ, ver, notice, requireLockHost)
+	return launchGatewayWithCwd(call.Lookup, call.Paths, call.Streams, call.Executable, call.Environ, ver, notice, requireLockHost, call.Cwd)
 }
 
 func launchGateway(call invocation) (launch.Gateway, error) {
 	resolver := paths.New(call.lookup, call.home, call.cwd)
-	return launchGatewayWith(call.lookup, resolver, call.streams, call.executable, call.environ, version.String(), nil, true)
+	return launchGatewayWithCwd(call.lookup, resolver, call.streams, call.executable, call.environ, version.String(), nil, true, call.cwd)
+}
+
+func launchGatewayWithCwd(lookup func(string) (string, bool), resolver paths.Resolver, streams argscan.Streams, executableFn func() (string, error), environFn func() []string, ver string, notice func(string), requireLockHost bool, cwd func() (string, error)) (launch.Gateway, error) {
+	gateway, err := launchGatewayWith(lookup, resolver, streams, executableFn, environFn, ver, notice, requireLockHost)
+	if err == nil {
+		gateway.Cwd = cwd
+	}
+	return gateway, err
 }
 
 func launchGatewayWith(

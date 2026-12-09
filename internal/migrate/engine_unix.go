@@ -36,6 +36,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
 
@@ -77,55 +78,61 @@ type restoreConflictReceipt struct {
 }
 
 type historySummary struct {
-	hasLatest   bool
-	latestName  string
-	latestAt    time.Time
-	latestDir   string
-	latestState JournalState
-	manifest    []byte
-	events      []byte
-	preparing   []string
+	hasLatest    bool
+	latestName   string
+	latestAt     time.Time
+	latestDir    string
+	latestState  JournalState
+	manifest     []byte
+	events       []byte
+	preparing    []string
+	preparingIDs map[string]unix.Stat_t
 }
 
-func acquireHomeLock(home string) (func(), string) {
-	fd, found, err := openStateDir(home)
-	if err != nil {
-		return nil, "cannot lock migration root"
-	}
-	if !found {
-		return nil, "migration root is missing"
-	}
-	for {
-		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		_ = unix.Close(fd)
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, "migration root is busy"
-		}
-		return nil, "cannot lock migration root"
-	}
-	return func() { _ = unix.Close(fd) }, ""
-}
-
-func scanHistory(stateDir string) (historySummary, error) {
+func scanHistory(stateDir string, scopes ...*migrationStorage) (historySummary, error) {
 	var sum historySummary
-	root, found, err := openMigrationRoot(stateDir)
-	if err != nil {
+	var storage *migrationStorage
+	if len(scopes) != 0 {
+		storage = scopes[0]
+	}
+	var root *migrationRoot
+	var found bool
+	var err error
+	rootPath := filepath.Join(stateDir, migrationDirName)
+	if storage == nil {
+		root, found, err = openMigrationRoot(stateDir)
+		if root != nil {
+			defer root.close()
+		}
+	} else {
+		root, found, err = openAnchoredMigrationRoot(storage.anchor)
+		if found {
+			storage.dirs[rootPath] = &migrationDirectory{file: root.dir, parent: storage.anchor.Gateway(), name: migrationDirName}
+			err = storage.check()
+		}
+	}
+	if err != nil || !found {
 		return sum, err
 	}
-	if !found {
-		return sum, nil
-	}
-	defer root.close()
 
 	for {
 		names, listErr := root.nextNames(listBatch)
 		for _, name := range names {
+			path := filepath.Join(rootPath, name)
 			if strings.HasPrefix(name, preparingPrefix) {
+				if storage != nil {
+					var st unix.Stat_t
+					if err := statMigrationAt(root.dir, name, &st); err != nil {
+						if errors.Is(err, fs.ErrNotExist) {
+							continue
+						}
+						return historySummary{}, &fs.PathError{Op: "inspect preparation", Path: path, Err: err}
+					}
+					if sum.preparingIDs == nil {
+						sum.preparingIDs = make(map[string]unix.Stat_t)
+					}
+					sum.preparingIDs[name] = st
+				}
 				sum.preparing = append(sum.preparing, name)
 				continue
 			}
@@ -133,7 +140,12 @@ func scanHistory(stateDir string) (historySummary, error) {
 			if err != nil || at.Format(journalNameLayout) != name {
 				return historySummary{}, fmt.Errorf("migration root entry %q is not a valid journal name", name)
 			}
-			manifest, events, err := root.readJournal(name)
+			var manifest, events []byte
+			if storage == nil {
+				manifest, events, err = root.readJournal(name)
+			} else {
+				manifest, events, err = storage.readJournal(path)
+			}
 			if err != nil {
 				return historySummary{}, err
 			}
@@ -141,18 +153,21 @@ func scanHistory(stateDir string) (historySummary, error) {
 			if err != nil {
 				return historySummary{}, err
 			}
-			older, olderState := sum.latestName, sum.latestState
+			older, olderState := name, st
 			if !sum.hasLatest || at.After(sum.latestAt) {
 				older, olderState = sum.latestName, sum.latestState
+				if older != "" && storage != nil {
+					storage.forgetJournal(sum.latestDir)
+				}
 				sum.hasLatest = true
 				sum.latestName = name
 				sum.latestAt = at
-				sum.latestDir = filepath.Join(stateDir, migrationDirName, name)
+				sum.latestDir = path
 				sum.latestState = st
 				sum.manifest = manifest
 				sum.events = events
-			} else if unfinished(st) {
-				return historySummary{}, fmt.Errorf("unfinished older journal %s", name)
+			} else if storage != nil {
+				storage.forgetJournal(path)
 			}
 			if older != "" && unfinished(olderState) {
 				return historySummary{}, fmt.Errorf("unfinished older journal %s", older)
@@ -165,20 +180,20 @@ func scanHistory(stateDir string) (historySummary, error) {
 			return historySummary{}, listErr
 		}
 	}
-	return sum, nil
+	return sum, storage.check()
 }
 
 func forwardPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.Writer) int {
-	unlock, lockReason := acquireHomeLock(o.Home)
+	ctx, fx, unlock, lockReason := beginMigration(ctx, o, fx)
 	if unlock == nil {
 		writeRefusal(errOut, lockReason)
 		return 1
 	}
 	defer unlock()
 
-	hist, err := scanHistory(o.StateDir)
+	hist, err := scanHistory(o.StateDir, fx.storage)
 	if err != nil {
-		writeRefusal(errOut, "journal is inconsistent")
+		writeJournalRefusal(errOut, err)
 		return 1
 	}
 
@@ -205,9 +220,9 @@ func forwardPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.
 				writeRefusal(errOut, "rollback in progress")
 				return 1
 			}
-			events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState)
+			events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState, fx.storage)
 			if err != nil {
-				writeRefusal(errOut, "journal is inconsistent")
+				writeJournalRefusal(errOut, err)
 				return 1
 			}
 			return runRollback(ctx, o, fx, out, errOut, hist.latestDir, m, events, true)
@@ -221,9 +236,9 @@ func forwardPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.
 				writeRefusal(errOut, "journal is inconsistent")
 				return 1
 			}
-			events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState)
+			events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState, fx.storage)
 			if err != nil {
-				writeRefusal(errOut, "journal is inconsistent")
+				writeJournalRefusal(errOut, err)
 				return 1
 			}
 			return runForward(ctx, o, fx, out, errOut, hist.latestDir, m, events)
@@ -248,7 +263,10 @@ func forwardPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.
 		return 1
 	}
 
-	cleanupPreparing(o.StateDir, hist.preparing)
+	if err := cleanupPreparing(o.StateDir, hist, fx.storage); err != nil {
+		writeRefusal(errOut, err.Error())
+		return 1
+	}
 	jDir, m, reason := prepareJournal(o, fx, snap, hist)
 	if reason != "" {
 		writeRefusal(errOut, reason)
@@ -258,16 +276,16 @@ func forwardPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.
 }
 
 func rollbackPlatform(ctx context.Context, o Options, fx Effects, out, errOut io.Writer) int {
-	unlock, lockReason := acquireHomeLock(o.Home)
+	ctx, fx, unlock, lockReason := beginMigration(ctx, o, fx)
 	if unlock == nil {
 		writeRefusal(errOut, lockReason)
 		return 1
 	}
 	defer unlock()
 
-	hist, err := scanHistory(o.StateDir)
+	hist, err := scanHistory(o.StateDir, fx.storage)
 	if err != nil {
-		writeRefusal(errOut, "journal is inconsistent")
+		writeJournalRefusal(errOut, err)
 		return 1
 	}
 	if !hist.hasLatest {
@@ -288,15 +306,19 @@ func rollbackPlatform(ctx context.Context, o Options, fx Effects, out, errOut io
 		return replayTerminalRollback(m, parsed, out, errOut)
 	}
 
-	events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState)
+	events, err := trimTornTail(hist.latestDir, hist.events, hist.latestState, fx.storage)
 	if err != nil {
-		writeRefusal(errOut, "journal is inconsistent")
+		writeJournalRefusal(errOut, err)
+		return 1
+	}
+	if err := fx.storage.validateTargets(o, m.Items); err != nil {
+		writeJournalRefusal(errOut, err)
 		return 1
 	}
 	if r.phase == phaseForward || r.phase == phaseCommitted {
 		nextSeq := uint64(len(parsed)) + 1
 		fx.report(opReverse, 0, nextSeq, PhasePrepared)
-		ev, err := appendJournalEvent(hist.latestDir, nextSeq, actionIntent, opReverse, 0, nil, nil, nil)
+		ev, err := fx.storage.appendJournalEvent(hist.latestDir, nextSeq, actionIntent, opReverse, 0, nil, nil, nil)
 		if err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
@@ -304,7 +326,7 @@ func rollbackPlatform(ctx context.Context, o Options, fx Effects, out, errOut io
 		fx.report(opReverse, 0, nextSeq, PhaseIntentDurable)
 		events = append(events, ev...)
 		fx.report(opReverse, 0, nextSeq, PhaseEffectDone)
-		ev, err = appendJournalEvent(hist.latestDir, nextSeq+1, actionDone, opReverse, 0, nil, nil, nil)
+		ev, err = fx.storage.appendJournalEvent(hist.latestDir, nextSeq+1, actionDone, opReverse, 0, nil, nil, nil)
 		if err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
@@ -313,6 +335,14 @@ func rollbackPlatform(ctx context.Context, o Options, fx Effects, out, errOut io
 		events = append(events, ev...)
 	}
 	return runRollback(ctx, o, fx, out, errOut, hist.latestDir, m, events, false)
+}
+
+func writeJournalRefusal(errOut io.Writer, err error) {
+	if errors.Is(err, configanchor.ErrChanged) {
+		writeRefusal(errOut, err.Error())
+		return
+	}
+	writeRefusal(errOut, "journal is inconsistent")
 }
 
 func hasReverseAuto(events []journalEvent) bool {
@@ -324,12 +354,13 @@ func hasReverseAuto(events []journalEvent) bool {
 	return false
 }
 
-func trimTornTail(jDir string, events []byte, st JournalState) ([]byte, error) {
+func trimTornTail(jDir string, events []byte, st JournalState, scopes ...*migrationStorage) ([]byte, error) {
+	storage := onlyStorage(scopes)
 	if !st.Torn {
 		return events, nil
 	}
 	p := filepath.Join(jDir, eventsName)
-	f, err := os.OpenFile(p, os.O_WRONLY, 0o600)
+	f, err := storage.openEvent(p, os.O_WRONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -343,13 +374,24 @@ func trimTornTail(jDir string, events []byte, st JournalState) ([]byte, error) {
 	return slices.Clone(events[:st.ValidBytes]), nil
 }
 
-func cleanupPreparing(stateDir string, names []string) {
+func cleanupPreparing(stateDir string, hist historySummary, storage *migrationStorage) error {
 	migRoot := filepath.Join(stateDir, migrationDirName)
-	for _, name := range names {
-		if strings.HasPrefix(name, preparingPrefix) {
-			_ = os.RemoveAll(filepath.Join(migRoot, name))
+	for _, name := range hist.preparing {
+		if !strings.HasPrefix(name, preparingPrefix) {
+			continue
+		}
+		path := filepath.Join(migRoot, name)
+		if storage == nil {
+			_ = os.RemoveAll(path)
+			continue
+		}
+		if expected, ok := hist.preparingIDs[name]; ok {
+			if err := storage.cleanupStalePreparation(path, expected); errors.Is(err, configanchor.ErrChanged) {
+				return err
+			}
 		}
 	}
+	return storage.check()
 }
 
 func randomHex(nBytes int) (string, error) {
@@ -386,12 +428,10 @@ type preparedItem struct {
 }
 
 func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (string, *journalManifest, string) {
+	storage := fx.storage
 	migRoot := filepath.Join(o.StateDir, migrationDirName)
-	if err := os.MkdirAll(migRoot, 0o700); err != nil {
-		return "", nil, fmt.Sprintf("create migration root: %v", err)
-	}
-	if err := os.Chmod(migRoot, 0o700); err != nil {
-		return "", nil, fmt.Sprintf("chmod migration root: %v", err)
+	if err := storage.prepareRoot(migRoot); err != nil {
+		return "", nil, err.Error()
 	}
 
 	randSuffix, err := randomHex(8)
@@ -399,17 +439,17 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 		return "", nil, err.Error()
 	}
 	prepDir := filepath.Join(migRoot, preparingPrefix+randSuffix)
-	if err := os.Mkdir(prepDir, 0o700); err != nil {
+	if err := storage.makeDirectory(prepDir); err != nil {
 		return "", nil, err.Error()
 	}
 	cleanupPrep := true
 	defer func() {
 		if cleanupPrep {
-			_ = os.RemoveAll(prepDir)
+			storage.cleanupPreparation(prepDir)
 		}
 	}()
 	for _, sub := range []string{"before", "after", "restore"} {
-		if err := os.Mkdir(filepath.Join(prepDir, sub), 0o700); err != nil {
+		if err := storage.makeDirectory(filepath.Join(prepDir, sub)); err != nil {
 			return "", nil, err.Error()
 		}
 	}
@@ -418,7 +458,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 	var nextID uint64 = 1
 
 	// 1. Stable binary.
-	stableItem, backupRec, reason := prepareStableItem(o, nextID)
+	stableItem, backupRec, reason := prepareStableItem(o, nextID, fx.storage)
 	if reason != "" {
 		return "", nil, reason
 	}
@@ -427,7 +467,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 
 	// 2. Launcher and updater.
 	launcherPath := filepath.Join(o.StateDir, "model-gateway.js")
-	launcherItem, err := preparePublishedItem(nextID, roleLauncher, launcherPath, []byte(launcherImage))
+	launcherItem, err := preparePublishedItem(nextID, roleLauncher, launcherPath, []byte(launcherImage), fx.storage)
 	if err != nil {
 		return "", nil, err.Error()
 	}
@@ -435,7 +475,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 	nextID++
 
 	updaterPath := filepath.Join(o.StateDir, "update.js")
-	updaterItem, err := preparePublishedItem(nextID, roleUpdater, updaterPath, []byte(updaterImage))
+	updaterItem, err := preparePublishedItem(nextID, roleUpdater, updaterPath, []byte(updaterImage), fx.storage)
 	if err != nil {
 		return "", nil, err.Error()
 	}
@@ -444,7 +484,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 
 	// 3. Optional breadcrumb when PluginRoot is non-empty.
 	if o.PluginRoot != "" {
-		breadItem, err := prepareBreadcrumbItem(o, nextID)
+		breadItem, err := prepareBreadcrumbItem(o, nextID, fx.storage)
 		if err != nil {
 			return "", nil, err.Error()
 		}
@@ -453,7 +493,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 	}
 
 	// 4. Settings files in lexicographic path order.
-	settingsItems, err := prepareSettingsItems(snap.Settings, fx.HookImage, nextID)
+	settingsItems, err := prepareSettingsItems(snap.Settings, fx.HookImage, nextID, fx.storage)
 	if err != nil {
 		return "", nil, err.Error()
 	}
@@ -461,7 +501,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 	nextID += uint64(len(settingsItems))
 
 	// 5. Stop marker.
-	markerItem, err := prepareMarkerItem(o, nextID)
+	markerItem, err := prepareMarkerItem(o, nextID, fx.storage)
 	if err != nil {
 		return "", nil, err.Error()
 	}
@@ -481,21 +521,21 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 		if it.item.Before.Kind == kindRegular {
 			beforePath := filepath.Join(prepDir, "before", idStr)
 			if it.hardLink {
-				if err := os.Link(it.item.Target, beforePath); err != nil {
+				if err := storage.link(it.item.Target, beforePath); err != nil {
 					if errors.Is(err, unix.EXDEV) {
 						return "", nil, "cannot hard-link the previous stable binary across devices"
 					}
 					return "", nil, fmt.Sprintf("hard-link %s: %v", it.item.Target, err)
 				}
 			} else {
-				if err := writePrivateFile(beforePath, it.beforeData, 0o600); err != nil {
+				if err := storage.writePrivate(beforePath, it.beforeData, 0o600); err != nil {
 					return "", nil, err.Error()
 				}
 			}
 		}
 		if it.item.After.Kind == kindRegular {
 			afterPath := filepath.Join(prepDir, "after", idStr)
-			if err := writePrivateFile(afterPath, it.afterData, 0o600); err != nil {
+			if err := storage.writePrivate(afterPath, it.afterData, 0o600); err != nil {
 				return "", nil, err.Error()
 			}
 		}
@@ -506,10 +546,10 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 		return "", nil, err.Error()
 	}
 	manifestBytes = append(manifestBytes, '\n')
-	if err := writePrivateFile(filepath.Join(prepDir, manifestName), manifestBytes, 0o600); err != nil {
+	if err := storage.writePrivate(filepath.Join(prepDir, manifestName), manifestBytes, 0o600); err != nil {
 		return "", nil, err.Error()
 	}
-	if err := writePrivateFile(filepath.Join(prepDir, eventsName), nil, 0o600); err != nil {
+	if err := storage.writePrivate(filepath.Join(prepDir, eventsName), nil, 0o600); err != nil {
 		return "", nil, err.Error()
 	}
 	var backupBytes []byte
@@ -522,10 +562,10 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 		}
 		backupBytes = append(backupBytes, '\n')
 	}
-	if err := writePrivateFile(filepath.Join(prepDir, "install-backup.json"), backupBytes, 0o600); err != nil {
+	if err := storage.writePrivate(filepath.Join(prepDir, "install-backup.json"), backupBytes, 0o600); err != nil {
 		return "", nil, err.Error()
 	}
-	if err := writePrivateFile(filepath.Join(prepDir, "launch.claim"), nil, 0o600); err != nil {
+	if err := storage.writePrivate(filepath.Join(prepDir, "launch.claim"), nil, 0o600); err != nil {
 		return "", nil, err.Error()
 	}
 	for _, d := range []string{
@@ -534,7 +574,7 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 		filepath.Join(prepDir, "restore"),
 		prepDir,
 	} {
-		if err := fsyncDir(d); err != nil {
+		if err := storage.syncDirectory(d); err != nil {
 			return "", nil, err.Error()
 		}
 	}
@@ -546,25 +586,33 @@ func prepareJournal(o Options, fx Effects, snap Snapshot, hist historySummary) (
 	for i := range journalNameCandidates {
 		candName := baseTS.Add(time.Duration(i) * time.Nanosecond).Format(journalNameLayout)
 		candPath := filepath.Join(migRoot, candName)
-		if _, err := os.Lstat(candPath); !errors.Is(err, fs.ErrNotExist) {
+		var st unix.Stat_t
+		if err := storage.lstat(candPath, &st); !errors.Is(err, fs.ErrNotExist) || errors.Is(err, configanchor.ErrChanged) {
+			if err != nil {
+				return "", nil, err.Error()
+			}
 			continue
 		}
-		if err := os.Rename(prepDir, candPath); err != nil {
+		if err := storage.moveDirectory(prepDir, candPath); err != nil {
 			if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EISDIR) {
 				continue
 			}
 			return "", nil, err.Error()
 		}
-		if err := fsyncDir(migRoot); err != nil {
+		if err := storage.syncDirectory(migRoot); err != nil {
 			return "", nil, err.Error()
 		}
 		cleanupPrep = false
+		if err := storage.guardJournal(candPath); err != nil {
+			return "", nil, err.Error()
+		}
 		return candPath, manifest, ""
 	}
 	return "", nil, "journal name collision"
 }
 
-func prepareStableItem(o Options, id uint64) (preparedItem, *installBackupRecord, string) {
+func prepareStableItem(o Options, id uint64, scopes ...*migrationStorage) (preparedItem, *installBackupRecord, string) {
+	storage := onlyStorage(scopes)
 	if err := checkClean("stable binary", o.StableBinary); err != nil {
 		return preparedItem{}, nil, err.Error()
 	}
@@ -578,7 +626,7 @@ func prepareStableItem(o Options, id uint64) (preparedItem, *installBackupRecord
 	_ = srcMode
 	srcDigest := sha256Hex(srcData)
 
-	beforeImg, beforeData, beforeDev, beforeIno, err := inspectRegularOrAbsent(o.StableBinary, maxBinaryFile)
+	beforeImg, beforeData, beforeDev, beforeIno, err := storage.inspectImage(o.StableBinary, maxBinaryFile)
 	if err != nil {
 		return preparedItem{}, nil, err.Error()
 	}
@@ -592,7 +640,7 @@ func prepareStableItem(o Options, id uint64) (preparedItem, *installBackupRecord
 		if sameDigest(beforeImg.SHA256, afterImg.SHA256) && beforeImg.Mode&untrustedWrite == 0 {
 			afterImg = beforeImg
 		} else {
-			backupPath, err := selectFreeBackupPath(o.StableBinary)
+			backupPath, err := selectFreeBackupPath(o.StableBinary, storage)
 			if err != nil {
 				return preparedItem{}, nil, err.Error()
 			}
@@ -622,18 +670,21 @@ func prepareStableItem(o Options, id uint64) (preparedItem, *installBackupRecord
 	}, backupRec, ""
 }
 
-func selectFreeBackupPath(stablePath string) (string, error) {
+func selectFreeBackupPath(stablePath string, scopes ...*migrationStorage) (string, error) {
+	storage := onlyStorage(scopes)
 	for n := 1; n <= 1024; n++ {
 		cand := fmt.Sprintf("%s.old-prior-%d", stablePath, n)
-		if _, err := os.Lstat(cand); errors.Is(err, fs.ErrNotExist) {
+		var st unix.Stat_t
+		if err := storage.lstat(cand, &st); errors.Is(err, fs.ErrNotExist) {
 			return cand, nil
 		}
 	}
 	return "", errors.New("no free backup path for prior binary")
 }
 
-func preparePublishedItem(id uint64, role, path string, afterData []byte) (preparedItem, error) {
-	beforeImg, beforeData, _, _, err := inspectRegularOrAbsent(path, maxJournalFile)
+func preparePublishedItem(id uint64, role, path string, afterData []byte, scopes ...*migrationStorage) (preparedItem, error) {
+	storage := onlyStorage(scopes)
+	beforeImg, beforeData, _, _, err := storage.inspectImage(path, maxJournalFile)
 	if err != nil {
 		return preparedItem{}, err
 	}
@@ -653,12 +704,13 @@ func preparePublishedItem(id uint64, role, path string, afterData []byte) (prepa
 	}, nil
 }
 
-func prepareBreadcrumbItem(o Options, id uint64) (preparedItem, error) {
+func prepareBreadcrumbItem(o Options, id uint64, scopes ...*migrationStorage) (preparedItem, error) {
+	storage := onlyStorage(scopes)
 	if err := checkClean("plugin root", o.PluginRoot); err != nil {
 		return preparedItem{}, err
 	}
 	breadPath := filepath.Join(o.Home, ".claude", "toolshed", "registry", "model-gateway.json")
-	beforeImg, beforeData, _, _, err := inspectRegularOrAbsent(breadPath, maxJournalFile)
+	beforeImg, beforeData, _, _, err := storage.inspectImage(breadPath, maxJournalFile)
 	if err != nil {
 		return preparedItem{}, err
 	}
@@ -704,7 +756,8 @@ func prepareBreadcrumbItem(o Options, id uint64) (preparedItem, error) {
 	}, nil
 }
 
-func prepareSettingsItems(paths []string, hookImage func(string, []byte) ([]byte, error), startID uint64) ([]preparedItem, error) {
+func prepareSettingsItems(paths []string, hookImage func(string, []byte) ([]byte, error), startID uint64, scopes ...*migrationStorage) ([]preparedItem, error) {
+	storage := onlyStorage(scopes)
 	sorted := slices.Clone(paths)
 	slices.Sort(sorted)
 
@@ -745,17 +798,20 @@ func prepareSettingsItems(paths []string, hookImage func(string, []byte) ([]byte
 		if err != nil {
 			return nil, fmt.Errorf("resolve settings symlink %s: %w", p, err)
 		}
+		if err := storage.bindSettings(p, resolved, link); err != nil {
+			return nil, err
+		}
 		if idx, exists := byTarget[resolved]; exists {
 			items[idx].item.Aliases = append(items[idx].item.Aliases, journalAlias{Path: p, Link: link})
 			continue
 		}
 
-		oldBytes, mode, dev, ino, err := readBoundedRegularPath(resolved, maxJournalFile)
+		oldBytes, mode, dev, ino, err := storage.readRegular(resolved, maxJournalFile)
 		if err != nil {
 			return nil, err
 		}
 		newBytes, err := hookImage(p, oldBytes)
-		if err != nil {
+		if err := errors.Join(err, storage.check()); err != nil {
 			return nil, err
 		}
 		if bytes.Equal(newBytes, oldBytes) {
@@ -807,9 +863,10 @@ func prepareSettingsItems(paths []string, hookImage func(string, []byte) ([]byte
 	return items, nil
 }
 
-func prepareMarkerItem(o Options, id uint64) (preparedItem, error) {
+func prepareMarkerItem(o Options, id uint64, scopes ...*migrationStorage) (preparedItem, error) {
+	storage := onlyStorage(scopes)
 	markerPath := filepath.Join(o.StateDir, "intentionally-stopped.json")
-	beforeImg, beforeData, _, _, err := inspectRegularOrAbsent(markerPath, maxJournalFile)
+	beforeImg, beforeData, _, _, err := storage.inspectImage(markerPath, maxJournalFile)
 	if err != nil {
 		return preparedItem{}, err
 	}
@@ -844,7 +901,7 @@ func prepareMarkerItem(o Options, id uint64) (preparedItem, error) {
 }
 
 func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Writer, jDir string, _ *journalManifest, events []byte) int {
-	rawManifest, err := os.ReadFile(filepath.Join(jDir, manifestName))
+	rawManifest, err := fx.storage.readFile(filepath.Join(jDir, manifestName))
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -852,6 +909,10 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 	m, r, parsed, err := replayJournal(rawManifest, events)
 	if err != nil {
 		writeRefusal(errOut, "journal is inconsistent")
+		return 1
+	}
+	if err := fx.storage.validateTargets(o, m.Items); err != nil {
+		writeJournalRefusal(errOut, err)
 		return 1
 	}
 	nextSeq := uint64(len(parsed)) + 1
@@ -864,11 +925,11 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 			it := &m.Items[r.forward]
 			done, err := resolveInterruptedForwardItem(ctx, fx, jDir, m.EndState, it, collectLinkTargets(m.Items[:r.forward]))
 			if err != nil {
-				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 			}
 			if done {
 				fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-				ev, err := appendJournalEvent(jDir, nextSeq, actionDone, in.Op, in.Item, in.Pre, in.Post, nil)
+				ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, in.Op, in.Item, in.Pre, in.Post, nil)
 				if err != nil {
 					writeRefusal(errOut, err.Error())
 					return 1
@@ -879,14 +940,18 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		case opStart:
 			ok, err := completeStartIntent(ctx, fx, jDir, r.generation)
 			if err != nil || !ok {
+				if errors.Is(err, configanchor.ErrChanged) {
+					writeRefusal(errOut, err.Error())
+					return 1
+				}
 				if errors.Is(err, errLaunchIdentityUnresolved) {
 					writeRefusal(errOut, errLaunchIdentityUnresolved.Error())
 					return 1
 				}
-				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 			}
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &r.generation)
+			ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &r.generation)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -895,14 +960,18 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 			events = append(events, ev...)
 		case opCommit:
 			if err := verifyForwardEndState(ctx, fx, jDir, m, r.generation); err != nil {
-				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+				return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 			}
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			if _, err := appendJournalEvent(jDir, nextSeq, actionDone, opCommit, 0, nil, nil, nil); err != nil {
+			if _, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opCommit, 0, nil, nil, nil); err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
 			}
 			fx.report(in.Op, in.Item, in.Seq, PhaseResultDurable)
+			if err := fx.storage.check(); err != nil {
+				writeRefusal(errOut, err.Error())
+				return 1
+			}
 			_, _ = fmt.Fprintf(out, "migration committed: %s\n", m.EndState)
 			return 0
 		}
@@ -921,7 +990,7 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		op := roleOp[it.Role]
 		seq := nextSeq
 		fx.report(op, it.ID, seq, PhasePrepared)
-		ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, op, it.ID, it.Before.SHA256, it.After.SHA256, nil)
+		ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, op, it.ID, it.Before.SHA256, it.After.SHA256, nil)
 		if err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
@@ -931,11 +1000,11 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		nextSeq++
 
 		if err := applyForwardItem(ctx, fx, jDir, m.EndState, it, linkTargets); err != nil {
-			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 		}
 		fx.report(op, it.ID, seq, PhaseEffectDone)
 
-		ev, err = appendJournalEvent(jDir, nextSeq, actionDone, op, it.ID, it.Before.SHA256, it.After.SHA256, nil)
+		ev, err = fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, op, it.ID, it.Before.SHA256, it.After.SHA256, nil)
 		if err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
@@ -954,7 +1023,7 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		}
 		seq := nextSeq
 		fx.report(opStart, 0, seq, PhasePrepared)
-		ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, opStart, 0, nil, nil, &gen)
+		ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opStart, 0, nil, nil, &gen)
 		if err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
@@ -966,10 +1035,10 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 
 		ok, err := completeStartIntent(ctx, fx, jDir, gen)
 		if err != nil || !ok {
-			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 		}
 		fx.report(opStart, 0, seq, PhaseEffectDone)
-		if _, err = appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &gen); err != nil {
+		if _, err = fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &gen); err != nil {
 			writeRefusal(errOut, err.Error())
 			return 1
 		}
@@ -977,24 +1046,28 @@ func runForward(ctx context.Context, o Options, fx Effects, out, errOut io.Write
 		nextSeq++
 	} else if m.EndState == endStateKeepStopped {
 		if err := verifyForwardEndState(ctx, fx, jDir, m, ""); err != nil {
-			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events)
+			return triggerReverseAuto(ctx, o, fx, out, errOut, jDir, m, events, err)
 		}
 	}
 
 	seq := nextSeq
 	fx.report(opCommit, 0, seq, PhasePrepared)
-	if _, err := appendJournalEvent(jDir, nextSeq, actionIntent, opCommit, 0, nil, nil, nil); err != nil {
+	if _, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opCommit, 0, nil, nil, nil); err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
 	}
 	fx.report(opCommit, 0, seq, PhaseIntentDurable)
 	nextSeq++
 	fx.report(opCommit, 0, seq, PhaseEffectDone)
-	if _, err := appendJournalEvent(jDir, nextSeq, actionDone, opCommit, 0, nil, nil, nil); err != nil {
+	if _, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opCommit, 0, nil, nil, nil); err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
 	}
 	fx.report(opCommit, 0, seq, PhaseResultDurable)
+	if err := fx.storage.check(); err != nil {
+		writeRefusal(errOut, err.Error())
+		return 1
+	}
 	_, _ = fmt.Fprintf(out, "migration committed: %s\n", m.EndState)
 	return 0
 }
@@ -1010,10 +1083,13 @@ func collectLinkTargets(items []journalItem) map[uint64]string {
 }
 
 func resolveInterruptedForwardItem(ctx context.Context, fx Effects, jDir, endState string, it *journalItem, linkTargets map[uint64]string) (bool, error) {
-	if matchesItemImage(it.Target, it.After) {
+	if err := fx.storage.checkSettings(it); err != nil {
+		return false, err
+	}
+	if fx.storage.matchesImage(it.Target, it.After) {
 		return true, nil
 	}
-	if matchesItemImage(it.Target, it.Before) {
+	if fx.storage.matchesImage(it.Target, it.Before) {
 		if err := applyForwardItem(ctx, fx, jDir, endState, it, linkTargets); err != nil {
 			return false, err
 		}
@@ -1023,43 +1099,46 @@ func resolveInterruptedForwardItem(ctx context.Context, fx Effects, jDir, endSta
 }
 
 func applyForwardItem(ctx context.Context, fx Effects, jDir, endState string, it *journalItem, linkTargets map[uint64]string) error {
+	if err := errors.Join(fx.storage.check(), fx.storage.checkSettings(it)); err != nil {
+		return err
+	}
 	idStr := strconv.FormatUint(it.ID, 10)
 	switch it.Role {
 	case roleStable:
 		if sameImage(it.Before, it.After) {
-			if !matchesItemImage(it.Target, it.Before) {
+			if !fx.storage.matchesImage(it.Target, it.Before) {
 				return errors.New("stable binary changed before install")
 			}
 			return nil
 		}
 		afterBlob := filepath.Join(jDir, "after", idStr)
-		if err := verifyBlobDigest(afterBlob, it.After.SHA256, maxBinaryFile); err != nil {
+		if err := fx.storage.verifyBlobDigest(afterBlob, it.After.SHA256, maxBinaryFile); err != nil {
 			return err
 		}
 		return fx.Install(ctx, afterBlob, it.Target, jDir)
 	case roleLauncher, roleUpdater, roleBreadcrumb:
 		if it.Role == roleBreadcrumb && sameImage(it.Before, it.After) {
-			if !matchesItemImage(it.Target, it.Before) {
+			if !fx.storage.matchesImage(it.Target, it.Before) {
 				return errors.New("protected breadcrumb changed during migration")
 			}
 			return nil
 		}
-		data, err := readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
+		data, err := fx.storage.readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
 		if err != nil {
 			return err
 		}
-		return atomicReplaceRegular(it.Target, data, fs.FileMode(it.After.Mode))
+		return fx.storage.replaceRegular(it.Target, data, fs.FileMode(it.After.Mode))
 	case roleSettings:
-		data, err := readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
+		data, err := fx.storage.readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
 		if err != nil {
 			return err
 		}
 		if it.LinkGroup > 0 {
 			if leader, ok := linkTargets[it.LinkGroup]; ok && leader != "" {
-				return atomicReplaceHardLink(leader, it.Target)
+				return fx.storage.replaceHardLink(leader, it.Target)
 			}
 		}
-		if err := atomicReplaceRegular(it.Target, data, fs.FileMode(it.After.Mode)); err != nil {
+		if err := fx.storage.replaceRegular(it.Target, data, fs.FileMode(it.After.Mode)); err != nil {
 			return err
 		}
 		if it.LinkGroup > 0 {
@@ -1068,19 +1147,19 @@ func applyForwardItem(ctx context.Context, fx Effects, jDir, endState string, it
 		return nil
 	case roleMarker:
 		if endState == endStateStart || it.After.Kind == kindAbsent {
-			if err := os.Remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := fx.storage.remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
-			return fsyncDirIfExists(filepath.Dir(it.Target))
+			return fx.storage.syncDirectoryIfExists(filepath.Dir(it.Target))
 		}
 		if sameImage(it.Before, it.After) {
 			return nil
 		}
-		data, err := readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
+		data, err := fx.storage.readVerifiedBlob(filepath.Join(jDir, "after", idStr), it.After.SHA256, maxJournalFile)
 		if err != nil {
 			return err
 		}
-		return atomicReplaceRegular(it.Target, data, fs.FileMode(it.After.Mode))
+		return fx.storage.replaceRegular(it.Target, data, fs.FileMode(it.After.Mode))
 	}
 	return fmt.Errorf("unknown item role %q", it.Role)
 }
@@ -1148,8 +1227,16 @@ func verifyForwardEndState(ctx context.Context, fx Effects, jDir string, m *jour
 	return nil
 }
 
-func triggerReverseAuto(ctx context.Context, o Options, fx Effects, out, errOut io.Writer, jDir string, m *journalManifest, events []byte) int {
-	rawManifest, err := os.ReadFile(filepath.Join(jDir, manifestName))
+func triggerReverseAuto(ctx context.Context, o Options, fx Effects, out, errOut io.Writer, jDir string, m *journalManifest, events []byte, cause error) int {
+	if errors.Is(cause, configanchor.ErrChanged) {
+		writeRefusal(errOut, cause.Error())
+		return 1
+	}
+	if err := fx.storage.check(); err != nil {
+		writeRefusal(errOut, err.Error())
+		return 1
+	}
+	rawManifest, err := fx.storage.readFile(filepath.Join(jDir, manifestName))
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1161,7 +1248,7 @@ func triggerReverseAuto(ctx context.Context, o Options, fx Effects, out, errOut 
 	}
 	nextSeq := uint64(len(parsed)) + 1
 	fx.report(opReverseAuto, 0, nextSeq, PhasePrepared)
-	ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, opReverseAuto, 0, nil, nil, nil)
+	ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opReverseAuto, 0, nil, nil, nil)
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1169,7 +1256,7 @@ func triggerReverseAuto(ctx context.Context, o Options, fx Effects, out, errOut 
 	fx.report(opReverseAuto, 0, nextSeq, PhaseIntentDurable)
 	events = append(events, ev...)
 	fx.report(opReverseAuto, 0, nextSeq, PhaseEffectDone)
-	ev, err = appendJournalEvent(jDir, nextSeq+1, actionDone, opReverseAuto, 0, nil, nil, nil)
+	ev, err = fx.storage.appendJournalEvent(jDir, nextSeq+1, actionDone, opReverseAuto, 0, nil, nil, nil)
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1179,8 +1266,8 @@ func triggerReverseAuto(ctx context.Context, o Options, fx Effects, out, errOut 
 	return runRollback(ctx, o, fx, out, errOut, jDir, m, events, true)
 }
 
-func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writer, jDir string, _ *journalManifest, events []byte, automatic bool) int {
-	rawManifest, err := os.ReadFile(filepath.Join(jDir, manifestName))
+func runRollback(ctx context.Context, o Options, fx Effects, out, errOut io.Writer, jDir string, _ *journalManifest, events []byte, automatic bool) int {
+	rawManifest, err := fx.storage.readFile(filepath.Join(jDir, manifestName))
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1188,6 +1275,10 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 	m, r, parsed, err := replayJournal(rawManifest, events)
 	if err != nil {
 		writeRefusal(errOut, "journal is inconsistent")
+		return 1
+	}
+	if err := fx.storage.validateTargets(o, m.Items); err != nil {
+		writeJournalRefusal(errOut, err)
 		return 1
 	}
 	nextSeq := uint64(len(parsed)) + 1
@@ -1198,7 +1289,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 		switch in.Op {
 		case opReverse, opReverseAuto:
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			ev, err := appendJournalEvent(jDir, nextSeq, actionDone, in.Op, 0, nil, nil, nil)
+			ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, in.Op, 0, nil, nil, nil)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1207,7 +1298,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 			events = append(events, ev...)
 		case opCommit:
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opSkip, 0, nil, nil, nil)
+			ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opSkip, 0, nil, nil, nil)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1216,19 +1307,23 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 			events = append(events, ev...)
 		case opInstall, opPublish, opSettings, opMarker:
 			it := &m.Items[r.forward]
+			if err := fx.storage.checkSettings(it); err != nil {
+				writeRefusal(errOut, err.Error())
+				return 1
+			}
 			switch {
-			case matchesItemImage(it.Target, it.After):
+			case fx.storage.matchesImage(it.Target, it.After):
 				fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-				ev, err := appendJournalEvent(jDir, nextSeq, actionDone, in.Op, in.Item, in.Pre, in.Post, nil)
+				ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, in.Op, in.Item, in.Pre, in.Post, nil)
 				if err != nil {
 					writeRefusal(errOut, err.Error())
 					return 1
 				}
 				fx.report(in.Op, in.Item, in.Seq, PhaseResultDurable)
 				events = append(events, ev...)
-			case matchesItemImage(it.Target, it.Before):
+			case fx.storage.matchesImage(it.Target, it.Before):
 				fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-				ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opSkip, in.Item, in.Pre, in.Post, nil)
+				ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opSkip, in.Item, in.Pre, in.Post, nil)
 				if err != nil {
 					writeRefusal(errOut, err.Error())
 					return 1
@@ -1268,7 +1363,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 					return 1
 				}
 				fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-				ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &r.generation)
+				ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStart, 0, nil, nil, &r.generation)
 				if err != nil {
 					writeRefusal(errOut, err.Error())
 					return 1
@@ -1277,7 +1372,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 				events = append(events, ev...)
 			} else {
 				fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-				ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opSkip, 0, nil, nil, &r.generation)
+				ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opSkip, 0, nil, nil, &r.generation)
 				if err != nil {
 					writeRefusal(errOut, err.Error())
 					return 1
@@ -1288,7 +1383,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 				if obsRec != (procinfo.Record{}) {
 					stopSeq := nextSeq
 					fx.report(opStop, 0, stopSeq, PhasePrepared)
-					ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, opStop, 0, nil, nil, &r.generation)
+					ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opStop, 0, nil, nil, &r.generation)
 					if err != nil {
 						writeRefusal(errOut, err.Error())
 						return 1
@@ -1308,7 +1403,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 						}
 					}
 					fx.report(opStop, 0, stopSeq, PhaseEffectDone)
-					ev, err = appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
+					ev, err = fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
 					if err != nil {
 						writeRefusal(errOut, err.Error())
 						return 1
@@ -1339,7 +1434,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 				}
 			}
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			ev, err := appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
+			ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1375,7 +1470,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 		if r.start == startDone || obsRec != (procinfo.Record{}) {
 			stopSeq := nextSeq
 			fx.report(opStop, 0, stopSeq, PhasePrepared)
-			ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, opStop, 0, nil, nil, &r.generation)
+			ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opStop, 0, nil, nil, &r.generation)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1399,7 +1494,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 				}
 			}
 			fx.report(opStop, 0, stopSeq, PhaseEffectDone)
-			ev, err = appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
+			ev, err = fx.storage.appendJournalEvent(jDir, nextSeq, actionDone, opStop, 0, nil, nil, &r.generation)
 			if err != nil {
 				writeRefusal(errOut, err.Error())
 				return 1
@@ -1426,7 +1521,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 	for r.restored < len(r.effected) {
 		it := r.restoreItem()
 		if it.LinkGroup > 0 && !brokenGroups[it.LinkGroup] && restoredGroupTarget[it.LinkGroup] == "" {
-			if !linkGroupIntact(m, r.effected, it.LinkGroup) {
+			if !linkGroupIntact(m, r.effected, it.LinkGroup, fx.storage) {
 				brokenGroups[it.LinkGroup] = true
 			}
 		}
@@ -1450,7 +1545,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 
 	// 4. Terminal rolled-back pair.
 	fx.report(opRolledBack, 0, nextSeq, PhasePrepared)
-	ev, err := appendJournalEvent(jDir, nextSeq, actionIntent, opRolledBack, 0, nil, nil, nil)
+	ev, err := fx.storage.appendJournalEvent(jDir, nextSeq, actionIntent, opRolledBack, 0, nil, nil, nil)
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1458,7 +1553,7 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 	fx.report(opRolledBack, 0, nextSeq, PhaseIntentDurable)
 	events = append(events, ev...)
 	fx.report(opRolledBack, 0, nextSeq, PhaseEffectDone)
-	ev, err = appendJournalEvent(jDir, nextSeq+1, actionDone, opRolledBack, 0, nil, nil, nil)
+	ev, err = fx.storage.appendJournalEvent(jDir, nextSeq+1, actionDone, opRolledBack, 0, nil, nil, nil)
 	if err != nil {
 		writeRefusal(errOut, err.Error())
 		return 1
@@ -1471,6 +1566,10 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 		writeRefusal(errOut, "journal is inconsistent")
 		return 1
 	}
+	if err := fx.storage.check(); err != nil {
+		writeRefusal(errOut, err.Error())
+		return 1
+	}
 	if automatic {
 		emitRollbackNotices(m, parsed, errOut)
 		_, _ = io.WriteString(errOut, "model-gateway: migration failed; changes rolled back.\n")
@@ -1479,7 +1578,8 @@ func runRollback(ctx context.Context, _ Options, fx Effects, out, errOut io.Writ
 	return replayTerminalRollback(m, parsed, out, errOut)
 }
 
-func linkGroupIntact(m *journalManifest, effected []int, group uint64) bool {
+func linkGroupIntact(m *journalManifest, effected []int, group uint64, scopes ...*migrationStorage) bool {
+	storage := onlyStorage(scopes)
 	var haveID bool
 	var wantDev uint64
 	var wantIno uint64
@@ -1489,7 +1589,7 @@ func linkGroupIntact(m *journalManifest, effected []int, group uint64) bool {
 			continue
 		}
 		var st unix.Stat_t
-		if err := unix.Lstat(it.Target, &st); err != nil {
+		if err := errors.Join(storage.checkSettings(it), storage.lstat(it.Target, &st)); err != nil {
 			return false
 		}
 		if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
@@ -1513,7 +1613,7 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 	binPath := filepath.Join(restoreDir, strconv.FormatUint(seq, 10)+".bin")
 
 	// Check entry topology and non-regular replacements without following unexpected links.
-	entryType, linkText, isNonRegularOrBadLink, err := inspectEntryForRestore(it)
+	entryType, linkText, isNonRegularOrBadLink, err := inspectEntryForRestore(it, fx.storage)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1532,20 +1632,20 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 			return nil, "", err
 		}
 		raw = append(raw, '\n')
-		if err := writePrivateFile(planPath, raw, 0o600); err != nil {
+		if err := fx.storage.writePrivate(planPath, raw, 0o600); err != nil {
 			return nil, "", err
 		}
-		if err := fsyncDir(restoreDir); err != nil {
+		if err := fx.storage.syncDirectory(restoreDir); err != nil {
 			return nil, "", err
 		}
 		fx.report(opRestore, it.ID, seq, PhasePrepared)
-		ev1, err := appendJournalEvent(jDir, seq, actionIntent, opRestore, it.ID, nil, nil, nil)
+		ev1, err := fx.storage.appendJournalEvent(jDir, seq, actionIntent, opRestore, it.ID, nil, nil, nil)
 		if err != nil {
 			return nil, "", err
 		}
 		fx.report(opRestore, it.ID, seq, PhaseIntentDurable)
 		fx.report(opRestore, it.ID, seq, PhaseEffectDone)
-		ev2, err := appendJournalEvent(jDir, seq+1, actionDone, opConflict, it.ID, nil, nil, nil)
+		ev2, err := fx.storage.appendJournalEvent(jDir, seq+1, actionDone, opConflict, it.ID, nil, nil, nil)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1553,7 +1653,7 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 		return append(ev1, ev2...), "", nil
 	}
 
-	curImg, curData, _, _, err := inspectRegularOrAbsent(it.Target, maxBinaryFile)
+	curImg, curData, _, _, err := fx.storage.inspectImage(it.Target, maxBinaryFile)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1579,10 +1679,10 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 		if sameImage(curImg, it.After) {
 			plan := restorePlan{Result: "exact", Input: &curImg, Output: &it.Before, Target: it.Target, Link: it.Link}
 			ev, err := recordExactOrSkipRestore(fx, jDir, restoreDir, planPath, seq, it.ID, curImg.SHA256, it.Before.SHA256, plan, func() error {
-				if err := os.Remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if err := fx.storage.remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
-				return fsyncDir(filepath.Dir(it.Target))
+				return fx.storage.syncDirectory(filepath.Dir(it.Target))
 			})
 			return ev, "", err
 		}
@@ -1596,32 +1696,32 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 	if it.Role == roleStable {
 		maxSz = int64(maxBinaryFile)
 	}
-	beforeData, err := readVerifiedBlob(beforeBlob, it.Before.SHA256, maxSz)
+	beforeData, err := fx.storage.readVerifiedBlob(beforeBlob, it.Before.SHA256, maxSz)
 	if err != nil {
 		return nil, "", err
 	}
 
 	if sameImage(curImg, it.After) {
 		plan := restorePlan{Result: "exact", Input: &curImg, Output: &it.Before, Target: it.Target, Link: it.Link}
-		if err := writePrivateFile(binPath, beforeData, 0o600); err != nil {
+		if err := fx.storage.writePrivate(binPath, beforeData, 0o600); err != nil {
 			return nil, "", err
 		}
 		ev, err := recordExactOrSkipRestore(fx, jDir, restoreDir, planPath, seq, it.ID, curImg.SHA256, it.Before.SHA256, plan, func() error {
 			if groupTarget != "" {
-				return atomicReplaceHardLink(groupTarget, it.Target)
+				return fx.storage.replaceHardLink(groupTarget, it.Target)
 			}
-			return atomicReplaceRegular(it.Target, beforeData, fs.FileMode(it.Before.Mode))
+			return fx.storage.replaceRegular(it.Target, beforeData, fs.FileMode(it.Before.Mode))
 		})
 		return ev, it.Target, err
 	}
 	if sameImage(curImg, it.Before) {
 		plan := restorePlan{Result: "exact", Input: &curImg, Output: &it.Before, Target: it.Target, Link: it.Link}
-		if err := writePrivateFile(binPath, beforeData, 0o600); err != nil {
+		if err := fx.storage.writePrivate(binPath, beforeData, 0o600); err != nil {
 			return nil, "", err
 		}
 		ev, err := recordExactOrSkipRestore(fx, jDir, restoreDir, planPath, seq, it.ID, curImg.SHA256, it.Before.SHA256, plan, func() error {
 			if groupTarget != "" {
-				return atomicReplaceHardLink(groupTarget, it.Target)
+				return fx.storage.replaceHardLink(groupTarget, it.Target)
 			}
 			return nil
 		})
@@ -1633,11 +1733,14 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 	}
 
 	if it.Role == roleSettings {
-		afterData, err := readVerifiedBlob(filepath.Join(jDir, "after", strconv.FormatUint(it.ID, 10)), it.After.SHA256, maxJournalFile)
+		afterData, err := fx.storage.readVerifiedBlob(filepath.Join(jDir, "after", strconv.FormatUint(it.ID, 10)), it.After.SHA256, maxJournalFile)
 		if err != nil {
 			return nil, "", err
 		}
 		merged, ok, err := fx.RestoreHooks(it.Path, curData, beforeData, afterData)
+		if checkErr := fx.storage.check(); checkErr != nil {
+			return nil, "", checkErr
+		}
 		if err == nil && ok {
 			mergedDigest := sha256Hex(merged)
 			outImg := journalImage{Kind: kindRegular, Mode: curImg.Mode, SHA256: &mergedDigest}
@@ -1647,32 +1750,32 @@ func planAndApplyRestore(fx Effects, jDir string, seq uint64, it *journalItem, g
 				return nil, "", err
 			}
 			raw = append(raw, '\n')
-			if err := writePrivateFile(binPath, merged, 0o600); err != nil {
+			if err := fx.storage.writePrivate(binPath, merged, 0o600); err != nil {
 				return nil, "", err
 			}
-			if err := writePrivateFile(planPath, raw, 0o600); err != nil {
+			if err := fx.storage.writePrivate(planPath, raw, 0o600); err != nil {
 				return nil, "", err
 			}
-			if err := fsyncDir(restoreDir); err != nil {
+			if err := fx.storage.syncDirectory(restoreDir); err != nil {
 				return nil, "", err
 			}
 			fx.report(opRestore, it.ID, seq, PhasePrepared)
-			ev1, err := appendJournalEvent(jDir, seq, actionIntent, opRestore, it.ID, curImg.SHA256, outImg.SHA256, nil)
+			ev1, err := fx.storage.appendJournalEvent(jDir, seq, actionIntent, opRestore, it.ID, curImg.SHA256, outImg.SHA256, nil)
 			if err != nil {
 				return nil, "", err
 			}
 			fx.report(opRestore, it.ID, seq, PhaseIntentDurable)
 			if groupTarget != "" {
-				if err := atomicReplaceHardLink(groupTarget, it.Target); err != nil {
+				if err := fx.storage.replaceHardLink(groupTarget, it.Target); err != nil {
 					return nil, "", err
 				}
 			} else if !bytes.Equal(merged, curData) {
-				if err := atomicReplaceRegular(it.Target, merged, fs.FileMode(outImg.Mode)); err != nil {
+				if err := fx.storage.replaceRegular(it.Target, merged, fs.FileMode(outImg.Mode)); err != nil {
 					return nil, "", err
 				}
 			}
 			fx.report(opRestore, it.ID, seq, PhaseEffectDone)
-			ev2, err := appendJournalEvent(jDir, seq+1, actionDone, opPreserved, it.ID, curImg.SHA256, outImg.SHA256, nil)
+			ev2, err := fx.storage.appendJournalEvent(jDir, seq+1, actionDone, opPreserved, it.ID, curImg.SHA256, outImg.SHA256, nil)
 			if err != nil {
 				return nil, "", err
 			}
@@ -1691,20 +1794,20 @@ func recordNoWriteConflict(fx Effects, jDir, restoreDir, planPath string, seq, i
 		return nil, "", err
 	}
 	raw = append(raw, '\n')
-	if err := writePrivateFile(planPath, raw, 0o600); err != nil {
+	if err := fx.storage.writePrivate(planPath, raw, 0o600); err != nil {
 		return nil, "", err
 	}
-	if err := fsyncDir(restoreDir); err != nil {
+	if err := fx.storage.syncDirectory(restoreDir); err != nil {
 		return nil, "", err
 	}
 	fx.report(opRestore, itemID, seq, PhasePrepared)
-	ev1, err := appendJournalEvent(jDir, seq, actionIntent, opRestore, itemID, digest, digest, nil)
+	ev1, err := fx.storage.appendJournalEvent(jDir, seq, actionIntent, opRestore, itemID, digest, digest, nil)
 	if err != nil {
 		return nil, "", err
 	}
 	fx.report(opRestore, itemID, seq, PhaseIntentDurable)
 	fx.report(opRestore, itemID, seq, PhaseEffectDone)
-	ev2, err := appendJournalEvent(jDir, seq+1, actionDone, opConflict, itemID, digest, digest, nil)
+	ev2, err := fx.storage.appendJournalEvent(jDir, seq+1, actionDone, opConflict, itemID, digest, digest, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1718,14 +1821,14 @@ func recordExactOrSkipRestore(fx Effects, jDir, restoreDir, planPath string, seq
 		return nil, err
 	}
 	raw = append(raw, '\n')
-	if err := writePrivateFile(planPath, raw, 0o600); err != nil {
+	if err := fx.storage.writePrivate(planPath, raw, 0o600); err != nil {
 		return nil, err
 	}
-	if err := fsyncDir(restoreDir); err != nil {
+	if err := fx.storage.syncDirectory(restoreDir); err != nil {
 		return nil, err
 	}
 	fx.report(opRestore, itemID, seq, PhasePrepared)
-	ev1, err := appendJournalEvent(jDir, seq, actionIntent, opRestore, itemID, pre, post, nil)
+	ev1, err := fx.storage.appendJournalEvent(jDir, seq, actionIntent, opRestore, itemID, pre, post, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1734,7 +1837,7 @@ func recordExactOrSkipRestore(fx Effects, jDir, restoreDir, planPath string, seq
 		return nil, err
 	}
 	fx.report(opRestore, itemID, seq, PhaseEffectDone)
-	ev2, err := appendJournalEvent(jDir, seq+1, actionDone, opRestore, itemID, pre, post, nil)
+	ev2, err := fx.storage.appendJournalEvent(jDir, seq+1, actionDone, opRestore, itemID, pre, post, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1772,7 +1875,7 @@ func completeOpenRestoreIntent(fx Effects, jDir string, in journalEvent, it *jou
 	planPath := filepath.Join(restoreDir, strconv.FormatUint(in.Seq, 10)+".json")
 	binPath := filepath.Join(restoreDir, strconv.FormatUint(in.Seq, 10)+".bin")
 
-	raw, _, _, _, err := readBoundedRegularPath(planPath, maxJournalFile)
+	raw, _, _, _, err := fx.storage.readRegular(planPath, maxJournalFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1784,7 +1887,7 @@ func completeOpenRestoreIntent(fx Effects, jDir string, in journalEvent, it *jou
 	}
 	if head.Result == opConflict {
 		fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-		return appendJournalEvent(jDir, in.Seq+1, actionDone, opConflict, in.Item, in.Pre, in.Post, nil)
+		return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, opConflict, in.Item, in.Pre, in.Post, nil)
 	}
 	var plan restorePlan
 	if err := json.Unmarshal(bytes.TrimSuffix(raw, []byte{'\n'}), &plan); err != nil || plan.Output == nil {
@@ -1795,64 +1898,68 @@ func completeOpenRestoreIntent(fx Effects, jDir string, in journalEvent, it *jou
 		doneOp = opPreserved
 	}
 
-	_, _, isNonRegularOrBadLink, err := inspectEntryForRestore(it)
+	_, _, isNonRegularOrBadLink, err := inspectEntryForRestore(it, fx.storage)
 	if err != nil {
 		return nil, err
 	}
 	if isNonRegularOrBadLink {
 		fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-		return appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
+		return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
 	}
 
-	curImg, _, curDev, curIno, err := inspectRegularOrAbsent(it.Target, maxBinaryFile)
+	curImg, _, curDev, curIno, err := fx.storage.inspectImage(it.Target, maxBinaryFile)
 	if err != nil {
 		return nil, err
 	}
 	if groupTarget != "" && plan.Output.Kind != kindAbsent {
-		grpImg, _, grpDev, grpIno, err := inspectRegularOrAbsent(groupTarget, maxBinaryFile)
+		grpImg, _, grpDev, grpIno, err := fx.storage.inspectImage(groupTarget, maxBinaryFile)
 		if err != nil {
 			return nil, err
 		}
 		if !sameImage(grpImg, *plan.Output) || (plan.Input != nil && !sameImage(curImg, *plan.Input) && !sameImage(curImg, *plan.Output)) {
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			return appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
+			return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, opSuperseded, in.Item, in.Pre, in.Post, nil)
 		}
 		if curImg.Kind == kindRegular && sameImage(curImg, *plan.Output) && curDev == grpDev && curIno == grpIno {
 			fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-			return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+			return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 		}
-		if err := atomicReplaceHardLink(groupTarget, it.Target); err != nil {
+		if err := fx.storage.replaceHardLink(groupTarget, it.Target); err != nil {
 			return nil, err
 		}
 		fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-		return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+		return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 	}
 	if sameImage(curImg, *plan.Output) {
 		fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-		return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+		return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 	}
 	if plan.Output.Kind == kindAbsent {
-		if err := os.Remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := fx.storage.remove(it.Target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		if err := fsyncDir(filepath.Dir(it.Target)); err != nil {
+		if err := fx.storage.syncDirectory(filepath.Dir(it.Target)); err != nil {
 			return nil, err
 		}
 		fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-		return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+		return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 	}
-	data, err := readVerifiedBlob(binPath, plan.Output.SHA256, maxBinaryFile)
+	data, err := fx.storage.readVerifiedBlob(binPath, plan.Output.SHA256, maxBinaryFile)
 	if err != nil {
 		return nil, err
 	}
-	if err := atomicReplaceRegular(it.Target, data, fs.FileMode(plan.Output.Mode)); err != nil {
+	if err := fx.storage.replaceRegular(it.Target, data, fs.FileMode(plan.Output.Mode)); err != nil {
 		return nil, err
 	}
 	fx.report(in.Op, in.Item, in.Seq, PhaseEffectDone)
-	return appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
+	return fx.storage.appendJournalEvent(jDir, in.Seq+1, actionDone, doneOp, in.Item, in.Pre, in.Post, nil)
 }
 
-func inspectEntryForRestore(it *journalItem) (entryType string, linkText *string, conflict bool, err error) {
+func inspectEntryForRestore(it *journalItem, scopes ...*migrationStorage) (entryType string, linkText *string, conflict bool, err error) {
+	storage := onlyStorage(scopes)
+	if err := storage.check(); err != nil {
+		return "", nil, false, err
+	}
 	pathsToCheck := []journalAlias{{Path: it.Path, Link: it.Link}}
 	pathsToCheck = append(pathsToCheck, it.Aliases...)
 
@@ -1884,7 +1991,13 @@ func inspectEntryForRestore(it *journalItem) (entryType string, linkText *string
 		}
 	}
 	var st unix.Stat_t
-	err = unix.Lstat(it.Target, &st)
+	if err := storage.checkSettings(it); err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, configanchor.ErrChanged) && storage.check() == nil {
+			return "other", nil, true, nil
+		}
+		return "", nil, false, err
+	}
+	err = storage.lstat(it.Target, &st)
 	if errors.Is(err, unix.ENOENT) {
 		return "", nil, false, nil
 	}
@@ -1959,7 +2072,10 @@ func emitRollbackNotices(m *journalManifest, events []journalEvent, errOut io.Wr
 	return hasConflict
 }
 
-func appendJournalEvent(jDir string, seq uint64, action, op string, item uint64, pre, post, generation *string) ([]byte, error) {
+func (s *migrationStorage) appendJournalEvent(jDir string, seq uint64, action, op string, item uint64, pre, post, generation *string) ([]byte, error) {
+	if err := s.guardJournal(jDir); err != nil {
+		return nil, err
+	}
 	ev := journalEvent{
 		Seq:        seq,
 		Action:     action,
@@ -1975,7 +2091,7 @@ func appendJournalEvent(jDir string, seq uint64, action, op string, item uint64,
 	}
 	line = append(line, '\n')
 	p := filepath.Join(jDir, eventsName)
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := s.openEvent(p, os.O_WRONLY|os.O_APPEND)
 	if err != nil {
 		return nil, err
 	}
@@ -2024,9 +2140,13 @@ func readBoundedRegularPath(path string, limit int64) ([]byte, fs.FileMode, uint
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }()
+	return readMigrationFile(f, limit)
+}
 
+func readMigrationFile(f *os.File, limit int64) ([]byte, fs.FileMode, uint64, uint64, error) {
+	path, fd := f.Name(), int(f.Fd())
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := migrationRetry(func() error { return unix.Fstat(fd, &st) }); err != nil {
 		return nil, 0, 0, 0, &os.PathError{Op: "fstat", Path: path, Err: err}
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {

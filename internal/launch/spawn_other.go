@@ -33,3 +33,7 @@ func (unsupportedLaunchError) Unwrap() error {
 func SpawnDetached(exe string, env []string, logPath string) (int, error) {
 	return 0, unsupportedLaunchError{}
 }
+
+func (Gateway) spawnAnchored(string, []string, string) (int, error) {
+	return 0, unsupportedLaunchError{}
+}

@@ -363,11 +363,26 @@ func openWriteParent(path string) (*directory, string, error) {
 }
 
 func openSettingsParent(path string, create bool) (*directory, string, error) {
+	return openSettingsParentAt(path, create, nil)
+}
+
+func openSettingsParentAt(path string, create bool, parent *Dir) (*directory, string, error) {
 	// A restricted name may be an existing symlink to a valid destination,
 	// but a missing parent can never contain such a link. Do not create it.
 	_, leaf := filepath.Split(path)
 	canStage := validWriteBase(leaf)
-	d, base, err := openParent(nil, path, create && canStage)
+	var d *directory
+	var base string
+	var err error
+	if parent == nil {
+		d, base, err = openParent(nil, path, create && canStage)
+	} else {
+		var dup *Dir
+		dup, err = DupDir(parent.root.handle)
+		if err == nil {
+			d, base = &dup.root, leaf
+		}
+	}
 	if err != nil {
 		if !canStage && errors.Is(err, fs.ErrNotExist) {
 			return nil, "", &DestinationError{path}

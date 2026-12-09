@@ -163,7 +163,23 @@ func strictRegistry(data []byte) (recorded, error) {
 // writeRegistry replaces the registry atomically with mode 0600, creating the state directory as the source's
 // mkdirSync does (lib/settings-wiring.js:201-204).
 func writeRegistry(file string, projects []string) error {
-	dir, err := atomicfile.OpenDirCreate(filepath.Dir(file), 0o777)
+	return Store{}.writeRegistry(file, projects)
+}
+
+func (s Store) writeRegistry(file string, projects []string) error {
+	var dir *atomicfile.Dir
+	var err error
+	if s.anchor != nil && filepath.Dir(file) == s.anchor.GatewayPath() {
+		if err := s.anchor.Check(); err != nil {
+			return err
+		}
+		if s.anchor.Gateway() == nil {
+			return fs.ErrNotExist
+		}
+		dir, err = atomicfile.DupDir(s.anchor.Gateway())
+	} else {
+		dir, err = atomicfile.OpenDirCreate(filepath.Dir(file), 0o777)
+	}
 	if err != nil {
 		return err
 	}
@@ -173,6 +189,12 @@ func writeRegistry(file string, projects []string) error {
 	}{append([]string{}, projects...)})
 	if err != nil {
 		return err
+	}
+	if s.anchor != nil {
+		if err := s.anchor.Check(); err != nil {
+			return err
+		}
+		return dir.WriteFile(filepath.Base(file), data, 0o600, atomicfile.Guarded(s.anchor.Check))
 	}
 	return dir.WriteFile(filepath.Base(file), data, 0o600)
 }
@@ -317,6 +339,9 @@ func (s Store) reportContext(ctx context.Context, readOnly bool) ([]Registration
 		projects := projectsOf(wirings)
 		if rec.rewrite || !sameProjects(rec.projects, projects) {
 			write := writeRegistry
+			if s.anchor != nil {
+				write = s.writeRegistry
+			}
 			if s.registryWriter != nil {
 				write = s.registryWriter
 			}
@@ -480,6 +505,9 @@ func (s Store) recordProject(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	write := writeRegistry
+	if s.anchor != nil {
+		write = s.writeRegistry
+	}
 	if s.registryWriter != nil {
 		write = s.registryWriter
 	}
@@ -544,13 +572,24 @@ func applyPins(doc *document, stale []Entry) error {
 // and so gets the readiness hook unless the document disables all hooks; with a relative gateway home such a write
 // returns an error and is not made.
 func (s Store) SyncPins() (Changes, error) {
-	wirings, pruned, err := s.report(false)
+	return s.SyncPinsContext(context.Background())
+}
+
+// SyncPinsContext updates registered pins under the caller's operation context.
+func (s Store) SyncPinsContext(ctx context.Context) (Changes, error) {
+	wirings, pruned, err := s.reportContext(ctx, false)
 	if err != nil {
 		return Changes{}, err
 	}
 	r := Changes{Pruned: pruned}
 	for _, w := range wirings {
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
 		doc, err := readSettingsForWrite(w.File)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return r, ctxErr
+		}
 		if err != nil {
 			if errors.Is(err, errSnapshotTooLarge) {
 				return r, err
@@ -569,7 +608,7 @@ func (s Store) SyncPins() (Changes, error) {
 			continue
 		}
 		var skipped *Skipped
-		changed, err := s.writeSettingsInfo(w.File, func(doc *document, info fs.FileInfo) error {
+		changed, err := s.writeSettingsCheckedContext(ctx, w.File, func(doc *document, info fs.FileInfo) error {
 			skipped = nil
 			if info == nil || !s.ours(doc.envValue(baseURLKey)) {
 				return errUnchanged
@@ -583,7 +622,7 @@ func (s Store) SyncPins() (Changes, error) {
 				return errUnchanged
 			}
 			return applyPins(doc, stale)
-		})
+		}, nil)
 		if err != nil {
 			return r, err
 		}

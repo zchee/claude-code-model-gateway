@@ -39,9 +39,11 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/install"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/launch"
@@ -213,6 +215,26 @@ func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
 	}
 	stateDir = filepath.Clean(stateDir)
 
+	home, err := call.Paths.HomeDir()
+	if err != nil {
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		return 1
+	}
+	anchor, err := configanchor.Observe(home)
+	if err != nil {
+		gatewayHome, _ := call.Paths.GatewayHome()
+		_, _ = fmt.Fprintf(errStream, "model-gateway: %s\n", formatInstallError(&fs.PathError{Op: "verify", Path: gatewayHome, Err: err}))
+		return 1
+	}
+	defer func() { _ = anchor.Close() }()
+	ctx = configanchor.With(ctx, anchor)
+	if stateDir == anchor.GatewayPath() && anchor.Gateway() == nil {
+		if err := selfinstall.InitializeHome(ctx, anchor); err != nil {
+			_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+			return 1
+		}
+	}
+
 	lock := lifecycle.Lock{StateDir: stateDir, PID: os.Getpid(), Timeout: lc.LockTimeout}
 	exitCode := 0
 	if err := lock.With(ctx, func(lockCtx context.Context) error {
@@ -246,7 +268,7 @@ func runLocked(
 		return 0
 	}
 
-	allowed, eligErr := selfinstall.Eligible(call.Paths)
+	allowed, eligErr := selfinstall.EligibleIn(ctx, call.Paths)
 	if eligErr != nil {
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %s\n", formatInstallError(eligErr))
 		return 1
@@ -263,6 +285,9 @@ func runLocked(
 		Lookup:  call.Lookup,
 		Pins:    toWiringPins(pinData),
 	}
+	gatewayHome, _ := call.Paths.GatewayHome()
+	anchor := configanchor.From(ctx, gatewayHome)
+	store = store.WithConfigAnchor(anchor)
 	effRes, effErr := store.EffectiveBaseURL()
 	if effErr == nil && effRes.Winner != nil && effRes.Winner.Value == "http://api.anthropic.com" {
 		if !quiet {
@@ -336,9 +361,44 @@ func runLocked(
 		return abortAfterBuffer(err)
 	}
 	if cachePath, err := call.Paths.DiscoveryCachePath(); err == nil {
-		_, _ = store.CleanModelCache(cachePath, nil)
+		if _, err := store.CleanModelCache(cachePath, nil); errors.Is(err, configanchor.ErrChanged) {
+			return abortAfterBuffer(err)
+		}
 	}
-	sweepOldProxyBackups(filepath.Join(stateDir, "bin"))
+	stateAnchor := configanchor.From(ctx, stateDir)
+	proxyPath := proxyBinaryPath(stateDir)
+	var proxy *linkedProxy
+	switch {
+	case stateAnchor != nil && stateAnchor.Linked():
+		proxy, err = bindLinkedProxy(stateAnchor, proxyPath)
+		if err != nil {
+			return abortAfterBuffer(err)
+		}
+		defer proxy.close()
+		if proxy.bin != nil {
+			if err := sweepProxyBackupsAt(proxy.bin, proxy.check); errors.Is(err, configanchor.ErrChanged) {
+				return abortAfterBuffer(err)
+			}
+		}
+	case stateAnchor != nil:
+		if err := sweepScopedProxyBackups(stateAnchor); errors.Is(err, configanchor.ErrChanged) {
+			return abortAfterBuffer(err)
+		}
+	default:
+		sweepOldProxyBackups(filepath.Join(stateDir, "bin"))
+	}
+	check := func() error {
+		if proxy != nil {
+			return proxy.check()
+		}
+		if anchor != nil {
+			return anchor.Check()
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 
 	if err := store.Repair(func(msg string) {
 		emitNotice(msg, logStream)
@@ -346,31 +406,62 @@ func runLocked(
 		return abortAfterBuffer(err)
 	}
 
-	store = refreshCatalogPinsAndWiring(store, stateDir, logMsg)
+	if proxy != nil {
+		if err := proxy.check(); err != nil {
+			return abortAfterBuffer(err)
+		}
+	}
+	store, err = refreshCatalogPinsAndWiring(store, stateDir, logMsg, ctx)
+	if err != nil {
+		return abortAfterBuffer(err)
+	}
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 
 	wired, wiredErr := store.WiredMode()
 	effRes, effErr = store.EffectiveBaseURL()
 	isDefaultWired := wiredErr == nil && effErr == nil && wired != nil && wired.Mode == "default" && store.BypassedWiring(effRes) == nil
 
-	proxyPath := proxyBinaryPath(stateDir)
-	proxyInfo, proxyStatErr := os.Lstat(proxyPath)
+	var proxyInfo fs.FileInfo
+	var proxyStatErr error
+	if proxy == nil {
+		proxyInfo, proxyStatErr = os.Lstat(proxyPath)
+	} else {
+		if err := proxy.check(); err != nil {
+			return abortAfterBuffer(err)
+		}
+		proxyInfo = proxy.imageInfo
+		if proxyInfo == nil {
+			proxyStatErr = fs.ErrNotExist
+		}
+	}
 	proxyMissing := errors.Is(proxyStatErr, fs.ErrNotExist)
 
 	if !isDefaultWired {
+		msg, notice := unwiredMsg, false
 		if bypass := store.BypassedWiring(effRes); bypass != nil {
-			logMsg(fmt.Sprintf(
+			msg = fmt.Sprintf(
 				"Model Gateway is bypassed: process env ANTHROPIC_BASE_URL (<redacted>) shadows wired %s. A user-controlled Claude Code CLI launch can correct or unset ANTHROPIC_BASE_URL, then restart. If a host replaces it, use the supported Claude Code CLI on this wired project; Desktop routing is unsupported under forced overrides on Windows and macOS. Settings, parent, and User-scope edits cannot be promised to win.",
 				bypass.File,
-			))
+			)
 		} else if proxyMissing {
-			emitNotice(unwiredMsg, logStream)
+			notice = true
 		} else if siblingFile := findSiblingWiring(store, project); siblingFile != "" {
-			logMsg(fmt.Sprintf(
+			msg = fmt.Sprintf(
 				"Claude Code is not wired to model-gateway, so your ChatGPT/Codex models are missing from /model. A recorded project-local wiring exists at %s; run `\"%s\" env --write-project` to wire this project's .claude/settings.local.json, then restart Claude Code.",
 				siblingFile, stableCmd,
-			))
+			)
+		}
+		if proxy != nil {
+			if err := proxy.check(); err != nil {
+				return abortAfterBuffer(err)
+			}
+		}
+		if notice {
+			emitNotice(msg, logStream)
 		} else {
-			logMsg(unwiredMsg)
+			logMsg(msg)
 		}
 		flushQuiet()
 		return 0
@@ -379,6 +470,11 @@ func runLocked(
 	if proxyMissing {
 		msg := fmt.Sprintf("Codex dispatch refused: claude-code-proxy is missing. Run `\"%s\" setup`, then retry. No Anthropic fallback was used.", stableCmd)
 		if quiet {
+			if proxy != nil {
+				if err := proxy.check(); err != nil {
+					return abortAfterBuffer(err)
+				}
+			}
 			emitNotice(msg, errStream)
 			flushQuiet()
 			return 0
@@ -397,13 +493,28 @@ func runLocked(
 	if call.Environ != nil {
 		environ = call.Environ()
 	}
-	onDiskVer, verErr := probeProxyVersion(ctx, lc, proxyPath, environ)
+	probePath := proxyPath
+	if proxy != nil && lc.ProbeVersion == nil {
+		probePath = proxyBinaryPath(stateAnchor.PhysicalGateway())
+	}
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
+	onDiskVer, verErr := probeProxyVersion(ctx, lc, probePath, environ)
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 	if verErr == nil && onDiskVer != "" {
 		warnIfOldProxy(errStream, onDiskVer)
 	}
 
 	preserveRunning := false
 	if servingVer, hasMarker := readServingMarker(stateDir); hasMarker && onDiskVer != "" && servingVer != onDiskVer {
+		if proxy != nil {
+			if err := proxy.check(); err != nil {
+				return abortAfterBuffer(err)
+			}
+		}
 		var (
 			restarted  bool
 			restartErr error
@@ -413,6 +524,7 @@ func runLocked(
 		} else {
 			restarted, restartErr = restartProxyForVersionChange(ctx, effCall, stateDir)
 		}
+		restartErr = errors.Join(restartErr, check())
 		if restartErr != nil {
 			return abortAfterBuffer(restartErr)
 		}
@@ -432,13 +544,20 @@ func runLocked(
 	staleNoticeFn := func(msg string) {
 		emitNotice(msg, errStream)
 	}
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 	var outcome launch.Outcome
 	var startErr error
 	if lc.Start != nil {
+		if err := stateAnchor.CheckWorkerBirths(); err != nil {
+			return abortAfterBuffer(err)
+		}
 		outcome, startErr = lc.Start(ctx, effCall, req, staleNoticeFn)
 	} else {
 		startErr = errors.New("gateway start unavailable")
 	}
+	startErr = errors.Join(startErr, check())
 	if startErr != nil {
 		return abortAfterBuffer(startErr)
 	}
@@ -449,12 +568,15 @@ func runLocked(
 				if lc.AppendCutShort != nil {
 					_ = lc.AppendCutShort(ctx, stateDir, os.Getpid())
 				} else {
-					lifecycle.Files{StateDir: stateDir}.Record("ensure-hook-wait-cut-short", map[string]any{
+					(lifecycle.Files{StateDir: stateDir}).WithConfigAnchor(configanchor.From(ctx, stateDir)).Record("ensure-hook-wait-cut-short", map[string]any{
 						"component": "SessionStart",
 						"pid":       os.Getpid(),
 						"outcome":   "supervisor-started",
 					})
 				}
+			}
+			if err := check(); err != nil {
+				return abortAfterBuffer(err)
 			}
 			emitNotice("model-gateway is still starting; retry the Codex model in a few seconds", errStream)
 			flushQuiet()
@@ -483,10 +605,26 @@ func runLocked(
 	if err := runPickerGuardCheck(ctx, lc, effCall, stateDir, environ, store); err != nil {
 		emitNotice(err.Error(), logStream)
 	}
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return abortAfterBuffer(err)
+		}
+	}
 	_, _ = catalog.Refresh(ctx, effCall)
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return abortAfterBuffer(err)
+		}
+	}
 
 	snap, snapErr := readSnapshot(ctx, lc, effCall)
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 	if snapErr == nil {
 		if quiet && !snap.Codex.Ready && snap.Codex.Message != "" {
 			emitNotice(snap.Codex.Message, logStream)
@@ -500,6 +638,9 @@ func runLocked(
 		}
 	}
 
+	if err := check(); err != nil {
+		return abortAfterBuffer(err)
+	}
 	flushQuiet()
 	return 0
 }
@@ -756,7 +897,7 @@ func restartProxyForVersionChange(ctx context.Context, call cmdctx.Call, stateDi
 		return false, nil
 	}
 	authority := ownership.Authority{
-		Records: ownership.Store{Root: stateDir},
+		Records: (ownership.Store{Root: stateDir}).WithConfigAnchor(configanchor.From(ctx, stateDir)),
 		Probe:   new(procinfo.New(call.Lookup)),
 		Legacy:  legacyPredicateFromPaths(call.Paths),
 	}
@@ -885,6 +1026,162 @@ func sweepOldProxyBackups(binDir string) {
 	}
 }
 
+type linkedProxy struct {
+	anchor             *configanchor.Anchor
+	parent, bin        *atomicfile.Dir
+	image              *os.File
+	binInfo, imageInfo fs.FileInfo
+	path               string
+}
+
+func bindLinkedProxy(anchor *configanchor.Anchor, path string) (bound *linkedProxy, err error) {
+	if err := anchor.Check(); err != nil {
+		return nil, err
+	}
+	parent, err := atomicfile.DupDir(anchor.Gateway())
+	if err != nil {
+		return nil, err
+	}
+	p := &linkedProxy{anchor: anchor, parent: parent, path: path}
+	defer func() {
+		if bound == nil {
+			p.close()
+		}
+	}()
+	p.bin, err = parent.OpenChildDirNoFollow("bin", false, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return nil, anchor.Refuse(filepath.Dir(path), err)
+	}
+	p.binInfo, err = p.bin.Stat()
+	if err != nil {
+		return nil, anchor.Refuse(filepath.Dir(path), err)
+	}
+	p.image, err = p.bin.OpenRegular(filepath.Base(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return nil, anchor.Refuse(path, err)
+	}
+	p.imageInfo, err = p.image.Stat()
+	if err != nil {
+		return nil, anchor.Refuse(path, err)
+	}
+	return p, nil
+}
+
+func (p *linkedProxy) close() {
+	if p.image != nil {
+		_ = p.image.Close()
+	}
+	if p.bin != nil {
+		_ = p.bin.Close()
+	}
+	_ = p.parent.Close()
+}
+
+func (p *linkedProxy) check() error {
+	if err := p.anchor.Check(); err != nil {
+		return err
+	}
+	bin, err := p.parent.OpenChildDirNoFollow("bin", false, 0)
+	if p.bin == nil && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return p.anchor.Refuse(filepath.Dir(p.path), err)
+	}
+	defer func() { _ = bin.Close() }()
+	info, err := bin.Stat()
+	if err != nil || p.bin == nil || !os.SameFile(p.binInfo, info) {
+		return p.anchor.Refuse(filepath.Dir(p.path), err)
+	}
+	image, err := p.bin.OpenRegular(filepath.Base(p.path))
+	if p.image == nil && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return p.anchor.Refuse(p.path, err)
+	}
+	defer func() { _ = image.Close() }()
+	info, err = image.Stat()
+	if err != nil || p.image == nil || !os.SameFile(p.imageInfo, info) || info.Mode() != p.imageInfo.Mode() || ownedByCaller(info) != ownedByCaller(p.imageInfo) {
+		return p.anchor.Refuse(p.path, err)
+	}
+	return nil
+}
+
+func sweepScopedProxyBackups(anchor *configanchor.Anchor) error {
+	if err := anchor.Check(); err != nil {
+		return err
+	}
+	parent, err := atomicfile.DupDir(anchor.Gateway())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	open := parent.OpenChildDir
+	bin, err := open("bin", false, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = bin.Close() }()
+	binInfo, err := bin.Stat()
+	if err != nil {
+		return err
+	}
+	check := func() error {
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+		current, err := open("bin", false, 0)
+		if err != nil {
+			return anchor.Refuse(filepath.Join(anchor.GatewayPath(), "bin"), err)
+		}
+		defer func() { _ = current.Close() }()
+		info, err := current.Stat()
+		if err != nil || !os.SameFile(binInfo, info) {
+			return anchor.Refuse(filepath.Join(anchor.GatewayPath(), "bin"), err)
+		}
+		return nil
+	}
+	if err := sweepProxyBackupsAt(bin, check); err != nil {
+		return err
+	}
+	return anchor.Check()
+}
+
+func sweepProxyBackupsAt(bin *atomicfile.Dir, check func() error) error {
+	names, err := bin.Names()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if !isOldProxyBackupName(name) {
+			continue
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		f, err := bin.OpenRegular(name)
+		if err != nil {
+			continue
+		}
+		info, err := f.Stat()
+		if err == nil && ownedByCaller(info) {
+			_ = bin.Remove(name)
+		}
+		_ = f.Close()
+	}
+	return nil
+}
+
 func isOldProxyBackupName(name string) bool {
 	rest, ok := strings.CutPrefix(name, "claude-code-proxy.old-")
 	if !ok {
@@ -974,16 +1271,41 @@ func mergeOwned(base, next map[string]map[string]bool) map[string]map[string]boo
 	return merged
 }
 
-func refreshCatalogPinsAndWiring(store wiring.Store, stateDir string, logMsg func(string)) wiring.Store {
+func refreshCatalogPinsAndWiring(store wiring.Store, stateDir string, logMsg func(string), ctx context.Context) (wiring.Store, error) {
 	beforeIn, _ := pins.ReadInputs(stateDir)
 	beforeOwned := beforeIn.Owned()
 	beforeEff := beforeIn.Effective()
 
-	_, _ = pins.RefreshCatalogPins(stateDir)
+	gateway, err := store.Paths.GatewayHome()
+	if err != nil {
+		return store, err
+	}
+	anchor := configanchor.From(ctx, gateway)
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if anchor != nil {
+			return anchor.Check()
+		}
+		return nil
+	}
+	terminal := func(err error) bool {
+		return errors.Is(err, configanchor.ErrChanged) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
+	if err := check(); err != nil {
+		return store, err
+	}
+	if _, err := pins.RefreshCatalogPinsIn(ctx, stateDir); terminal(err) {
+		return store, err
+	}
+	if err := check(); err != nil {
+		return store, err
+	}
 
 	afterIn, err := pins.ReadInputs(stateDir)
 	if err != nil {
-		return store
+		return store, check()
 	}
 	afterEff := afterIn.Effective()
 	for _, alias := range []string{"opus", "sonnet", "fable"} {
@@ -996,13 +1318,11 @@ func refreshCatalogPinsAndWiring(store wiring.Store, stateDir string, logMsg fun
 		}
 	}
 
-	pinStore := wiring.Store{
-		Paths:   store.Paths,
-		Project: store.Project,
-		Lookup:  store.Lookup,
-		Pins:    wiringPins(afterIn.PinEnv(), mergeOwned(beforeOwned, afterIn.Owned())),
+	if err := check(); err != nil {
+		return store, err
 	}
-	if changes, err := pinStore.SyncPins(); err == nil {
+	store.Pins = wiringPins(afterIn.PinEnv(), mergeOwned(beforeOwned, afterIn.Owned()))
+	if changes, err := store.SyncPinsContext(ctx); err == nil {
 		for _, changed := range changes.Changed {
 			logMsg(fmt.Sprintf("updated gateway pins in %s", changed))
 		}
@@ -1016,9 +1336,10 @@ func refreshCatalogPinsAndWiring(store wiring.Store, stateDir string, logMsg fun
 		for _, pruned := range changes.Pruned {
 			logMsg(fmt.Sprintf("pruned registered project %s: %s", pruned.Project, pruned.Reason))
 		}
+	} else if terminal(err) {
+		return store, err
 	}
-	store.Pins = pinStore.Pins
-	return store
+	return store, check()
 }
 
 func refreshRegisteredClaudeWindow(call cmdctx.Call, store wiring.Store, stateDir string, logMsg func(string)) {

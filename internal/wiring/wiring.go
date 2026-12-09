@@ -18,7 +18,9 @@ package wiring
 import (
 	"io/fs"
 
+	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 )
 
@@ -49,6 +51,20 @@ type Store struct {
 	// registryWriter, when non-nil, replaces writeRegistry for this store's registry replacements, so that the
 	// package's tests can observe and hold one; nil selects writeRegistry.
 	registryWriter func(file string, projects []string) error
+	anchor         *configanchor.Anchor
+	bindings       *atomicfile.SettingsBindings
+}
+
+// WithSettingsBindings retains the same settings authority across copies of the store.
+func (s Store) WithSettingsBindings(b *atomicfile.SettingsBindings) Store {
+	s.bindings = b
+	return s
+}
+
+// WithConfigAnchor scopes writes to the current operation's configuration observation.
+func (s Store) WithConfigAnchor(anchor *configanchor.Anchor) Store {
+	s.anchor = anchor
+	return s
 }
 
 // Definition identifies a base URL and the file or environment that supplied it.

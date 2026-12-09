@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
 
@@ -39,6 +40,31 @@ type Files struct {
 	Now      func() time.Time
 	// AppendFile overrides the single append to the open logs directory.
 	AppendFile func(path string, data []byte, mode fs.FileMode) error
+	anchor     *configanchor.Anchor
+}
+
+// WithConfigAnchor scopes lifecycle state effects to an operation's held state directory.
+func (f Files) WithConfigAnchor(anchor *configanchor.Anchor) Files {
+	if anchor != nil && anchor.GatewayPath() == f.StateDir {
+		f.anchor = anchor
+	}
+	return f
+}
+
+func (f Files) openState(create bool) (*atomicfile.Dir, error) {
+	if f.anchor == nil {
+		if create {
+			return atomicfile.OpenDirCreate(f.StateDir, 0o777)
+		}
+		return atomicfile.OpenDir(f.StateDir)
+	}
+	if err := f.anchor.Check(); err != nil {
+		return nil, err
+	}
+	if f.anchor.Gateway() == nil {
+		return nil, fs.ErrNotExist
+	}
+	return atomicfile.DupDir(f.anchor.Gateway())
 }
 
 const (
@@ -94,7 +120,17 @@ func (f Files) StopMarkerPresent() (bool, error) {
 		return true, &fs.PathError{Op: "inspect stop marker", Path: f.StateDir, Err: fs.ErrInvalid}
 	}
 	path := filepath.Join(f.StateDir, stopMarker)
+	if f.anchor != nil {
+		if err := f.anchor.Check(); err != nil {
+			return true, err
+		}
+	}
 	info, err := os.Lstat(path)
+	if f.anchor != nil {
+		if checkErr := f.anchor.Check(); checkErr != nil {
+			return true, checkErr
+		}
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
@@ -111,7 +147,7 @@ func (f Files) Stop() error {
 	if !validStateDir(f.StateDir) {
 		return fs.ErrInvalid
 	}
-	dir, err := atomicfile.OpenDirCreate(f.StateDir, 0o777)
+	dir, err := f.openState(true)
 	if err != nil {
 		return err
 	}
@@ -122,6 +158,12 @@ func (f Files) Stop() error {
 	if err != nil {
 		return err
 	}
+	if f.anchor == nil {
+		return dir.WriteFile(stopMarker, data, 0o600)
+	}
+	if err := f.anchor.Check(); err != nil {
+		return err
+	}
 	return dir.WriteFile(stopMarker, data, 0o600)
 }
 
@@ -130,11 +172,32 @@ func (f Files) Resume() error {
 	if !validStateDir(f.StateDir) {
 		return fs.ErrInvalid
 	}
+	if f.anchor != nil {
+		return f.removeStateEntry(stopMarker)
+	}
 	err := syscall.Unlink(filepath.Join(f.StateDir, stopMarker))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	return err
+}
+
+func (f Files) removeStateEntry(name string) error {
+	dir, err := f.openState(false)
+	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, configanchor.ErrChanged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	if err := f.anchor.Check(); err != nil {
+		return err
+	}
+	if err := dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 type failure struct {
@@ -226,22 +289,26 @@ func journalLines(data []byte) [][]byte {
 
 // rewriteJournal rewrites the journal in place with the newest journalBound-1 of lines, or all of them when there
 // are fewer, each followed by a line feed. No line is dropped to make the result smaller.
-func rewriteJournal(dir *atomicfile.Dir, lines [][]byte) error {
+func rewriteJournal(dir *atomicfile.Dir, lines [][]byte, checks ...func() error) error {
+	var check func() error
+	if len(checks) != 0 {
+		check = checks[0]
+	}
 	lines = lines[max(0, len(lines)-(journalBound-1)):]
 	if len(lines) == 0 {
-		return dir.RewriteFile(journal, nil)
+		return dir.RewriteFileChecked(journal, nil, check)
 	}
-	return dir.RewriteFile(journal, append(bytes.Join(lines, []byte("\n")), '\n'))
+	return dir.RewriteFileChecked(journal, append(bytes.Join(lines, []byte("\n")), '\n'), check)
 }
 
 // trimJournal rewrites a journal that was read whole when it holds journalBound or more nonempty lines, and leaves
 // it untouched otherwise, even where a rewrite would write the same bytes.
-func trimJournal(dir *atomicfile.Dir, data []byte) error {
+func trimJournal(dir *atomicfile.Dir, data []byte, checks ...func() error) error {
 	lines := journalLines(data)
 	if len(lines) < journalBound {
 		return nil
 	}
-	return rewriteJournal(dir, lines)
+	return rewriteJournal(dir, lines, checks...)
 }
 
 // Record appends an allowlisted lifecycle event on a best-effort basis.
@@ -261,19 +328,59 @@ func (f Files) Record(event string, fields map[string]any) {
 		return
 	}
 	logs := filepath.Join(f.StateDir, "logs")
-	dir, err := atomicfile.OpenDirCreate(logs, 0o777)
+	var dir, parent *atomicfile.Dir
+	var open func(string, bool, fs.FileMode) (*atomicfile.Dir, error)
+	var err error
+	if f.anchor == nil {
+		dir, err = atomicfile.OpenDirCreate(logs, 0o777)
+	} else {
+		parent, err = f.openState(false)
+		if err == nil {
+			defer func() { _ = parent.Close() }()
+			open = parent.OpenChildDir
+			if f.anchor.Linked() {
+				open = parent.OpenChildDirNoFollow
+			}
+			dir, err = open("logs", true, 0o777)
+		}
+	}
 	if err != nil {
 		return
 	}
 	defer func() { _ = dir.Close() }()
+	held, err := dir.Stat()
+	if err != nil {
+		return
+	}
+	check := func() error {
+		if f.anchor == nil {
+			return nil
+		}
+		if err := f.anchor.Check(); err != nil {
+			return err
+		}
+		current, err := open("logs", false, 0)
+		if err != nil {
+			return f.anchor.Refuse(logs, err)
+		}
+		defer func() { _ = current.Close() }()
+		info, err := current.Stat()
+		if err != nil || !os.SameFile(held, info) {
+			return f.anchor.Refuse(logs, err)
+		}
+		return nil
+	}
+	if check() != nil {
+		return
+	}
 	// A journal that cannot be read, a missing one included, is left to the append, which creates a missing journal
 	// and refuses a link or a special file at its name.
-	if tail, cut, err := dir.ReadFileTail(journal, journalReadLimit); err == nil {
+	if tail, cut, err := dir.ReadFileTail(journal, journalReadLimit); err == nil && check() == nil {
 		if cut {
 			// A cut journal is rewritten from its tail whatever its line count, so that its bytes before the tail go.
-			err = rewriteJournal(dir, journalLines(tail))
+			err = rewriteJournal(dir, journalLines(tail), check)
 		} else {
-			err = trimJournal(dir, tail)
+			err = trimJournal(dir, tail, check)
 		}
 		if err != nil {
 			return
@@ -284,11 +391,16 @@ func (f Files) Record(event string, fields map[string]any) {
 		return
 	}
 	data = append(data, '\n')
-	if f.AppendFile != nil {
-		_ = f.AppendFile(filepath.Join(logs, journal), data, 0o666)
+	if check() != nil {
 		return
 	}
-	_ = dir.AppendFile(journal, data, 0o666)
+	if f.AppendFile != nil {
+		_ = f.AppendFile(filepath.Join(logs, journal), data, 0o666)
+		_ = check()
+		return
+	}
+	_ = dir.AppendFileChecked(journal, data, 0o666, check)
+	_ = check()
 }
 
 // Records returns parseable lifecycle records in file order. It reads only the last

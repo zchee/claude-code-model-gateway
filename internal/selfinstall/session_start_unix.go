@@ -24,11 +24,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 // publishBreadcrumbAt verifies or creates <home>/.claude/toolshed/registry without following symlinks, inspects any
@@ -41,15 +41,44 @@ func publishBreadcrumbAt(lock *homeLock, img Image) (written bool, reason string
 	if img.Path != wantPath {
 		return false, "", &fs.PathError{Op: "publish", Path: img.Path, Err: errors.New("unexpected registry breadcrumb path")}
 	}
-	regFile, regSt, err := openRegistryDir(lock)
+	var toolshed *os.File
+	regFile, regStat, err := openRegistryDir(lock, &toolshed)
 	if err != nil {
 		return false, "", err
 	}
-	defer func() { _ = regFile.Close() }()
+	defer func() { _ = regFile.Close(); _ = toolshed.Close() }()
+	toolshedStat, err := fstatFile(toolshed)
+	if err != nil {
+		return false, "", err
+	}
+	guard := func() error {
+		if err := lock.anchor.Check(); err != nil {
+			return err
+		}
+		if err := expectEntry(lock.anchor.Config(), "toolshed", identityOf(&toolshedStat)); err != nil {
+			return errors.Join(configanchor.ErrChanged, err)
+		}
+		if err := expectEntry(toolshed, "registry", identityOf(&regStat)); err != nil {
+			return errors.Join(configanchor.ErrChanged, err)
+		}
+		for _, f := range []*os.File{toolshed, regFile} {
+			st, err := fstatFile(f)
+			if err != nil {
+				return err
+			}
+			if err := checkOwned(&st, f.Name(), "registry directory", unix.S_IFDIR); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	base := filepath.Base(img.Path)
 	existing, found, err := readExistingBreadcrumb(regFile, base, img.Path)
 	if err != nil {
+		return false, "", err
+	}
+	if err := guard(); err != nil {
 		return false, "", err
 	}
 	if found && FutureBreadcrumb(existing) {
@@ -60,50 +89,66 @@ func publishBreadcrumbAt(lock *homeLock, img Image) (written bool, reason string
 	}
 
 	regPath := filepath.Dir(img.Path)
-	dir, err := atomicfile.OpenDir(regPath)
+	dir, err := atomicfile.DupDir(regFile)
 	if err != nil {
 		return false, "", err
 	}
 	defer func() { _ = dir.Close() }()
-
-	dirInfo, err := dir.Stat()
-	if err != nil {
+	if err := dir.WriteFile(base, img.Data, img.Mode, atomicfile.Guarded(guard)); err != nil {
 		return false, "", err
 	}
-	dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
-	if !ok || uint64(dirStat.Dev) != uint64(regSt.Dev) || dirStat.Ino != regSt.Ino {
-		return false, "", &fs.PathError{Op: "verify", Path: regPath, Err: errors.New("registry directory changed during publication")}
-	}
-	if err := dir.WriteFile(base, img.Data, img.Mode); err != nil {
+	if err := guard(); err != nil {
 		return false, "", err
 	}
 	if err := regFile.Sync(); err != nil {
 		return false, "", &fs.PathError{Op: "sync", Path: regPath, Err: err}
 	}
+	if err := guard(); err != nil {
+		return false, "", err
+	}
 	return true, "", nil
 }
 
-// openRegistryDir walks from the locked home descriptor through .claude/toolshed/registry with O_NOFOLLOW at every step,
+// openRegistryDir walks from the held configuration directory through toolshed/registry with O_NOFOLLOW at every step,
 // creating missing directories as 0700 and verifying each is a real owned directory not writable by group or others.
-func openRegistryDir(lock *homeLock) (*os.File, unix.Stat_t, error) {
-	cur := lock.file
-	var st unix.Stat_t
-	for _, component := range []string{".claude", "toolshed", "registry"} {
-		next, nextSt, err := openNoFollowSubdirCreate(cur, component)
-		if cur != lock.file {
-			_ = cur.Close()
-		}
-		if err != nil {
-			return nil, unix.Stat_t{}, err
-		}
-		cur, st = next, nextSt
+func openRegistryDir(lock *homeLock, retain ...**os.File) (*os.File, unix.Stat_t, error) {
+	config := lock.anchor.Config()
+	st, err := fstatFile(config)
+	if err != nil {
+		return nil, unix.Stat_t{}, err
 	}
-	runtime.KeepAlive(lock)
-	return cur, st, nil
+	if err := checkOwned(&st, filepath.Join(lock.home, ".claude"), "configuration directory", unix.S_IFDIR); err != nil {
+		return nil, unix.Stat_t{}, err
+	}
+	toolshed, toolshedStat, err := openNoFollowSubdirCreate(config, "toolshed", filepath.Join(lock.home, ".claude", "toolshed"))
+	if err != nil {
+		return nil, unix.Stat_t{}, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = toolshed.Close()
+		}
+	}()
+	if err := lock.anchor.Check(); err != nil {
+		return nil, unix.Stat_t{}, err
+	}
+	if err := expectEntry(config, "toolshed", identityOf(&toolshedStat)); err != nil {
+		return nil, unix.Stat_t{}, err
+	}
+	reg, stat, err := openNoFollowSubdirCreate(toolshed, "registry")
+	if err == nil && len(retain) != 0 {
+		*retain[0] = toolshed
+		keep = true
+	}
+	return reg, stat, err
 }
 
-func openNoFollowSubdirCreate(parent *os.File, name string) (*os.File, unix.Stat_t, error) {
+func openNoFollowSubdirCreate(parent *os.File, name string, display ...string) (*os.File, unix.Stat_t, error) {
 	path := filepath.Join(parent.Name(), name)
+	if len(display) != 0 {
+		path = display[0]
+	}
 	open := func() (int, error) {
 		return retryEINTR(func() (int, error) {
 			return unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)

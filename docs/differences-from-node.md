@@ -20,6 +20,8 @@ When publishing `~/.claude/model-gateway/model-gateway.js`, `~/.claude/model-gat
 
 ### Offline Migration Engine and Journaled Rollback
 
+For the normal state location the Go port supports one protected `~/.claude` link, not general directory symlinks. Parent-owned protected updates use held directory descriptors. A child launched by pathname requires stable trusted ancestry; its later opens do not inherit the parent's inode guarantee. Concurrent administration from separate homes sharing one target is unsupported.
+
 Unlike the Node plugin, which updated settings and files in place, installing or repairing a home that still holds a legacy `model-gateway@eigenwise-toolshed` plugin entry, legacy `/etc/hosts` block, or legacy compatibility URL requires explicit offline migration (`model-gateway migrate --start|--keep-stopped --sessions-closed`, implemented in `internal/migrate` and `internal/cli/migrate`). Each forward migration snapshots every touched target (launchers, breadcrumb, settings files, stop marker, and prior stable binary hard link) into a `0700` `migration/<timestamp>/` journal before mutating anything, and `--rollback --sessions-closed` restores the exact pre-images while preserving deliberate foreign settings edits (`internal/migrate.TestForwardAndRollback`, `internal/migrate.TestRollbackConflicts`).
 
 ### Shadow inspection without serving

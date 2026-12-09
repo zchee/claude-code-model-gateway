@@ -43,7 +43,12 @@ func (d *Dir) RewriteFile(name string, data []byte) error {
 	return d.rewriteFile(name, data, unix.Write)
 }
 
-func (d *Dir) rewriteFile(name string, data []byte, write func(int, []byte) (int, error)) error {
+// RewriteFileChecked checks the directory binding before truncation and each write.
+func (d *Dir) RewriteFileChecked(name string, data []byte, check func() error) error {
+	return d.rewriteFile(name, data, unix.Write, check)
+}
+
+func (d *Dir) rewriteFile(name string, data []byte, write func(int, []byte) (int, error), checks ...func() error) error {
 	if d.root.handle == nil {
 		return fs.ErrClosed
 	}
@@ -58,11 +63,20 @@ func (d *Dir) rewriteFile(name string, data []byte, write func(int, []byte) (int
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return &NonRegularError{d.root.path(name)}
 	}
-	return d.root.openAndRewrite(name, data, write)
+	return d.root.openAndRewrite(name, data, write, checks...)
 }
 
 // openAndRewrite checks the descriptor before modifying it, independent of the earlier lstat.
-func (d *directory) openAndRewrite(name string, data []byte, write func(int, []byte) (int, error)) (err error) {
+func (d *directory) openAndRewrite(name string, data []byte, write func(int, []byte) (int, error), checks ...func() error) (err error) {
+	check := func() error {
+		if len(checks) != 0 && checks[0] != nil {
+			return checks[0]()
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
 	f, err := d.OpenFile(name, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EISDIR) || errors.Is(err, unix.ENXIO) {
 		return &NonRegularError{d.path(name)}
@@ -78,10 +92,16 @@ func (d *directory) openAndRewrite(name string, data []byte, write func(int, []b
 	if !info.Mode().IsRegular() {
 		return &NonRegularError{f.Name()}
 	}
+	if err := check(); err != nil {
+		return err
+	}
 	if err := f.Truncate(0); err != nil {
 		return err
 	}
 	for written := 0; written < len(data); {
+		if err := check(); err != nil {
+			return err
+		}
 		n, err := write(int(f.Fd()), data[written:])
 		if n <= 0 && errors.Is(err, unix.EINTR) {
 			continue

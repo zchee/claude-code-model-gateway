@@ -28,7 +28,7 @@ Run initial setup from your project directory:
 claude-code-model-gateway setup
 ```
 
-`setup` installs the stable binary at `~/.claude/model-gateway/bin/model-gateway` (respecting `MODEL_GATEWAY_STATE_DIR`), downloads and checksum-verifies the `claude-code-proxy` release binary, starts the detached supervisor and worker, and wires `.claude/settings.local.json` when Codex sign-in is ready. If ChatGPT sign-in is missing, run:
+`setup` installs the stable binary at `~/.claude/model-gateway/bin/model-gateway`, independently of `MODEL_GATEWAY_STATE_DIR`, downloads and checksum-verifies the `claude-code-proxy` release binary, starts the detached supervisor and worker, and wires `.claude/settings.local.json` when Codex sign-in is ready. If ChatGPT sign-in is missing, run:
 
 ```sh
 "$HOME/.claude/model-gateway/bin/model-gateway" login          # browser sign-in
@@ -45,7 +45,7 @@ The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketpla
 - `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when the stable binary is installed, or prints setup instructions when missing.
 - `plugin/skills/model-gateway/SKILL.md`: operator guidance for setup, sign-in, model routing, and troubleshooting.
 
-When a home has no active legacy Node plugin installation (or has a committed migration journal), `hook session-start` and `setup` publish canonical LF-terminated compatibility shims at `~/.claude/model-gateway/model-gateway.js` and `~/.claude/model-gateway/update.js` plus the Sidequest registry breadcrumb `~/.claude/toolshed/registry/model-gateway.json`.
+On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `update.js`; it also publishes `~/.claude/toolshed/registry/model-gateway.json` when it has a valid plugin manifest. On Linux and macOS these operations and offline migration support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
 
 ## CLI Commands
 

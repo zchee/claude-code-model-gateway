@@ -27,6 +27,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// DupDir holds an independent close-on-exec descriptor for an already verified directory.
+// Name is used only in diagnostics. The caller must close the returned Dir.
+func DupDir(file *os.File) (*Dir, error) {
+	fd, err := retryEINTR(func() (int, error) {
+		return unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	})
+	runtime.KeepAlive(file)
+	if err != nil {
+		return nil, err
+	}
+	return &Dir{root: directory{os.NewFile(uintptr(fd), file.Name())}}, nil
+}
+
 // OpenDir opens an existing directory, resolving path as written. Subsequent
 // operations use this directory, not another lookup of path.
 func OpenDir(path string) (*Dir, error) {
@@ -77,20 +90,36 @@ func OpenDirCreateStaging(path string, perm fs.FileMode) (*Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	fd := int(d.root.handle.Fd())
-	_, err = retryEINTR(func() (int, error) { return 0, unix.Mkdirat(fd, StagingDirName, 0o700) })
-	if err != nil && !errors.Is(err, fs.ErrExist) {
-		err = &os.PathError{Op: "mkdir", Path: d.root.path(StagingDirName), Err: err}
-		return nil, errors.Join(err, d.Close())
-	}
-	staging, err := d.root.openStaging()
-	if err == nil {
-		err = staging.Close()
-	}
-	if err != nil {
+	if err := d.PrepareStaging(); err != nil {
 		return nil, errors.Join(err, d.Close())
 	}
 	return d, nil
+}
+
+// PrepareStaging creates and verifies the private staging child of a held directory.
+func (d *Dir) PrepareStaging() error {
+	staging, err := d.OpenPreparedStaging()
+	if err != nil {
+		return err
+	}
+	return staging.Close()
+}
+
+// OpenPreparedStaging prepares and holds the verified private staging child.
+func (d *Dir) OpenPreparedStaging() (*Dir, error) {
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	fd := int(d.root.handle.Fd())
+	_, err := retryEINTR(func() (int, error) { return 0, unix.Mkdirat(fd, StagingDirName, 0o700) })
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, &os.PathError{Op: "mkdir", Path: d.root.path(StagingDirName), Err: err}
+	}
+	staging, err := d.root.openStaging()
+	if err != nil {
+		return nil, err
+	}
+	return &Dir{root: *staging}, nil
 }
 
 func openDirCreate(path string, perm fs.FileMode, afterOpen func(string)) (*Dir, error) {
@@ -279,6 +308,25 @@ func (d *Dir) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error
 	return d.root.openRepeatingCreate(name, flag, perm, d.root.OpenFile)
 }
 
+// OpenFileFollowing opens one leaf with the legacy follow-final-link behavior.
+// The caller owns the returned file. The directory descriptor remains the parent operand.
+func (d *Dir) OpenFileFollowing(name string, flags int, mode fs.FileMode) (*os.File, error) {
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	if !validBase(name) {
+		return nil, &DestinationError{name}
+	}
+	fd, err := retryEINTR(func() (int, error) {
+		return unix.Openat(int(d.root.handle.Fd()), name, flags|unix.O_CLOEXEC, uint32(mode.Perm()))
+	})
+	runtime.KeepAlive(d)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: d.root.path(name), Err: err}
+	}
+	return os.NewFile(uintptr(fd), d.root.path(name)), nil
+}
+
 // Names lists the entries of the held directory through a fresh open of it, so that every listing starts at its beginning.
 //
 // The listing holds every entry name except "." and "..", each once, in no promised order. A symbolic link is listed
@@ -330,6 +378,23 @@ func (d *Dir) OpenChildDir(name string, create bool, perm fs.FileMode) (*Dir, er
 			pathErr.Path = d.root.path(name)
 		}
 		return nil, err
+	}
+	return &Dir{root: directory{os.NewFile(uintptr(fd), d.root.path(name))}}, nil
+}
+
+// OpenChildDirNoFollow opens or creates a single real child of a held directory.
+// The caller owns the returned directory. Neither open follows a link.
+func (d *Dir) OpenChildDirNoFollow(name string, create bool, mode fs.FileMode) (*Dir, error) {
+	if d.root.handle == nil {
+		return nil, fs.ErrClosed
+	}
+	if !validBase(name) || strings.ContainsRune(name, 0) {
+		return nil, &DestinationError{name}
+	}
+	fd, err := openDirectoryAtFlags(int(d.root.handle.Fd()), name, create, mode, directoryFlags|unix.O_NOFOLLOW)
+	runtime.KeepAlive(d)
+	if err != nil {
+		return nil, &os.PathError{Op: "open directory", Path: d.root.path(name), Err: err}
 	}
 	return &Dir{root: directory{os.NewFile(uintptr(fd), d.root.path(name))}}, nil
 }

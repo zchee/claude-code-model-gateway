@@ -32,6 +32,7 @@ import (
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/jsdate"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
@@ -239,6 +240,31 @@ func (s Store) ReadUnavailable() *Unavailable {
 
 // ClearUnavailable removes the recorded transient failure if present.
 func (s Store) ClearUnavailable() { _ = syscall.Unlink(s.statePath(unavailableFile)) }
+
+// ClearAfterSetup clears upstream markers through the held normal state parent.
+// Marker I/O is best effort; a changed configuration is not.
+func (s Store) ClearAfterSetup(anchor *configanchor.Anchor) error {
+	if anchor == nil || anchor.GatewayPath() != s.Dir {
+		s.ClearBlocked()
+		s.ClearUnavailable()
+		return nil
+	}
+	if err := anchor.Check(); err != nil {
+		return err
+	}
+	dir, err := atomicfile.DupDir(anchor.Gateway())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	for _, name := range []string{blockedFile, unavailableFile} {
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+		_ = dir.Remove(name)
+	}
+	return anchor.Check()
+}
 
 func (s Store) statePath(name string) string {
 	if !filepath.IsAbs(s.Dir) || filepath.Clean(s.Dir) != s.Dir {

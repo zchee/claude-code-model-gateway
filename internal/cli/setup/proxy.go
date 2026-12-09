@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/release"
 )
 
@@ -59,6 +60,8 @@ type proxySwapState struct {
 	backupPath    string
 	wroteMarker   bool
 	markerPath    string
+	sweep         func() error
+	close         func()
 }
 
 func proxyFileName() string {
@@ -73,6 +76,9 @@ func proxyBinaryPath(stateDir string) string {
 }
 
 func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, environ []string, stopped bool, logOut io.Writer) (proxySwapState, error) {
+	if anchor := configanchor.From(ctx, stateDir); anchor != nil {
+		return stageAndInstallProxyAnchored(ctx, lc, anchor, environ, stopped, logOut)
+	}
 	binDir := filepath.Join(stateDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return proxySwapState{}, err

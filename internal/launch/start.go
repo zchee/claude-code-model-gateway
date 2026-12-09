@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-code-model-gateway/internal/ownership"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
@@ -36,7 +37,7 @@ import (
 const replaceStopBudget = 3 * time.Second
 
 func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
-	files := lifecycle.Files{StateDir: g.StateDir}
+	files := g.files()
 	marked, err := files.StopMarkerPresent()
 	if err != nil {
 		return Outcome{}, err
@@ -50,10 +51,8 @@ func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
 		return Outcome{Reason: reason}, nil
 	}
 
-	for _, dir := range []string{g.StateDir, filepath.Join(g.StateDir, "logs"), filepath.Join(g.StateDir, "bin")} {
-		if err := os.MkdirAll(dir, 0o777); err != nil {
-			return Outcome{}, err
-		}
+	if err := g.prepareState(); err != nil {
+		return Outcome{}, err
 	}
 
 	s, expected := g.readShim(ctx)
@@ -98,6 +97,9 @@ func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
 
 	case KeepRunning:
 		if p.ReapOrphans && g.Sweep != nil {
+			if err := g.anchor.CheckWorkerBirths(); err != nil {
+				return Outcome{}, err
+			}
 			g.Sweep(ctx, s.Owner)
 			if err := ctx.Err(); err != nil {
 				return Outcome{}, err
@@ -121,6 +123,42 @@ func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
 		return g.replaceAndLaunch(ctx, req, files, p, expected)
 	}
 	return Outcome{}, nil
+}
+
+func (g Gateway) prepareState() error {
+	if g.anchor == nil {
+		for _, dir := range []string{g.StateDir, filepath.Join(g.StateDir, "logs"), filepath.Join(g.StateDir, "bin")} {
+			if err := os.MkdirAll(dir, 0o777); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := g.checkScope(); err != nil {
+		return err
+	}
+	parent, err := atomicfile.DupDir(g.anchor.Gateway())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	for _, name := range []string{"logs", "bin"} {
+		if err := g.checkScope(); err != nil {
+			return err
+		}
+		open := parent.OpenChildDir
+		if g.anchor.Linked() {
+			open = parent.OpenChildDirNoFollow
+		}
+		dir, err := open(name, true, 0o777)
+		if err != nil {
+			return err
+		}
+		if err := dir.Close(); err != nil {
+			return err
+		}
+	}
+	return g.checkScope()
 }
 
 func (g Gateway) readShim(ctx context.Context) (shimstate.Shim, procinfo.Record) {
@@ -218,6 +256,9 @@ func (g Gateway) replaceAndLaunch(
 		return Outcome{}, errors.New("the startup generation is empty or not valid UTF-8")
 	}
 
+	if err := g.checkScope(); err != nil {
+		return Outcome{}, err
+	}
 	recordStarted()
 	_ = files.ClearStartupFailure()
 	spawnEnv := buildSpawnEnv(g.Environ, gen)
@@ -340,20 +381,31 @@ func (g Gateway) resumeStartWithFence(
 	if err != nil {
 		return 0, err
 	}
+	relErr := error(nil)
+	defer func() {
+		if release != nil {
+			_ = release()
+		}
+	}()
+	giveUp := func() error {
+		relErr = release()
+		release = nil
+		return relErr
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return 0, joinReleaseErr(ctxErr, release())
+		return 0, joinReleaseErr(ctxErr, giveUp())
 	}
 	pid, err := g.spawn(exe, env, logPath)
 	if err != nil {
-		return 0, joinReleaseErr(err, release())
+		return 0, joinReleaseErr(err, giveUp())
 	}
 	if pid <= 0 {
 		pidErr := fmt.Errorf("guardian launch produced no process id for %s; see %s", exe, logPath)
-		return 0, joinReleaseErr(pidErr, release())
+		return 0, joinReleaseErr(pidErr, giveUp())
 	}
 	// Hold the start fence until marker removal finishes so a first worker cannot observe the stale marker.
-	resumeErr := lifecycle.Files{StateDir: g.StateDir}.Resume()
-	relErr := release()
+	resumeErr := g.files().Resume()
+	relErr = giveUp()
 	if resumeErr != nil {
 		return 0, joinReleaseErr(resumeErr, relErr)
 	}
@@ -371,8 +423,15 @@ func joinReleaseErr(primary, relErr error) error {
 }
 
 func (g Gateway) spawn(exe string, env []string, logPath string) (int, error) {
+	if err := g.checkScope(); err != nil {
+		return 0, err
+	}
 	if g.Spawn != nil {
-		return g.Spawn(exe, env, logPath)
+		pid, err := g.Spawn(exe, env, logPath)
+		return pid, errors.Join(err, g.checkScope())
+	}
+	if g.anchor != nil {
+		return g.spawnAnchored(exe, env, logPath)
 	}
 	return SpawnDetached(exe, env, logPath)
 }

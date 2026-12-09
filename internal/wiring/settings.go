@@ -1531,7 +1531,21 @@ func (s Store) CleanLegacyEnv() error {
 func (s Store) RetireModeConfig() bool {
 	file, err := s.stateFile("wiring.json")
 	// fs.rmSync without recursion removes a file or link but never a directory (lib/settings-wiring.js:23-28).
-	return err == nil && syscall.Unlink(file) == nil
+	if err != nil {
+		return false
+	}
+	if s.anchor == nil || filepath.Dir(file) != s.anchor.GatewayPath() {
+		return syscall.Unlink(file) == nil
+	}
+	if s.anchor.Check() != nil || s.anchor.Gateway() == nil {
+		return false
+	}
+	dir, err := atomicfile.DupDir(s.anchor.Gateway())
+	if err != nil {
+		return false
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.Remove(filepath.Base(file)) == nil
 }
 
 // SyncReadinessHooks edits only the owned hook entries in the supplied settings document. An emitted hook names the
@@ -1898,6 +1912,52 @@ func windowChanges(current jsonx.WireValue, has bool, next *int) bool {
 // selects the production policy adapter configured by Lookup and Paths. Write failures are advisory
 // and return false with a nil error, matching lib/settings-wiring.js:438-440.
 func (s Store) CleanModelCache(file string, canonical func(string) (string, bool)) (bool, error) {
+	var cacheDir *atomicfile.Dir
+	var check func() error
+	if s.anchor != nil && filepath.Dir(file) == filepath.Join(filepath.Dir(s.anchor.GatewayPath()), "cache") {
+		if err := s.anchor.Check(); err != nil {
+			return false, err
+		}
+		if s.anchor.Config() == nil {
+			return false, nil
+		}
+		parent, err := atomicfile.DupDir(s.anchor.Config())
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = parent.Close() }()
+		open := parent.OpenChildDir
+		if s.anchor.Linked() {
+			open = parent.OpenChildDirNoFollow
+		}
+		cacheDir, err = open("cache", false, 0)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = cacheDir.Close() }()
+		held, err := cacheDir.Stat()
+		if err != nil {
+			return false, err
+		}
+		check = func() error {
+			if err := s.anchor.Check(); err != nil {
+				return err
+			}
+			named, err := open("cache", false, 0)
+			if err != nil {
+				return s.anchor.Refuse(filepath.Dir(file), err)
+			}
+			defer func() { _ = named.Close() }()
+			info, err := named.Stat()
+			if err != nil || !os.SameFile(held, info) {
+				return s.anchor.Refuse(filepath.Dir(file), err)
+			}
+			return nil
+		}
+	}
 	data, _, err := readRegularFile(file)
 	if err != nil {
 		if errors.Is(err, errSnapshotTooLarge) {
@@ -1951,6 +2011,20 @@ func (s Store) CleanModelCache(file string, canonical func(string) (string, bool
 	out, err := jsonx.EncodeState(cache)
 	if err != nil {
 		return false, err
+	}
+	if cacheDir != nil {
+		if err := check(); err != nil {
+			return false, err
+		}
+		if err := cacheDir.WriteFile(filepath.Base(file), out, 0o600, atomicfile.Guarded(check)); err != nil {
+			return false, check()
+		}
+		return true, check()
+	}
+	if s.anchor != nil {
+		if err := s.anchor.Check(); err != nil {
+			return false, err
+		}
 	}
 	if err := atomicfile.WriteFile(file, out, 0o600); err != nil {
 		return false, nil

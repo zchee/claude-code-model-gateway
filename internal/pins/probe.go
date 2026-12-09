@@ -43,6 +43,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog/modeldata"
 	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 )
 
@@ -124,6 +125,11 @@ func WriteOverrides(stateDir string, edits []Entry) error {
 // RefreshCatalogPins persists usable native catalog defaults without advancing the CLI detection timestamp.
 // Concurrent callers are last-writer-wins: the replacement does not merge their records.
 func RefreshCatalogPins(stateDir string) (Cache, error) {
+	return RefreshCatalogPinsIn(context.Background(), stateDir)
+}
+
+// RefreshCatalogPinsIn persists catalog defaults using the scoped configuration, if present.
+func RefreshCatalogPinsIn(ctx context.Context, stateDir string) (Cache, error) {
 	in, rec, err := readInputs(stateDir)
 	if err != nil {
 		return Cache{}, err
@@ -156,7 +162,7 @@ func RefreshCatalogPins(stateDir string) (Cache, error) {
 	if err != nil {
 		return in.Cache, err
 	}
-	if err := publish(context.Background(), stateDir, detectedFile, data); err != nil {
+	if err := publish(ctx, stateDir, detectedFile, data); err != nil {
 		return in.Cache, err
 	}
 	return next, nil
@@ -380,11 +386,58 @@ func publish(ctx context.Context, stateDir, name string, data []byte) error {
 	if len(data) > maxStateBytes {
 		return fmt.Errorf("pins: the encoded %s would exceed the %d-byte limit of its reader", name, maxStateBytes)
 	}
-	dir, err := atomicfile.OpenDirCreateStaging(stateDir, 0o700)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	anchor := configanchor.From(ctx, stateDir)
+	var dir *atomicfile.Dir
+	var err error
+	if anchor == nil {
+		dir, err = atomicfile.OpenDirCreateStaging(stateDir, 0o700)
+	} else {
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+		if anchor.Gateway() == nil {
+			return fs.ErrNotExist
+		}
+		dir, err = atomicfile.DupDir(anchor.Gateway())
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dir.Close() }()
+	if anchor != nil {
+		stage, err := dir.OpenPreparedStaging()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stage.Close() }()
+		held, err := stage.Stat()
+		if err != nil {
+			return err
+		}
+		stagePath := filepath.Join(stateDir, atomicfile.StagingDirName)
+		guard := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := anchor.Check(); err != nil {
+				return err
+			}
+			current, err := dir.OpenChildDirNoFollow(atomicfile.StagingDirName, false, 0)
+			if err != nil {
+				return anchor.Refuse(stagePath, err)
+			}
+			defer func() { _ = current.Close() }()
+			info, err := current.Stat()
+			if err != nil || !os.SameFile(held, info) || info.Mode().Perm() != held.Mode().Perm() {
+				return anchor.Refuse(stagePath, err)
+			}
+			return nil
+		}
+		return dir.WriteFile(name, data, 0o600, atomicfile.PrivateStagingFrom(stage), atomicfile.Guarded(guard))
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -47,16 +47,21 @@ func AppendFile(path string, data []byte, mode fs.FileMode) error {
 
 // AppendFile appends to a single named entry with the semantics of [AppendFile].
 func (d *Dir) AppendFile(name string, data []byte, mode fs.FileMode) error {
+	return d.AppendFileChecked(name, data, mode, nil)
+}
+
+// AppendFileChecked validates a held directory before each creating open and write attempt.
+func (d *Dir) AppendFileChecked(name string, data []byte, mode fs.FileMode, check func() error) error {
 	if d.root.handle == nil {
 		return fs.ErrClosed
 	}
 	if !validAppendBase(name) {
 		return &DestinationError{name}
 	}
-	return d.root.appendFile(name, data, mode)
+	return d.root.appendFile(name, data, mode, check)
 }
 
-func (d *directory) appendFile(name string, data []byte, mode fs.FileMode) error {
+func (d *directory) appendFile(name string, data []byte, mode fs.FileMode, checks ...func() error) error {
 	// Avoid opening a known device; the opened descriptor is authoritative if the entry changes.
 	st, err := d.lstatRetry(name)
 	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -65,7 +70,23 @@ func (d *directory) appendFile(name string, data []byte, mode fs.FileMode) error
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return d.openAndAppend(name, data, mode, d.OpenFile, unix.Write)
+	open, write := d.OpenFile, unix.Write
+	if len(checks) != 0 && checks[0] != nil {
+		check := checks[0]
+		open = func(name string, flags int, perm fs.FileMode) (*os.File, error) {
+			if err := check(); err != nil {
+				return nil, err
+			}
+			return d.OpenFile(name, flags, perm)
+		}
+		write = func(fd int, data []byte) (int, error) {
+			if err := check(); err != nil {
+				return 0, err
+			}
+			return unix.Write(fd, data)
+		}
+	}
+	return d.openAndAppend(name, data, mode, open, write)
 }
 
 // openAndAppend requires an append-valid basename and a preliminary type check.

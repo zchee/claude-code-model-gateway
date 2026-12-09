@@ -31,6 +31,8 @@ type tempFile struct{ f *os.File }
 // openStage refuses every staging directory on this system.
 func openStage(string) (*stage, error) { return nil, errInvalidStage }
 
+func openHeldStage(*os.File, func() error) (*stage, error) { return nil, errInvalidStage }
+
 func (*stage) close() {}
 
 func (*stage) checkAbsent() error { return errInvalidStage }

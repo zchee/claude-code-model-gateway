@@ -93,7 +93,8 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	snapshot, proxyAnswer, snapshotErr := statuscore.ReadOnly(ctx, call, readiness.ListingBudget{Timeout: 3 * time.Second, MaxBody: maxHTTPBody})
 	publicPort := portString(config.PublicPort.Get(lookup), "18764")
 	listingPort := portString(config.WorkerPort(lookup), publicPort)
-	legacy := judgeLegacy(ctx, snapshot, snapshotErr, gatewayHome, publicPort, listingPort)
+	home, _ := resolver.HomeDir()
+	legacy := judgeLegacy(ctx, snapshot, snapshotErr, gatewayHome, publicPort, listingPort, home)
 
 	logf("gateway build: %s", buildVer)
 	logf("state directory: %s (%s)", cmp.Or(stateDir, "unknown"), stateTag)
@@ -311,9 +312,15 @@ func (v legacyView) beforeMigration() bool {
 }
 
 // judgeLegacy decides the holder's identity and the history independently, and then whether the comparisons apply.
-func judgeLegacy(ctx context.Context, snapshot statuscore.Snapshot, snapshotErr error, gatewayHome, publicPort, listingPort string) legacyView {
+func judgeLegacy(ctx context.Context, snapshot statuscore.Snapshot, snapshotErr error, gatewayHome, publicPort, listingPort string, home ...string) legacyView {
 	var v legacyView
-	h, err := migrate.ReadHistory(ctx, gatewayHome)
+	var h migrate.History
+	var err error
+	if len(home) == 1 && home[0] != "" {
+		h, err = migrate.ReadNormalHistory(ctx, home[0], gatewayHome)
+	} else {
+		h, err = migrate.ReadHistory(ctx, gatewayHome)
+	}
 	switch herr, ok := errors.AsType[*migrate.HistoryError](err); {
 	case err == nil:
 		v.history = h

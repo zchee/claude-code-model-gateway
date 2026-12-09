@@ -393,7 +393,9 @@ Considered and not adopted:
 
 ### 3.4 Identity and ownership of Go processes
 
-- **Instance** = state root (absolute, symlinks resolved) + startup generation. A pid and wall-clock birth time alone
+Configuration authority is separate from process identity. `$HOME/.claude/model-gateway` remains the public normal state name. For linked configurations the operation pins the real home, the immediate `.claude` link and its opened target. The link and target must be caller-owned; each directory on both routes must belong to root or the caller and disallow group and other write. ACLs are not inspected. The scoped install, migration and restart stores use held directories for protected parent mutations. The production status sampler's process-record lock and PID-mirror repair and the orphan sweep's birth-store lock, signal admission and retirement keep their existing pathname behavior and lexical state key. On linked normal state, setup, ensure and nested start refuse a non-directory at `worker-births` without following it before any orphan sweep can run. The ownership and mode checks cover the normal home, configuration and gateway paths, not every descendant followed by those excluded stores. The setup and ensure catalog refresh keeps its existing path-based writes for the catalog store and discovery cache; neither output is certified by the anchor. Pathname child handoff assumes stable ancestry. The home flock protects one real home, not all homes sharing a target.
+
+- **Instance** = state root (the clean absolute spelling in the process record) + startup generation. A pid and wall-clock birth time alone
   cannot establish process identity: the pid may be reused, and both values survive `exec`.
 - A pid record `<name>.pid.json`, written atomically in the instance's state root:
   `{pid, command, startedAt, role, stateRoot, generation, port, version, image: {path, device, inode}}` (`command` and

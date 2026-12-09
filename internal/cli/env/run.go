@@ -31,8 +31,10 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-code-model-gateway/internal/config"
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 	"github.com/zchee/claude-code-model-gateway/internal/pins"
@@ -86,6 +88,18 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 		}
 	}
 
+	home, err := call.Paths.HomeDir()
+	if err != nil {
+		return fail(1, err)
+	}
+	anchor, err := configanchor.Observe(home)
+	if err != nil {
+		gatewayHome, _ := call.Paths.GatewayHome()
+		return fail(1, formatInstallError(&fs.PathError{Op: "verify", Path: gatewayHome, Err: err}))
+	}
+	defer func() { _ = anchor.Close() }()
+	ctx = configanchor.With(ctx, anchor)
+
 	hasTarget := true
 	if remove {
 		var err error
@@ -104,10 +118,35 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 		return fail(1, err)
 	}
 
-	if remove {
-		return runRemove(call, scope, projDir, stateDir, fail)
+	if err := anchor.Check(); err != nil {
+		return fail(1, err)
 	}
-	return runWrite(ctx, call, scope, projDir, stateDir, reconcile, fail)
+	settingsProject := projDir
+	if remove && scope == "user" {
+		settingsProject = ""
+	}
+	bindings, err := observeSettings(call, settingsProject, anchor, !remove)
+	if err != nil {
+		return fail(1, err)
+	}
+	defer func() { _ = bindings.Close() }()
+	var code int
+	if remove {
+		code = runRemove(call, scope, projDir, stateDir, fail, anchor, bindings)
+	} else {
+		code = runWrite(ctx, call, scope, projDir, stateDir, reconcile, fail, bindings)
+	}
+	if code == 0 {
+		if err := bindings.Check(); err != nil {
+			return fail(1, err)
+		}
+	}
+	if code == 0 {
+		if err := anchor.Check(); err != nil {
+			return fail(1, err)
+		}
+	}
+	return code
 }
 
 func checkFlags(flags map[string]bool, fail func(int, any) int) (int, bool) {
@@ -155,7 +194,56 @@ func runPrint(call cmdctx.Call, fail func(int, any) int) int {
 	return 0
 }
 
-func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int, any) int) int {
+func observeSettings(call cmdctx.Call, project string, anchor *configanchor.Anchor, includeRegistered bool) (result *atomicfile.SettingsBindings, err error) {
+	b := atomicfile.NewSettingsBindings(anchor.Refuse)
+	defer func() {
+		if result == nil {
+			_ = b.Close()
+		}
+	}()
+	var projects []string
+	if includeRegistered {
+		store := wiring.Store{Paths: call.Paths, Project: project, Lookup: call.Lookup}
+		projects, err = store.RecordedProjects()
+		if err != nil {
+			return nil, err
+		}
+	}
+	paths := make([]string, 0, 1+2*(len(projects)+1))
+	user, err := call.Paths.UserSettingsPath()
+	if err != nil {
+		return nil, err
+	}
+	paths = append(paths, user)
+	for _, dir := range append(projects, project) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		if filepath.Clean(dir) != filepath.Clean(project) {
+			// A stale registration has no settings to edit. If it later
+			// appears, the replacement still refuses its unobserved path.
+			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		}
+		paths = append(paths, filepath.Join(dir, ".claude", "settings.json"), filepath.Join(dir, ".claude", "settings.local.json"))
+	}
+	if err := anchor.Check(); err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		var configDir *os.File
+		if filepath.Dir(path) == filepath.Dir(anchor.GatewayPath()) {
+			configDir = anchor.Config()
+		}
+		if err := b.Observe(path, configDir); err != nil {
+			return nil, err
+		}
+	}
+	return b, nil
+}
+
+func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int, any) int, anchor *configanchor.Anchor, bindings *atomicfile.SettingsBindings) int {
 	in, err := pins.ReadInputs(stateDir)
 	if err != nil {
 		return fail(1, err)
@@ -166,6 +254,7 @@ func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int,
 		Lookup:  call.Lookup,
 		Pins:    wiringPins(in.PinEnv(), in.Owned()),
 	}
+	store = store.WithConfigAnchor(anchor).WithSettingsBindings(bindings)
 	results, editErr := store.EditEnv(scope, true)
 	for _, r := range results {
 		reportPreservedPins(call.Streams.Log, r)
@@ -185,13 +274,18 @@ func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int,
 	return 0
 }
 
-func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, reconcile bool, fail func(int, any) int) int {
+func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, reconcile bool, fail func(int, any) int, bindings *atomicfile.SettingsBindings) int {
+	gatewayHome, err := call.Paths.GatewayHome()
+	if err != nil {
+		return fail(1, err)
+	}
+	anchor := configanchor.From(ctx, gatewayHome)
 	if projDir != "" {
-		preStore := wiring.Store{
+		preStore := (wiring.Store{
 			Paths:   call.Paths,
 			Project: projDir,
 			Lookup:  call.Lookup,
-		}
+		}).WithConfigAnchor(anchor).WithSettingsBindings(bindings)
 		if err := preStore.RecordProject(); err != nil {
 			return fail(1, err)
 		}
@@ -205,16 +299,37 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 	var environ []string
 	if call.Environ != nil {
 		environ = call.Environ()
+		if anchor != nil {
+			if err := anchor.Check(); err != nil {
+				return fail(1, err)
+			}
+		}
 	}
 	opts := pins.ProbeOptions{
 		Executable: config.ClaudeBin.Get(call.Lookup),
 		Environ:    environ,
 		StateDir:   stateDir,
 	}
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return fail(1, err)
+		}
+	}
+	if err := bindings.Check(); err != nil {
+		return fail(1, err)
+	}
 	if _, err := pins.RefreshDetected(ctx, opts, true); err != nil {
 		return fail(1, err)
 	}
-	if _, err := pins.RefreshCatalogPins(stateDir); err != nil {
+	if anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return fail(1, err)
+		}
+	}
+	if err := bindings.Check(); err != nil {
+		return fail(1, err)
+	}
+	if _, err := pins.RefreshCatalogPinsIn(ctx, stateDir); err != nil {
 		return fail(1, err)
 	}
 	after, err := pins.ReadInputs(stateDir)
@@ -224,12 +339,12 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 
 	logPinUpdates(call.Streams.Log, before.Effective(), after.Effective())
 
-	store := wiring.Store{
+	store := (wiring.Store{
 		Paths:   call.Paths,
 		Project: projDir,
 		Lookup:  call.Lookup,
 		Pins:    wiringPins(after.PinEnv(), mergeOwned(before.Owned(), after.Owned())),
-	}
+	}).WithConfigAnchor(anchor).WithSettingsBindings(bindings)
 	changes, err := store.SyncPins()
 	if err != nil {
 		return fail(1, err)
@@ -257,6 +372,9 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 
 	if scope == "user" {
 		target := store.EnvBlock("default")[0].Value
+		if err := bindings.Check(); err != nil {
+			return fail(1, err)
+		}
 		conflicting, reconciled, err := store.ReconcileResults(target, reconcile)
 		reportConflictHeader(call.Streams.Log, conflicting)
 		if reconcile {

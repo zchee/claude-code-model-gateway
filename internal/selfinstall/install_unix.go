@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 )
 
 const (
@@ -191,7 +193,7 @@ func openInstallDirs(gatewayHome string) (*os.File, error) {
 // openInstallDir opens or creates the directory name inside parent and checks it. A directory that exists at the
 // first lookup may be reached through a symbolic link, as the landed directory walker permits; once the name was
 // missing, only a real directory is accepted there, whichever caller created it.
-func openInstallDir(parent *os.File, name string) (*os.File, error) {
+func openInstallDir(parent *os.File, name string, strict ...bool) (*os.File, error) {
 	path := filepath.Join(parent.Name(), name)
 	open := func(flags int) (int, error) {
 		return retryEINTR(func() (int, error) {
@@ -199,7 +201,11 @@ func openInstallDir(parent *os.File, name string) (*os.File, error) {
 		})
 	}
 	created := false
-	fd, err := open(0)
+	flags := 0
+	if len(strict) != 0 && strict[0] {
+		flags = unix.O_NOFOLLOW
+	}
+	fd, err := open(flags)
 	if errors.Is(err, unix.ENOENT) {
 		_, err = retryEINTR(func() (int, error) { return 0, unix.Mkdirat(int(parent.Fd()), name, 0o700) })
 		created = err == nil
@@ -231,13 +237,25 @@ func openInstallDir(parent *os.File, name string) (*os.File, error) {
 // acquireLock opens the permanent install lock of bin on a fresh descriptor and takes an exclusive flock on it,
 // retrying a nonblocking attempt until it succeeds or ctx ends. A lock this call creates is made 0600; an existing
 // lock must already be exactly 0600. The lock name is never unlinked. It returns the held lock and its inode.
-func acquireLock(ctx context.Context, bin *os.File) (*os.File, identity, error) {
+func acquireLock(ctx context.Context, bin *os.File, checks ...func() error) (*os.File, identity, error) {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(checks) != 0 {
+			return checks[0]()
+		}
+		return nil
+	}
 	path := filepath.Join(bin.Name(), lockName)
 	flags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	var fd int
 	var err error
 	created := false
 	for range 8 {
+		if err := check(); err != nil {
+			return nil, identity{}, err
+		}
 		fd, err = retryEINTR(func() (int, error) {
 			return unix.Openat(int(bin.Fd()), lockName, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
 		})
@@ -279,6 +297,9 @@ func acquireLock(ctx context.Context, bin *os.File) (*os.File, identity, error) 
 		}
 	}
 	for {
+		if err := check(); err != nil {
+			return fail(err)
+		}
 		_, err := retryEINTR(func() (int, error) { return 0, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
 		if err == nil {
 			break
@@ -479,6 +500,7 @@ func sameBytes(a, b *image) (bool, error) {
 // transaction is one installation under the held lock.
 type transaction struct {
 	opts    Options
+	anchor  *configanchor.Anchor
 	binPath string
 	bin     *os.File
 	binID   identity
@@ -510,14 +532,32 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 	if !filepath.IsAbs(gatewayHome) {
 		return false, fmt.Errorf("install: gateway home %q is not an absolute path", gatewayHome)
 	}
-	t := &transaction{opts: opts, binPath: filepath.Join(gatewayHome, binDirName), transition: transition, syncFile: syncFile}
+	anchor := configanchor.From(ctx, gatewayHome)
+	t := &transaction{opts: opts, anchor: anchor, binPath: filepath.Join(gatewayHome, binDirName), transition: transition, syncFile: syncFile}
 
 	if t.source, err = openImage(unix.AT_FDCWD, opts.Executable, opts.Executable, "source executable"); err != nil {
 		return false, err
 	}
 	defer func() { err = errors.Join(err, t.source.file.Close()) }()
 
-	if t.bin, err = openInstallDirs(gatewayHome); err != nil {
+	if anchor == nil {
+		t.bin, err = openInstallDirs(gatewayHome)
+	} else {
+		if err := anchor.Initialize(); err != nil {
+			return false, err
+		}
+		for _, parent := range []*os.File{anchor.Config(), anchor.Gateway()} {
+			st, err := fstatFile(parent)
+			if err != nil {
+				return false, err
+			}
+			if err := checkOwned(&st, parent.Name(), "install directory", unix.S_IFDIR); err != nil {
+				return false, err
+			}
+		}
+		t.bin, err = openInstallDir(anchor.Gateway(), binDirName, anchor.Linked())
+	}
+	if err != nil {
 		return false, err
 	}
 	defer func() { err = errors.Join(err, t.bin.Close()) }()
@@ -526,14 +566,22 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 		return false, err
 	}
 	t.binID = identityOf(&binStat)
+	if err := t.checkParent(); err != nil {
+		return false, err
+	}
 
-	lock, lockID, err := acquireLock(ctx, t.bin)
+	lock, lockID, err := acquireLock(ctx, t.bin, t.checkParent)
 	if err != nil {
 		return false, err
 	}
 	t.lockID = lockID
-	// Closing the descriptor releases the flock, after every other step, cleanup included.
-	defer func() { err = errors.Join(err, lock.Close()) }()
+	defer func() {
+		_, unlockErr := retryEINTR(func() (int, error) { return 0, unix.Flock(int(lock.Fd()), unix.LOCK_UN) })
+		err = errors.Join(err, unlockErr, lock.Close())
+	}()
+	if err := t.checkParent(); err != nil {
+		return false, err
+	}
 
 	t.prior, err = openImage(int(t.bin.Fd()), stableName, filepath.Join(t.binPath, stableName), "installed executable")
 	switch {
@@ -563,8 +611,11 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 // only if the image answers the claimed release and, after that, bin, the source and the stable entry still name
 // what was opened.
 func (t *transaction) keep(ctx context.Context) error {
+	if err := t.checkParent(); err != nil {
+		return err
+	}
 	release, err := runVersion(ctx, t.bin, stableName, t.prior, t.opts.Environ)
-	if err != nil {
+	if err := errors.Join(err, t.checkParent()); err != nil {
 		return err
 	}
 	if release != t.opts.Version {
@@ -597,8 +648,11 @@ func (t *transaction) replace(ctx context.Context) (replaced bool, err error) {
 		return false, err
 	}
 
+	if err := t.checkParent(); err != nil {
+		return false, err
+	}
 	release, err := runVersion(ctx, t.bin, t.stageName, t.stage, t.opts.Environ)
-	if err != nil {
+	if err := errors.Join(err, t.checkParent()); err != nil {
 		return false, err
 	}
 	if release != t.opts.Version {
@@ -621,10 +675,10 @@ func (t *transaction) replace(ctx context.Context) (replaced bool, err error) {
 		return false, err
 	}
 	published = true
-	if err := t.transition("after-rename"); err != nil {
+	if err := errors.Join(t.transition("after-rename"), t.checkParent()); err != nil {
 		return true, err
 	}
-	if err := t.syncFile(t.bin); err != nil {
+	if err := errors.Join(t.syncFile(t.bin), t.checkParent()); err != nil {
 		return true, fmt.Errorf("install: sync %s after publication: %w", t.binPath, err)
 	}
 	return true, nil
@@ -809,13 +863,28 @@ func (t *transaction) linkBackup(ctx context.Context, priorRelease string) error
 // checkParent requires the bin path to name the held bin directory.
 func (t *transaction) checkParent() error {
 	var st unix.Stat_t
-	if err := unix.Stat(t.binPath, &st); err != nil {
+	var err error
+	if t.anchor == nil {
+		err = unix.Stat(t.binPath, &st)
+	} else {
+		if err := t.anchor.Check(); err != nil {
+			return err
+		}
+		flags := 0
+		if t.anchor.Linked() {
+			flags = unix.AT_SYMLINK_NOFOLLOW
+		}
+		_, err = retryEINTR(func() (int, error) {
+			return 0, unix.Fstatat(int(t.anchor.Gateway().Fd()), binDirName, &st, flags)
+		})
+	}
+	if err != nil {
 		return errors.Join(errSubstituted, err)
 	}
-	if identityOf(&st) != t.binID {
+	if identityOf(&st) != t.binID || st.Nlink == 0 || fileType(&st) != unix.S_IFDIR {
 		return fmt.Errorf("%w: %s", errSubstituted, t.binPath)
 	}
-	return nil
+	return checkOwned(&st, t.binPath, "install directory", unix.S_IFDIR)
 }
 
 // checkSource requires the source path to name the opened source.

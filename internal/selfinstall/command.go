@@ -28,6 +28,7 @@ import (
 
 	_ "embed"
 
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/migrate"
 	"github.com/zchee/claude-code-model-gateway/internal/paths"
 )
@@ -88,29 +89,85 @@ func (e *prefixedPathError) Unwrap() error { return e.err }
 
 // Eligible returns the validated journal predicate for the stable home without writing anything.
 func Eligible(resolver paths.Resolver) (bool, error) {
+	anchor, err := observeHome(resolver)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = anchor.Close() }()
+	return eligibleAt(context.Background(), resolver, anchor)
+}
+
+// EligibleIn checks a scoped observation when the caller will continue using it.
+func EligibleIn(ctx context.Context, resolver paths.Resolver) (bool, error) {
 	gatewayHome, err := resolver.GatewayHome()
 	if err != nil {
 		return false, err
 	}
-	allowedIfLegacy, err := migrate.PublisherAllowed(gatewayHome, true)
+	if anchor := configanchor.From(ctx, gatewayHome); anchor != nil {
+		return eligibleAt(ctx, resolver, anchor)
+	}
+	return Eligible(resolver)
+}
+
+func observeHome(resolver paths.Resolver) (*configanchor.Anchor, error) {
+	home, err := resolver.HomeDir()
+	if err != nil {
+		return nil, err
+	}
+	gatewayHome, err := resolver.GatewayHome()
+	if err != nil {
+		return nil, err
+	}
+	anchor, err := configanchor.Observe(filepath.Clean(home))
+	if err != nil {
+		return nil, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
+	}
+	return anchor, nil
+}
+
+// InitializeHome creates missing normal directories under a temporary home lock.
+// It does not authorize publication or installation and returns before lifecycle waits.
+func InitializeHome(ctx context.Context, anchor *configanchor.Anchor) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := anchor.LockHome(true); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, anchor.UnlockHome()) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return anchor.Initialize()
+}
+
+func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanchor.Anchor) (bool, error) {
+	gatewayHome := anchor.GatewayPath()
+	allowedIfLegacy, err := migrate.AnchoredPublisherAllowed(ctx, anchor, true)
 	if err != nil {
 		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
 	}
 	if allowedIfLegacy {
 		return true, nil
 	}
-	allowedIfFresh, err := migrate.PublisherAllowed(gatewayHome, false)
+	allowedIfFresh, err := migrate.AnchoredPublisherAllowed(ctx, anchor, false)
 	if err != nil {
 		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
 	}
 	if !allowedIfFresh {
 		return false, nil
 	}
-	legacy, err := detectLegacyInstallation(resolver, gatewayHome)
-	if err != nil {
+	legacy, legacyErr := detectLegacyInstallation(resolver, gatewayHome)
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return !legacy, nil
+	// Resolving the legacy registries can invoke a collaborator. Decide on
+	// history again before trusting the result, even if H, C and G did not move.
+	allowed, err := migrate.AnchoredPublisherAllowed(ctx, anchor, legacy)
+	if err != nil {
+		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
+	}
+	return allowed && legacyErr == nil, legacyErr
 }
 
 // WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
@@ -118,7 +175,19 @@ func Eligible(resolver paths.Resolver) (bool, error) {
 // every path that took the lock, a panic included. A release that fails on a returning path is reported first, joined
 // with the call's own error.
 func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation func(context.Context) error) (err error) {
-	allowed, err := Eligible(resolver)
+	gatewayHome, err := resolver.GatewayHome()
+	if err != nil {
+		return err
+	}
+	anchor := configanchor.From(ctx, gatewayHome)
+	if anchor == nil {
+		anchor, err = observeHome(resolver)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = anchor.Close() }()
+	}
+	allowed, err := eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return err
 	}
@@ -132,11 +201,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if err != nil {
 		return err
 	}
-	gatewayHome, err := resolver.GatewayHome()
-	if err != nil {
-		return err
-	}
-	lock, err := acquireHomeLock(home, gatewayHome)
+	lock, err := acquireHomeLock(home, gatewayHome, anchor)
 	if err != nil {
 		return err
 	}
@@ -148,7 +213,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		}
 	}()
 
-	allowed, err = Eligible(resolver)
+	allowed, err = eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return err
 	}
@@ -161,7 +226,15 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if operation == nil {
 		return errors.New("model-gateway: missing operation")
 	}
-	return operation(context.WithValue(ctx, homeLockKey{}, lock))
+	ctx = configanchor.With(ctx, anchor)
+	err = operation(context.WithValue(ctx, homeLockKey{}, lock))
+	if errors.Is(err, errPublicationLockNotHeld) || errors.Is(err, configanchor.ErrChanged) {
+		return err
+	}
+	if checkErr := anchor.Check(); checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	return err
 }
 
 // validatePublicationLock confirms ctx holds an active home publication lock for the resolved home and gateway home.
@@ -183,6 +256,11 @@ func validatePublicationLock(ctx context.Context, resolver paths.Resolver, p Pub
 	}
 	if !revalidateHomeLock(lock, home, gatewayHome) {
 		return nil, "", errPublicationLockNotHeld
+	}
+	if anchor := configanchor.From(ctx, gatewayHome); anchor != nil {
+		if err := anchor.Check(); err != nil {
+			return nil, "", publishFailure(filepath.Join(gatewayHome, commandLauncherName), err)
+		}
 	}
 	return lock, gatewayHome, nil
 }

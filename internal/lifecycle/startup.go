@@ -29,6 +29,9 @@ func (f Files) ClearStartupFailure() error {
 	if !validStateDir(f.StateDir) {
 		return &fs.PathError{Op: "clear startup failure", Path: f.StateDir, Err: fs.ErrInvalid}
 	}
+	if f.anchor != nil {
+		return f.removeStateEntry(failureFile)
+	}
 	path := filepath.Join(f.StateDir, failureFile)
 	// unlink, not os.Remove: os.Remove falls back to removing an empty directory.
 	if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {

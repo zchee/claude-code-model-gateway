@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf16"
 
+	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
 )
@@ -60,6 +62,29 @@ type Effects struct {
 	observer EffectObserver
 	// frameMode is the Mode of every checkpoint, set by the command that runs.
 	frameMode string
+	storage   *migrationStorage
+}
+
+// migrationStorage is the operation's retained directory and journal-entry authority.
+// Its keys are lookup labels for bindings derived independently of journal strings.
+type migrationStorage struct {
+	anchor   *configanchor.Anchor
+	dirs     map[string]*migrationDirectory
+	files    map[string]*os.File
+	settings map[string]migrationSetting
+	lost     error
+}
+
+type migrationDirectory struct {
+	file    *os.File
+	parent  *os.File
+	name    string
+	private bool
+}
+
+type migrationSetting struct {
+	target string
+	link   *string
 }
 
 // report delivers one checkpoint to the observer, if there is one, and returns once the observer has returned.

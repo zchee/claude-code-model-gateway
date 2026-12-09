@@ -21,6 +21,11 @@ import (
 	"io/fs"
 )
 
+// ReplaceSettingsAt returns errors.ErrUnsupported on non-Unix platforms.
+func ReplaceSettingsAt(*Dir, string, func([]byte, fs.FileInfo) ([]byte, error), func() error, func(fs.FileInfo, string, fs.FileInfo) error) error {
+	return errors.ErrUnsupported
+}
+
 func (writer) writeFile(string, []byte, fs.FileMode) error { return errors.ErrUnsupported }
 func (writer) replaceSettings(string, func([]byte) ([]byte, error), func(preparedFile, string)) error {
 	return errors.ErrUnsupported

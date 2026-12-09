@@ -76,13 +76,23 @@ var (
 
 // stageProxy takes the same path as StageProxy with smaller stream ceilings for boundary tests.
 func (c Client) stageProxy(ctx context.Context, stageDir, goos, goarch string, max limits, syncFile func(*os.File) error) (string, error) {
+	return c.stageProxyIn(ctx, stageDir, goos, goarch, max, syncFile, nil, nil)
+}
+
+func (c Client) stageProxyIn(ctx context.Context, stageDir, goos, goarch string, max limits, syncFile func(*os.File) error, held *os.File, guard func() error) (string, error) {
 	if (goos != "darwin" && goos != "linux") || (goarch != "arm64" && goarch != "amd64") {
 		return "", fmt.Errorf("unsupported proxy platform %s/%s", goos, goarch)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	st, err := openStage(stageDir)
+	var st *stage
+	var err error
+	if held == nil {
+		st, err = openStage(stageDir)
+	} else {
+		st, err = openHeldStage(held, guard)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -195,6 +205,15 @@ func (c Client) stageProxy(ctx context.Context, stageDir, goos, goarch string, m
 // the staging directory: the function takes no lock and guarantees nothing against them.
 func (c Client) StageProxy(ctx context.Context, stageDir, goos, goarch string) (string, error) {
 	return c.stageProxy(ctx, stageDir, goos, goarch, defaultLimits, (*os.File).Sync)
+}
+
+// StageProxyAt verifies one archive using the borrowed staging directory rather than reopening its pathname.
+// The guard revalidates the caller's directory bindings before each new staging effect.
+func (c Client) StageProxyAt(ctx context.Context, dir *os.File, goos, goarch string, guard func() error) (string, error) {
+	if dir == nil || guard == nil {
+		return "", errInvalidStage
+	}
+	return c.stageProxyIn(ctx, dir.Name(), goos, goarch, defaultLimits, (*os.File).Sync, dir, guard)
 }
 
 // credential returns the bearer for the API request and the name of its source, or two empty strings for an
