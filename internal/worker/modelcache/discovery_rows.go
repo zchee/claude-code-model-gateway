@@ -54,11 +54,18 @@ func discoveryOwnedBy(doc jsonx.WireValue, baseURL string) bool {
 	return baseURL != "" && owner.Kind == '"' && slices.Equal(owner.Text, utf16.Encode([]rune(baseURL)))
 }
 
-// WriteDiscoveryRows writes precomposed picker rows for a caller already wired to baseURL.
+// WriteDiscoveryRows writes precomposed picker rows using the supplied baseURL, without checking wiring.
+// Unless forced, it leaves a cache with matching model rows unchanged.
 func WriteDiscoveryRows(path, baseURL string, rows jsontext.Value, resolver policy.Resolver, fetchedAt int64, force bool) (DiscoverySyncResult, error) {
-	return SyncDiscoveryRows(path, baseURL, baseURL, func() (jsontext.Value, policy.Resolver) {
-		return rows, resolver
-	}, func() int64 { return fetchedAt }, force)
+	result := DiscoverySyncResult{CachePath: path}
+	if err := validateDiscoveryCachePath(path); err != nil {
+		return result, err
+	}
+	var existing jsonx.WireValue
+	if !force {
+		existing, _ = ReadDiscoveryCache(path)
+	}
+	return writeDiscoveryRows(result, baseURL, rows, resolver, func() int64 { return fetchedAt }, force, existing)
 }
 
 // SyncDiscoveryRows refreshes the discovery cache if the caller or cache belongs to this gateway.
@@ -71,13 +78,7 @@ func SyncDiscoveryRows(path, effectiveURL, canonicalURL string, rows func() (jso
 		return skip, nil
 	}
 	wired := effectiveURL == canonicalURL
-	if path == "" {
-		if !wired {
-			return skip, nil
-		}
-		return result, errors.New("modelcache: the discovery cache path is unavailable")
-	}
-	if _, _, err := splitDiscoveryPath(path); err != nil {
+	if err := validateDiscoveryCachePath(path); err != nil {
 		if !wired {
 			return skip, nil
 		}
@@ -91,7 +92,20 @@ func SyncDiscoveryRows(path, effectiveURL, canonicalURL string, rows func() (jso
 		return skip, nil
 	}
 	value, resolver := rows()
-	models, err := discoveryModels(value, resolver)
+	return writeDiscoveryRows(result, canonicalURL, value, resolver, timestamp, force, existing)
+}
+
+func validateDiscoveryCachePath(path string) error {
+	if path == "" {
+		return errors.New("modelcache: the discovery cache path is unavailable")
+	}
+	_, _, err := splitDiscoveryPath(path)
+	return err
+}
+
+// writeDiscoveryRows compares and writes using only the snapshot already read by the caller.
+func writeDiscoveryRows(result DiscoverySyncResult, baseURL string, rows jsontext.Value, resolver policy.Resolver, timestamp func() int64, force bool, existing jsonx.WireValue) (DiscoverySyncResult, error) {
+	models, err := discoveryModels(rows, resolver)
 	if err != nil {
 		return result, err
 	}
@@ -100,11 +114,11 @@ func SyncDiscoveryRows(path, effectiveURL, canonicalURL string, rows func() (jso
 		result.State = "unchanged"
 		return result, nil
 	}
-	data, err := jsonx.EncodeState(discoveryDocument(canonicalURL, timestamp(), models))
+	data, err := jsonx.EncodeState(discoveryDocument(baseURL, timestamp(), models))
 	if err != nil {
 		return result, err
 	}
-	if err := writeDiscoveryFile(path, data); err != nil {
+	if err := writeDiscoveryFile(result.CachePath, data); err != nil {
 		return result, err
 	}
 	result.State = "wrote"
