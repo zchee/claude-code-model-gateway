@@ -609,5 +609,9 @@ if the Node gateway should serve, to start it with its own CLI.
 - **No release archives, `self update`, bundled binary or network installer**: install with `go install` and
   `setup`.
 - **Windows** is not supported in this release.
+- **Shadow serving is not available in this version.** With `MODEL_GATEWAY_SHADOW=1`, only two commands are
+  available on supported platforms: `shadow preflight` inspects proposed resources, and `shadow report` reads
+  existing evidence. Shadow mode refuses `serve-shim`, `serve-worker`, `stop`, `status` and `doctor` before
+  accessing gateway state. Do not use shadow mode for a live account check or a pre-cutover soak.
 - `serve-shim`, `serve-worker`, `readiness-gate` and `hook` are internal commands for the gateway and the
   hooks; do not run them by hand.

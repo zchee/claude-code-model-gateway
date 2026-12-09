@@ -2,8 +2,8 @@
 
 Baseline: Go commit `73f07fd410a6` compared with the Node plugin source at `e18fc7fbdf09`, the revision in use when this
 matrix was written. **COVERED** means the pinned tree contains the named assertions, not that a run passed. **GAP**
-means a deterministic behavior, regression check or operator instruction is missing. **SHADOW ONLY** is reserved for
-observations that depend on real identities, entitlements or the configured client. Rows count independently checkable
+means a deterministic behavior, regression check or operator instruction is missing. **AFTER THE SWITCH** means
+provable only with real accounts, right after the switch, using the configured client. Rows count independently checkable
 behaviors, not individual names, requests or event records. At `73f07fd410a6`, every test named under COVERED passed by
 name in each applicable Linux/amd64 venue tier and on both hosted runners (`ubuntu-26.04` and `xcode-27`).
 
@@ -56,14 +56,16 @@ CI result. No live test or CI action is implied by this map.
 | Full Claude/Codex/Grok windows in `context-window.json` | All three accept full; Codex saves the literal string (not a number or an absent key), and setting Claude back to full removes an earlier project cap. `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Claude full` (L135) [U]; `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Grok full` (L136) [U]; `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Codex full` (L137) [U]; `internal/cli/contextwindow/batch_validation_test.go:31` `TestWindowBatchValidation` / `success: full is saved as a string` (L206) [U]; `internal/cli/contextwindow/requires_project_process_test.go:27` `TestClaudeWindowRequiresProject` / `success: full removes the previously saved cap` (L149) [P] |
 | Project wiring, `wired-projects.json`, discovery switch | Repair registers a wired project once; registry reading selects valid project/file entries without rewriting the source; setup preserves authored values while adding local wiring. `internal/wiring/repair_context_test.go:501` `TestRepairContextParity` / `success: Repair registers a wired project once` (L515) [U]; `internal/wiring/registry_test.go:25` `TestProjectRegistry` / `success: mixed registrations` (L27) [U]; `internal/cli/setup/setup_process_test.go:350` `TestSetupAutomaticWiring` / `success: absent wiring preserves personal socket, pins, and cap while wiring local settings` (L445) [P]; `internal/pins/pins_test.go:369` `TestEnvBlock` / `success: default` (L371) [U] |
 
-## SHADOW ONLY
+## AFTER THE SWITCH
 
-| Feature | Evidence or acceptance condition |
+These four outcomes are provable only with real accounts, right after the switch. Use the ordinary gateway only after a separately authorized switch; neither shadow command serves requests. Record the selection, route and completion or failure without storing credentials or request content.
+
+| Feature | Acceptance condition |
 |---|---|
-| Live native Anthropic / configured client defaults | In a separately wired disposable client pointed at the isolated listener, the native model answers a harmless turn, and route evidence says Anthropic, not proxy. Check the effective Haiku selection and other client-owned defaults in the client; do not infer them from the gateway’s pin file. Deterministic tests establish routing and original bytes for concrete native IDs. An isolated settings fixture could also test preservation of an authored Haiku setting; neither check establishes the live client’s effective default. |
-| Live Codex account and tier availability | An authorized shadow request to each required selection finishes with the expected route/model, including a tiered request and Daybreak. A visible picker row followed by a model-specific 400 is not acceptance; capture only the status/model, without changing anyone’s login. No assertion about priority latency. Deterministic tests can establish selected proxy and ID, restored picker model, error propagation and no fallback or retry on a model-specific 400. |
-| Live Vertex account, project and served model | The isolated client actually completes a harmless Vertex turn on the intended account/project, using bare or prefixed Gemini as selected and preserving the fast model name. A discovery row or a working Gemini API key is not evidence for Vertex. Deterministic tests establish the selected Vertex backend, forwarded bare or prefixed tier ID and stripped client credentials. |
-| Live Grok native and proxy paths | With a valid shadow-safe credential available, the base Grok turn completes through native translation and Fast through the proxy. Observe completion and route independently. A credential needing refresh makes this inconclusive in shadow; do not refresh it there. Deterministic tests can establish base/native versus fast/proxy routing, response translation and completion or error handling on fixtures. |
+| Native Anthropic and client defaults | A harmless native turn completes on the Anthropic route. Check the effective Haiku selection and other client-owned defaults in the configured client, not in the gateway pin file. |
+| Codex account and tier availability | Each required selection, including a tier and Daybreak, completes on its intended serving account and route. A listed model followed by a model-specific 400 is not a pass; do not change login or infer a latency benefit. |
+| Vertex account, project and served model | A harmless Vertex turn completes on the intended account and project for the requested model, preserving the selected fast name. A Gemini API result or discovery row does not establish Vertex access. |
+| Grok native and proxy paths | Check a completed base turn through native translation and a completed Fast turn through the proxy separately. One cannot establish the other. |
 
 ## Deliberate differences relevant to this profile
 
@@ -92,8 +94,7 @@ reasoning budget.
 
 The external switch mod’s on/off UI, throttle and JSON extraction are not code in this repository. The matrix checks its
 gateway-side contracts separately. The actual mod, Sidequest picker and effective user-authored Haiku setting require a
-client observation; their installation state is not inferable from Go unit tests. An isolated client must not invoke a
-launcher bound to the normal state. Shadow intentionally refuses `env`, `ensure`, `readiness-gate`, `setup`, and proxy
-process management; it cannot exercise the normal-home updater or watchdog as a live test. Those belong to isolated
-process fixtures or a separately authorized cutover, not to a shadow command sequence. No normal settings rewrite or
-login is necessary for the static checks.
+client observation; their installation state is not inferable from Go unit tests. Exercise updater, hooks and watchdog
+behavior in isolated process fixtures, not in a shadow session. `shadow preflight` and `shadow report` inspect only.
+Static checks need no normal settings rewrite or login; real client and entitlement observations belong after a
+separately authorized switch.

@@ -106,7 +106,7 @@ var (
 	RequestLog          = toggle("CODEX_GATEWAY_REQUEST_LOG", "Write request route logs.", "lib/runtime.js:35; lib/commands.js:126", true)
 	RequestLogPath      = candidate("CODEX_GATEWAY_REQUEST_LOG_PATH", "state/logs/request-routes.jsonl", "Request route log file.", "Use any nonempty string without trimming.", "lib/runtime.js:36; lib/commands.js:127")
 	Sentry              = toggle("CODEX_GATEWAY_SENTRY", "Enable the synthetic compaction sentry.", "lib/request-worker.js:255", true)
-	ShadowMode          = toggle("MODEL_GATEWAY_SHADOW", "Run an isolated gateway without managing the proxy.", "Go port only: internal/shadow", false)
+	ShadowMode          = toggle("MODEL_GATEWAY_SHADOW", "Inspect proposed resources with shadow preflight or existing evidence with shadow report; shadow serving is unavailable in this version.", "Go port only: internal/shadow", false)
 	SocketPath          = candidate("CODEX_GATEWAY_SOCKET_PATH", `state/gateway.sock; Windows: \\.\pipe\model-gateway`, "Local gateway socket or Windows named pipe.", "Use any nonempty string without trimming.", "lib/runtime.js:47–49")
 	SSEHeartbeatSeconds = numberKey("CODEX_GATEWAY_SSE_HEARTBEAT_S", "Stream heartbeat interval in seconds; zero disables heartbeats.", "accept a finite nonnegative value and convert seconds to milliseconds at the worker.", "lib/request-worker.js:268–271", 20, finiteNonnegative)
 	StartupGeneration   = rawKey("MODEL_GATEWAY_STARTUP_GENERATION", "Generation recorded in the supervisor failure diagnostic.", "Preserve an explicitly empty string; omit the field if unset.", "lib/commands.js:624")

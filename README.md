@@ -64,7 +64,7 @@ When a home has no active legacy Node plugin installation (or has a committed mi
 | `env [--write-project \| --write-user \| --remove] [--reconcile]` | Inspect or update Claude Code environment wiring and hooks. |
 | `doctor` | Run full diagnostics across settings, hosts file, catalog age, pins, and processes. |
 | `migrate (--start \| --keep-stopped \| --rollback) [--sessions-closed]` | Perform offline journaled migration from the legacy Node plugin or restore pre-images on rollback. |
-| `shadow (preflight \| report)` | Verify shadow-mode isolation constraints or inspect shadow state (`MODEL_GATEWAY_SHADOW=1`). |
+| `shadow (preflight \| report)` | Inspect the proposed shadow resources or evaluate an existing evidence file; neither command starts a gateway. |
 | `readiness-gate` | Internal hook command reading JSON hook input on stdin and restoring readiness within bounded deadlines. |
 | `hook session-start` | Internal plugin hook publisher for compatibility launchers and breadcrumb metadata. |
 | `serve-shim` / `serve-worker` | Foreground supervisor and request worker entrypoints. |
@@ -93,10 +93,9 @@ Use `--keep-stopped` to migrate without starting the Go supervisor afterward, or
 
 ## Shadow Mode
 
-Setting `MODEL_GATEWAY_SHADOW=1` restricts execution to an isolated shadow state directory and a minimal command allowlist (`serve-shim`, `serve-worker`, `status`, `status --json`, `doctor`, `stop`, `shadow preflight`, `shadow report`):
+With `MODEL_GATEWAY_SHADOW=1`, only `shadow preflight` and `shadow report` are available on supported platforms. `shadow preflight` checks and lists proposed resources without starting a gateway. `shadow report` reads existing evidence; it does not collect it.
 
-- Before starting any listener or worker, passive resource graph assembly checks that every prospective file write stays inside the shadow state root, public/worker binds use distinct `127.0.0.1` ports that do not collide with the normal instance, and no normal-instance settings, caches, or proxy credentials are mutated.
-- `model-gateway shadow preflight` validates and prints the planned resource graph in plain text without touching disk or sockets.
+Shadow serving is not available in this version. Shadow mode refuses `serve-shim`, `serve-worker`, `stop`, `status` and `doctor` with exit 1 before accessing gateway state, even with flags. A successful preflight is not permission to start a second instance. Every other value of `MODEL_GATEWAY_SHADOW`, including an unset variable, leaves ordinary command behavior unchanged.
 
 ## Further Documentation
 

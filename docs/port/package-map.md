@@ -44,7 +44,7 @@ message content.
 
 Phases: 0 foundations, 1 pure logic, 2 worker, 3 supervisor and process layer, 4 command line and settings,
 5 packaging, migration and shadow mode, 6 rehearsal and cutover. Phases 0 to 5 and the phase 6
-rehearsal are on `main`; what is left of phase 6 (shadow soak and cutover) is run by the user.
+rehearsal are on `main`. The live shadow soak is parked; cutover is a separate operator decision.
 
 ## 1. The request path (worker)
 
@@ -132,7 +132,7 @@ How the gateway writes itself into Claude Code's settings and keeps its own file
 | Package | What it does | Replaces | Phase | Status |
 |---|---|---|---|---|
 | `migrate` | Switches a home from the Node gateway to the Go one, with a journal and a rollback | new | 5 | ✅ |
-| `shadow` | Runs a second, isolated instance beside the live one for a soak, and reports on it | new | 5 | ✅ |
+| `shadow` | Validates proposed resources with `shadow preflight` and evaluates existing evidence with `shadow report`; this release refuses shadow serving. | new | 5 | ✅ |
 | `plugin/`, `.claude-plugin/marketplace.json` | The Claude Code plugin and its marketplace entry (not Go) | the Node plugin | 5 | ✅ |
 
 Not ported: `lib/remote-control.js`. The Go version never writes the hosts file. It only detects, read-only, the hosts

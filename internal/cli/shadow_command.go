@@ -44,6 +44,7 @@ const (
 	shadowUnavailableError = "model-gateway: command unavailable in shadow mode.\n"
 	shadowDisabledError    = "model-gateway: shadow mode is not enabled.\n"
 	shadowWindowsError     = "model-gateway: shadow mode is not supported on Windows.\n"
+	shadowServingError     = "model-gateway: shadow serving is not available in this version.\n"
 )
 
 // runShadowGate enforces shadow-mode command eligibility and dispatches shadow subcommands before ordinary root setup.
@@ -65,6 +66,13 @@ func runShadowGate(args []string, _ io.Reader, stdout, stderr io.Writer, p Proce
 		_, _ = io.WriteString(stderr, shadowUsageLine)
 		return true, 2
 	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve-shim", "serve-worker", "stop", "status", "doctor":
+			_, _ = io.WriteString(stderr, shadowServingError)
+			return true, 1
+		}
+	}
 	if !shadow.Allowed(args) {
 		_, _ = io.WriteString(stderr, shadowUnavailableError)
 		return true, 1
@@ -73,10 +81,7 @@ func runShadowGate(args []string, _ io.Reader, stdout, stderr io.Writer, p Proce
 		_, _ = io.WriteString(stderr, shadowWindowsError)
 		return true, 1
 	}
-	if len(args) == 2 && args[0] == "shadow" {
-		return true, runShadowSubcommand(args[1], stdout, stderr, p)
-	}
-	return false, 0
+	return true, runShadowSubcommand(args[1], stdout, stderr, p)
 }
 
 func runShadowSubcommand(sub string, stdout, stderr io.Writer, p Process) int {

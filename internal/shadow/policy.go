@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package shadow decides, before any service is built, whether a shadow gateway may run and which
-// files, listeners and network authorities it may touch.
+// Package shadow checks command eligibility and proposed resources and evaluates recorded evidence; it does not start a gateway.
 package shadow
 
 import (
@@ -81,24 +80,17 @@ func Enabled(lookup config.LookupEnv) bool {
 	return ok && value == "1"
 }
 
-// shadowCommands are the only command vectors a shadow gateway admits, compared token by token.
+// shadowCommands are the only command vectors shadow mode admits, compared token by token.
 var shadowCommands = [][]string{
-	{"serve-shim"},
-	{"serve-worker"},
-	{"status"},
-	{"status", "--json"},
-	{"doctor"},
-	{"stop"},
 	{"shadow", "preflight"},
 	{"shadow", "report"},
 }
 
 // Allowed validates the complete command vector after the executable name.
 //
-// It reports whether argv equals one admitted vector exactly: serve-shim, serve-worker, status,
-// status --json, doctor, stop, shadow preflight or shadow report. Every other vector, including an
-// empty one, help, version and completion entry points, aliases, other spellings and extra tokens, is
-// refused. argv is only read.
+// It reports whether argv equals shadow preflight or shadow report exactly. Every other vector,
+// including an empty one, help, version and completion entry points, aliases, other spellings and
+// extra tokens, is refused. argv is only read.
 func Allowed(argv []string) bool {
 	return slices.ContainsFunc(shadowCommands, func(command []string) bool { return slices.Equal(command, argv) })
 }
