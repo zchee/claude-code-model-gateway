@@ -35,6 +35,7 @@ concurrency:
 
 jobs:
   checks:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/unit/explore-migration-cycle' }}
     permissions:
       contents: read
     strategy:
@@ -403,7 +404,7 @@ jobs:
     # asks for it. Containment is this runner's teardown after the job plus the
     # benchmark's own marker sweep.
     # Never in the same dispatch as the interruption control.
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.node_baseline && !inputs.node_baseline_interrupt }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/unit/explore-migration-cycle' && inputs.node_baseline && !inputs.node_baseline_interrupt }}
     permissions:
       contents: read
     runs-on: xcode-27
@@ -516,7 +517,7 @@ jobs:
 
   node-baseline-inputs:
     # The baseline and its interruption control are separate dispatches.
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.node_baseline && inputs.node_baseline_interrupt }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/unit/explore-migration-cycle' && inputs.node_baseline && inputs.node_baseline_interrupt }}
     permissions: {}
     runs-on: ubuntu-26.04
     steps:
@@ -530,7 +531,7 @@ jobs:
     # its gateway children and once by letting its step run into the step
     # deadline, beside an unrelated process that must survive. It checks what
     # cleanup did and never publishes a baseline.
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.node_baseline_interrupt && !inputs.node_baseline }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/unit/explore-migration-cycle' && inputs.node_baseline_interrupt && !inputs.node_baseline }}
     permissions:
       contents: read
     runs-on: xcode-27
@@ -660,3 +661,105 @@ jobs:
           name: node-baseline-darwin-interrupt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/node-baseline-darwin-interrupt
           if-no-files-found: error
+
+  migration-cycle-exploratory:
+    name: migration cycle (exploratory)
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/unit/explore-migration-cycle' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      TMPDIR: /tmp
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - name: Build and run the migration cycle without the evidence observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(node --version)" = v24.11.1
+          if ! command -v lsof >/dev/null; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lsof
+          fi
+          for tool in lsof ss systemd-run jq ps; do command -v "$tool" >/dev/null || exit 1; done
+          if command -v claude >/dev/null; then exit 1; fi
+          "$GITHUB_WORKSPACE/hack/venue-attest-ci"
+          "$GITHUB_WORKSPACE/hack/venue-check"
+          "$GITHUB_WORKSPACE/hack/pinned-source"
+          umask 077
+          stage=$(mktemp -d /tmp/mgr.XXXXXXXX)
+          install -dm700 "$stage/home" "$stage/config" "$stage/cache" "$stage/tmp" "$stage/evidence"
+          cp -- "$HOME/.model-gateway-test-venue" "$stage/home/.model-gateway-test-venue"
+          chmod 0600 "$stage/home/.model-gateway-test-venue"
+          export TMPDIR=/tmp
+          cp -R "$GITHUB_WORKSPACE/.cache/model-gateway-js/plugins/model-gateway" "$stage/legacy"
+          npm --prefix "$stage/legacy" ci --ignore-scripts --no-audit --no-fund
+          test "$(jq -r .version "$stage/legacy/node_modules/ajv/package.json")" = 8.20.0
+          go build -trimpath -ldflags '-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=0.57.0' -o "$stage/claude-code-model-gateway" .
+          go test -c -tags=process,rehearsal -o "$stage/migrate.test" ./internal/migrate
+          unit="mg-explore-cycle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          service_user=$(id -un)
+          node_bin=$(command -v node)
+          status=0
+          sudo /usr/bin/env "PATH=$PATH" systemd-run \
+            --unit="$unit" \
+            --wait \
+            --pipe \
+            --collect \
+            --property="User=$service_user" \
+            --property=NoNewPrivileges=yes \
+            --property=PrivateNetwork=yes \
+            --property=KillMode=control-group \
+            --property=UMask=0077 \
+            --property=ProtectSystem=strict \
+            --property="ReadWritePaths=$stage" \
+            --property="InaccessiblePaths=$GITHUB_WORKSPACE/.cache/model-gateway-js" \
+            --property=RuntimeMaxSec=1200 \
+            --working-directory="$GITHUB_WORKSPACE" \
+            /usr/bin/env -i \
+              "HOME=$stage/home" \
+              "XDG_CONFIG_HOME=$stage/config" \
+              "XDG_CACHE_HOME=$stage/cache" \
+              "TMPDIR=$stage/tmp" \
+              GOTOOLCHAIN=local \
+              "PATH=$PATH" \
+              "REHEARSAL_STAGE=$stage" \
+              "REHEARSAL_EVIDENCE=$stage/evidence" \
+              "REHEARSAL_UNIT=$unit.service" \
+              "REHEARSAL_NODE=$node_bin" \
+              "$stage/migrate.test" -test.run '^TestMigrationRehearsal$' -test.v -test.count=1 -test.timeout=15m \
+            2>&1 | tee "$stage/test.log" || status=$?
+          if (( status != 0 )); then
+            printf 'Migration cycle execution or log capture failed (status %d).\n' "$status" >&2
+            exit "$status"
+          fi
+          if ! awk '
+            /^--- PASS: TestMigrationRehearsal \([0-9]+(\.[0-9]+)?s\)$/ { pass++ }
+            /^[[:space:]]*--- FAIL/ { bad = 1 }
+            /^[[:space:]]*--- SKIP: TestMigrationRehearsal([[:space:]\/]|$)/ { bad = 1 }
+            END { exit !(pass == 1 && !bad) }
+          ' "$stage/test.log"; then
+            printf 'Expected exactly one parent PASS and no migration failures or skips.\n' >&2
+            exit 1
+          fi
+          printf 'case\tbranch\tstep\texit\tlistener\tstop marker\tupstream requests\n'
+          jq -r 'select(.step == "node-start" or .step == "doctor" or .step == "migrate-refusal"
+                        or .step == "node-stop" or .step == "forward" or .step == "go-gate"
+                        or .step == "rollback" or .step == "node-restart" or .step == "node-stop-again"
+                        or .step == "forward-again" or .step == "cleanup")
+                 | [.case, .branch, .step, .exit, .listener, .marker, .upstreamRequests] | @tsv' \
+            "$stage/evidence/cases.jsonl"
