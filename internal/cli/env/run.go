@@ -204,7 +204,7 @@ func observeSettings(call cmdctx.Call, project string, anchor *configanchor.Anch
 	var projects []string
 	if includeRegistered {
 		store := wiring.Store{Paths: call.Paths, Project: project, Lookup: call.Lookup}
-		projects, err = store.RecordedProjects()
+		projects, err = store.RecordedProjectsForWrite()
 		if err != nil {
 			return nil, err
 		}
@@ -222,7 +222,7 @@ func observeSettings(call cmdctx.Call, project string, anchor *configanchor.Anch
 		if filepath.Clean(dir) != filepath.Clean(project) {
 			// A stale registration has no settings to edit. If it later
 			// appears, the replacement still refuses its unobserved path.
-			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			if info, err := os.Stat(filepath.Clean(dir)); errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
 				continue
 			}
 		}

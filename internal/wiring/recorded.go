@@ -15,6 +15,7 @@
 package wiring
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,9 +49,28 @@ func (s Store) RecordedProjects() ([]string, error) {
 	if !ok || list.Kind != '[' {
 		return nil, fmt.Errorf("read project registry %s: no projects list", file)
 	}
-	seen := make(map[string]bool, len(list.Elements))
-	projects := make([]string, 0, len(list.Elements))
-	for _, entry := range list.Elements {
+	return recordedProjectPaths(list.Elements), nil
+}
+
+// RecordedProjectsForWrite lists the paths to observe before editing settings, using the same registry
+// reader as registry updates. An unusable registry is treated as empty unless it exceeds the size limit.
+// Nothing is written.
+func (s Store) RecordedProjectsForWrite() ([]string, error) {
+	file, err := s.stateFile(registryName)
+	if err != nil {
+		return nil, err
+	}
+	rec, err := readRegistry(context.Background(), file)
+	if err != nil {
+		return nil, fmt.Errorf("read project registry: %w", err)
+	}
+	return recordedProjectPaths(rec.projects), nil
+}
+
+func recordedProjectPaths(entries []jsonx.WireValue) []string {
+	seen := make(map[string]bool, len(entries))
+	projects := make([]string, 0, len(entries))
+	for _, entry := range entries {
 		p, ok := projectPath(entry)
 		if !ok {
 			continue
@@ -62,5 +82,5 @@ func (s Store) RecordedProjects() ([]string, error) {
 		seen[key] = true
 		projects = append(projects, p)
 	}
-	return projects, nil
+	return projects
 }
