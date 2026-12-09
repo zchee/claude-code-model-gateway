@@ -16,7 +16,10 @@
 
 package modelcache
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 // openForRead opens path following symlinks, after checking that it names a regular file; the caller
 // checks the opened handle again before reading it.
@@ -30,3 +33,6 @@ func openForRead(path string) (*os.File, error) {
 	}
 	return os.Open(path)
 }
+
+// openDiscoveryForRead refuses ownership checks without the supported no-follow open.
+func openDiscoveryForRead(string) (*os.File, error) { return nil, errors.ErrUnsupported }

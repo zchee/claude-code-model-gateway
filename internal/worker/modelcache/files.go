@@ -63,6 +63,26 @@ func readSmallFile(path string) ([]byte, error) {
 	return readLimited(f, maxFileBytes)
 }
 
+// readDiscoveryFile bounds a read of the regular file at the discovery cache entry itself.
+func readDiscoveryFile(path string) ([]byte, error) {
+	f, err := openDiscoveryForRead(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	if info.Size() > maxFileBytes {
+		return nil, errTooLarge
+	}
+	return readLimited(f, maxFileBytes)
+}
+
 // lastMember returns the raw bytes of the last top-level member named name in the JSON object doc,
 // as JSON.parse keeps the last duplicate. Raw bytes keep invalid UTF-8 and escaped surrogates for
 // the strict readers downstream. A document JSON.parse would reject has no members.

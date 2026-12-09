@@ -75,11 +75,15 @@ When a home has no active legacy Node plugin installation (or has a committed mi
 ## Supported Providers and Models
 
 - **Codex**: routed through `claude-code-proxy` using the ChatGPT subscription signed in via `"$HOME/.claude/model-gateway/bin/model-gateway" login`; tier ids and their windows are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
-- **Google AI Ultra plan (`google-ai`)**: needs a `claude-code-proxy` dev build that has the `google-ai` provider; see [its builds, setup and rows](plugin/skills/model-gateway/SKILL.md#supported-providers) and [its sign-in and status](plugin/skills/model-gateway/SKILL.md#sign-in-versus-restart). Running `setup` again can replace that dev build with a release that lacks the provider, which removes these models.
-- **Vertex AI (`vertex`)**: uses Google Application Default Credentials and project configuration (`vertex.project` or `CCP_VERTEX_PROJECT` / `GOOGLE_CLOUD_PROJECT`); the Gemini 4 `-fast` Priority PayGo names are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
+- **Vertex AI (`vertex`)**: uses Google Application Default Credentials and a Google Cloud project (`vertex.project` or `CCP_VERTEX_PROJECT` / `GOOGLE_CLOUD_PROJECT`). Bare Gemini ids route here; [Priority PayGo and model access](plugin/skills/model-gateway/SKILL.md#supported-providers) are separate from authentication.
+- **Gemini API (`gemini/`)**: uses an API key and Google's Interactions API; paid usage is billed to the key's Google Cloud project.
+- **Google AI Ultra plan (`antigravity/`)**: uses Cloud Code PA and the user's subscription quota, not Google Cloud project billing. Read the [access warning before signing in](plugin/skills/model-gateway/SKILL.md#sign-in-versus-restart).
+- **Ollama Cloud (`ollama/`)**: advertises models dynamically when enabled and a key is configured; use the full model name and tag.
 - **Grok (`grok`)**: native Grok message translation and proxy-advertised Grok rows.
 - **Other proxy providers**: Kimi (`kimi`), Cursor (`cursor`), Muse (`muse`), OpenCode Go (`opencode`), local `llama-server` (`local`), and LM Studio (`lmstudio`).
 - **Anthropic**: byte-preserving passthrough to `api.anthropic.com`.
+
+For a provider that needs a dev build of `claude-code-proxy`, `setup` can replace that build with a release that lacks the provider and remove its rows. The supervisor uses the proxy's `/healthz` to decide whether a restart is needed; a slow `/v1/models` can delay readiness or preserve the previous listing without restarting a healthy proxy. For stale picker rows, run `catalog --refresh` from a wired project and restart the Claude Code session. See [model listing and cache behavior](plugin/skills/model-gateway/SKILL.md#models-and-the-http-listing).
 
 ## Migrating from the Node Plugin
 

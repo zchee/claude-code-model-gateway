@@ -34,6 +34,7 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 
+	"github.com/zchee/claude-code-model-gateway/internal/config"
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
@@ -246,12 +247,13 @@ func route(id string, p Policy) (provider, base string) {
 	return "", ""
 }
 
-// LabelError identifies a Codex model whose label suffix has an empty word.
+// LabelError described an empty Codex suffix word in older catalog builds.
+// Empty words are now skipped, so the catalog no longer emits this error.
 type LabelError struct {
 	Base string
 }
 
-// Error describes why the model cannot be labeled.
+// Error describes why the model could not be labeled.
 func (e *LabelError) Error() string {
 	return fmt.Sprintf("cannot label Codex model %q: empty suffix word", e.Base)
 }
@@ -264,21 +266,16 @@ func modelLabel(pattern *regexp.Regexp, provider, base string) (string, error) {
 		}
 		return strings.ReplaceAll(base, "-", " "), nil
 	case "codex":
-		rest := strings.TrimPrefix(base, "gpt-")
-		parts := pattern.FindStringSubmatch(rest)
-		if parts == nil {
-			return "GPT-" + strings.ReplaceAll(rest, "-", " "), nil
-		}
-		label := "GPT-" + parts[1]
-		if parts[2] == "" {
-			return label, nil
+		label, suffix := "GPT", strings.TrimPrefix(base, "gpt-")
+		if parts := pattern.FindStringSubmatch(suffix); parts != nil {
+			label, suffix = "GPT-"+parts[1], parts[2]
 		}
 		upper := cases.Upper(language.Und)
 		var out strings.Builder
 		out.WriteString(label)
-		for word := range strings.SplitSeq(parts[2], "-") {
+		for word := range strings.SplitSeq(suffix, "-") {
 			if word == "" {
-				return "", &LabelError{Base: base}
+				continue
 			}
 			out.WriteByte(' ')
 			_, size := utf8.DecodeRuneInString(word)
@@ -290,7 +287,7 @@ func modelLabel(pattern *regexp.Regexp, provider, base string) (string, error) {
 				out.WriteString(word[size:])
 			}
 		}
-		return out.String(), nil
+		return config.JSTrim(out.String()), nil
 	default:
 		return proxymodels.DisplayName(base, provider), nil
 	}

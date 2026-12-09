@@ -17,35 +17,90 @@ package modelcache
 import (
 	"encoding/json/jsontext"
 	"errors"
+	"slices"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-code-model-gateway/internal/policy"
 )
 
-// WriteDiscoveryRows writes precomposed picker rows using the supplied resolver and timestamp.
-// It shares the discovery document, the row filter, the comparison and the file replacement with
-// the worker's SyncDiscoveryCache, which checks its own path, composes its own rows and reads its
-// own clock instead of calling this function.
+const retiredDiscoveryBaseURL = "http://api.anthropic.com"
+
+// ReadDiscoveryCache reads one complete bounded discovery document without following a link at the cache entry.
+func ReadDiscoveryCache(path string) (jsonx.WireValue, bool) {
+	data, err := readDiscoveryFile(path)
+	if err != nil || !utf8.Valid(data) {
+		return jsonx.WireValue{}, false
+	}
+	doc, err := jsonx.DecodeWire(data)
+	if err != nil || doc.Kind != '{' {
+		return jsonx.WireValue{}, false
+	}
+	return doc, true
+}
+
+// DiscoveryCacheMatches reports whether the decoded cache belongs to baseURL and exactly matches the listing rows.
+func DiscoveryCacheMatches(cache jsonx.WireValue, baseURL string, rows jsontext.Value, resolver policy.Resolver) bool {
+	if !discoveryOwnedBy(cache, baseURL) {
+		return false
+	}
+	models, err := discoveryModels(rows, resolver)
+	return err == nil && sameDiscoveryModels(cache, models)
+}
+
+func discoveryOwnedBy(doc jsonx.WireValue, baseURL string) bool {
+	owner := member(doc, "baseUrl")
+	return baseURL != "" && owner.Kind == '"' && slices.Equal(owner.Text, utf16.Encode([]rune(baseURL)))
+}
+
+// WriteDiscoveryRows writes precomposed picker rows for a caller already wired to baseURL.
 func WriteDiscoveryRows(path, baseURL string, rows jsontext.Value, resolver policy.Resolver, fetchedAt int64, force bool) (DiscoverySyncResult, error) {
+	return SyncDiscoveryRows(path, baseURL, baseURL, func() (jsontext.Value, policy.Resolver) {
+		return rows, resolver
+	}, func() int64 { return fetchedAt }, force)
+}
+
+// SyncDiscoveryRows refreshes the discovery cache if the caller or cache belongs to this gateway.
+// It obtains rows only after admission and uses the same file snapshot for admission and equality.
+// This operation does not exclude other processes writing the cache.
+func SyncDiscoveryRows(path, effectiveURL, canonicalURL string, rows func() (jsontext.Value, policy.Resolver), timestamp func() int64, force bool) (DiscoverySyncResult, error) {
 	result := DiscoverySyncResult{CachePath: path}
+	skip := DiscoverySyncResult{CachePath: path, State: "skipped", Reason: "gateway-not-wired"}
+	if canonicalURL == "" || effectiveURL == retiredDiscoveryBaseURL {
+		return skip, nil
+	}
+	wired := effectiveURL == canonicalURL
 	if path == "" {
+		if !wired {
+			return skip, nil
+		}
 		return result, errors.New("modelcache: the discovery cache path is unavailable")
 	}
 	if _, _, err := splitDiscoveryPath(path); err != nil {
+		if !wired {
+			return skip, nil
+		}
 		return result, err
 	}
-	models, err := discoveryModels(rows, resolver)
+	var existing jsonx.WireValue
+	if !wired || !force {
+		existing, _ = ReadDiscoveryCache(path)
+	}
+	if !wired && !discoveryOwnedBy(existing, canonicalURL) {
+		return skip, nil
+	}
+	value, resolver := rows()
+	models, err := discoveryModels(value, resolver)
 	if err != nil {
 		return result, err
 	}
 	result.ModelCount = len(models)
-	if !force {
-		if existing, err := readSmallFile(path); err == nil && sameDiscoveryModels(existing, models) {
-			result.State = "unchanged"
-			return result, nil
-		}
+	if !force && sameDiscoveryModels(existing, models) {
+		result.State = "unchanged"
+		return result, nil
 	}
-	data, err := jsonx.EncodeState(discoveryDocument(baseURL, fetchedAt, models))
+	data, err := jsonx.EncodeState(discoveryDocument(canonicalURL, timestamp(), models))
 	if err != nil {
 		return result, err
 	}

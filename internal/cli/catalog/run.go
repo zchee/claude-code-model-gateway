@@ -364,21 +364,29 @@ func syncDiscovery(call cmdctx.Call, stateDir string, resolver policy.Resolver, 
 		return err
 	}
 	defaultBase := defaultGatewayBaseURL(call.Lookup)
-	if eff.Winner == nil || defaultBase == "" || eff.Winner.Value != defaultBase {
+	var effectiveBase string
+	if eff.Winner != nil {
+		effectiveBase = eff.Winner.Value
+	}
+	if defaultBase == "" || effectiveBase == "http://api.anthropic.com" {
 		return nil
 	}
 
 	discoveryPath, err := call.Paths.DiscoveryCachePath()
 	if err != nil {
-		return err
+		if effectiveBase == defaultBase {
+			return err
+		}
+		return nil
 	}
-	globalConfigPath, _ := call.Paths.GlobalConfigPath()
-	cached := readCachedAnthropicRows(filepath.Join(stateDir, "anthropic-models.json"))
-	server := readGlobalServerRows(globalConfigPath)
-	curPins := readCurrentPins(stateDir)
-	combined := anthropiccatalog.WithPrevious(anthropiccatalog.WithCached(shimRows, cached, resolver), server, curPins)
-
-	result, err := modelcache.WriteDiscoveryRows(discoveryPath, defaultBase, combined, resolver, time.Now().UnixMilli(), false)
+	result, err := modelcache.SyncDiscoveryRows(discoveryPath, effectiveBase, defaultBase, func() (jsontext.Value, policy.Resolver) {
+		globalConfigPath, _ := call.Paths.GlobalConfigPath()
+		cached := readCachedAnthropicRows(filepath.Join(stateDir, "anthropic-models.json"))
+		server := readGlobalServerRows(globalConfigPath)
+		curPins := readCurrentPins(stateDir)
+		combined := anthropiccatalog.WithPrevious(anthropiccatalog.WithCached(shimRows, cached, resolver), server, curPins)
+		return combined, resolver
+	}, func() int64 { return time.Now().UnixMilli() }, false)
 	if err != nil {
 		return err
 	}
@@ -532,8 +540,12 @@ func buildCatalogDocument(ctx context.Context, call cmdctx.Call, cfg catalogBuil
 		ConfigDir:   cfg.proxyConfigDir,
 		ProxyBinary: proxyBin,
 		CommandPath: commandPath,
-		RunStatus: func(ctx context.Context, binary string, args []string) (int, error) {
-			return runStatusCode(ctx, call.Environ, binary, args)
+		RunProviderStatus: func(ctx context.Context, binary string, args []string) (int, bool, error) {
+			var environ []string
+			if call.Environ != nil {
+				environ = call.Environ()
+			}
+			return readiness.RunProviderStatus(ctx, binary, args, environ, statusWaitDelay)
 		},
 		ReadGrok: func(context.Context) gwcatalog.Readiness {
 			if grokErr != nil {
@@ -577,22 +589,6 @@ func installedProxyBinary(stateDir string) string {
 		name += ".exe"
 	}
 	return filepath.Join(stateDir, "bin", name)
-}
-
-func runStatusCode(ctx context.Context, environ func() []string, binary string, args []string) (int, error) {
-	cmd := exec.CommandContext(ctx, binary, args...)
-	if environ != nil {
-		cmd.Env = environ()
-	}
-	cmd.WaitDelay = statusWaitDelay
-	err := cmd.Run()
-	if err == nil {
-		return 0, nil
-	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		return exitErr.ExitCode(), nil
-	}
-	return 0, err
 }
 
 func runAuthStatus(ctx context.Context, environ func() []string, binary string, args []string) (stdout, stderr []byte, err error) {

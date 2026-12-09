@@ -487,8 +487,8 @@ func buildWorker(s workerSetup) (worker.Options, *lifetime, error) {
 	if grokErr == nil {
 		grokIDs = compose.NewGrokModelIDs(filepath.Join(grokHome, "models_cache.json"))
 	}
-	// The effective base URL depends on the project the worker was started in; without one the worker
-	// cannot be shown to be wired, and the discovery cache is left alone.
+	// The effective base URL depends on the startup project. Without one, discovery can refresh
+	// only a cache whose own base URL already identifies this gateway.
 	var effectiveBaseURL func() (string, error)
 	settingsLevel := false
 	if project != "" {

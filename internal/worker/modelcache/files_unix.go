@@ -27,3 +27,9 @@ import (
 func openForRead(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 }
+
+// openDiscoveryForRead opens the leaf without following a symlink or waiting for a FIFO writer.
+// The kernel still resolves the parent path as written.
+func openDiscoveryForRead(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_NOCTTY, 0)
+}

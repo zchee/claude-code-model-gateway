@@ -15,14 +15,20 @@
 package readiness
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/zchee/claude-code-model-gateway/internal/config"
@@ -44,14 +50,19 @@ const (
 // The context it receives ends after the source's fifteen-second command timeout.
 type StatusRunner func(ctx context.Context, binary string, args []string) (exitCode int, err error)
 
+// ProviderStatusRunner returns the exit code and whether complete stdout contained the missing-key line.
+// A failed run, incomplete stream or timeout returns an error instead of usable status.
+type ProviderStatusRunner func(ctx context.Context, binary string, args []string) (exitCode int, missingKey bool, err error)
+
 // ProviderAuthOptions supplies injected configuration, subprocess execution, and local server states.
 type ProviderAuthOptions struct {
-	Lookup      config.LookupEnv
-	ConfigDir   string
-	ProxyBinary string
-	RunStatus   StatusRunner
-	LlamaState  *localprov.LlamaState
-	StudioState *localprov.StudioState
+	Lookup            config.LookupEnv
+	ConfigDir         string
+	ProxyBinary       string
+	RunStatus         StatusRunner
+	RunProviderStatus ProviderStatusRunner
+	LlamaState        *localprov.LlamaState
+	StudioState       *localprov.StudioState
 }
 
 // ProviderAuthState returns a proxy provider's auth or local-server state without ambient reads.
@@ -76,24 +87,108 @@ func ProviderAuthState(ctx context.Context, provider string, opts ProviderAuthOp
 	if provider == "vertex" && !vertexProjectIsSet(opts.Lookup, opts.ConfigDir) {
 		return "config-invalid"
 	}
-	if opts.RunStatus == nil {
+	if opts.RunStatus == nil && opts.RunProviderStatus == nil {
 		return "auth-unknown"
 	}
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
-	code, err := opts.RunStatus(ctx, opts.ProxyBinary, []string{provider, "auth", "status"})
+	args := []string{provider, "auth", "status"}
+	var code int
+	var missingKey bool
+	var err error
+	if opts.RunProviderStatus != nil {
+		code, missingKey, err = opts.RunProviderStatus(ctx, opts.ProxyBinary, args)
+	} else {
+		code, err = opts.RunStatus(ctx, opts.ProxyBinary, args)
+	}
 	switch {
-	case err != nil:
+	case err != nil || ctx.Err() != nil:
 		return "auth-unknown"
 	case code == 0:
 		return "ready"
 	case code == 1:
 		return "auth-missing"
-	case (provider == "vertex" || provider == "google-ai") && code == 2:
-		return "config-invalid"
-	default:
-		return "auth-unknown"
+	case code == 2:
+		switch provider {
+		case "gemini", "ollama":
+			if missingKey {
+				return "auth-missing"
+			}
+			return "config-invalid"
+		case "vertex", "antigravity":
+			return "config-invalid"
+		}
 	}
+	return "auth-unknown"
+}
+
+const maxProviderStatusOutput = 1 << 20
+
+var (
+	missingAPIKeyLine           = regexp.MustCompile(`(^|[\r\n\x{2028}\x{2029}])API key configured: false($|[\r\n\x{2028}\x{2029}])`)
+	errIncompleteProviderStatus = errors.New("provider status output was not read in full")
+)
+
+// RunProviderStatus runs and reaps one status command using the caller's deadline and pipe wait bound.
+// It returns only status facts, never child output, and rejects an incomplete stream or one over 1 MiB.
+func RunProviderStatus(ctx context.Context, binary string, args, environ []string, waitDelay time.Duration) (int, bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = environ
+	cmd.WaitDelay = waitDelay
+	stdout := providerStatusOutput{cancel: cancel, stdout: true}
+	stderr := providerStatusOutput{cancel: cancel}
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if !stdout.complete || !stderr.complete || ctx.Err() != nil {
+		return -1, false, errIncompleteProviderStatus
+	}
+	if err == nil {
+		return 0, false, nil
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exit.ExitCode(), stdout.missingKey, nil
+	}
+	return -1, false, errIncompleteProviderStatus
+}
+
+// The exec pipe copier uses ReadFrom to observe EOF; merely retaining writes cannot tell it apart
+// from WaitDelay closing a pipe. Cmd.Run joins both copiers, including on a nonzero exit.
+type providerStatusOutput struct {
+	cancel     context.CancelFunc
+	stdout     bool
+	complete   bool
+	missingKey bool
+}
+
+// Write fails closed if the pipe copier cannot distinguish EOF from an interrupted stream.
+func (o *providerStatusOutput) Write([]byte) (int, error) {
+	o.cancel()
+	return 0, errIncompleteProviderStatus
+}
+
+func (o *providerStatusOutput) ReadFrom(r io.Reader) (int64, error) {
+	var buf bytes.Buffer
+	sink := io.Discard
+	if o.stdout {
+		sink = &buf
+	}
+	n, err := io.Copy(sink, io.LimitReader(r, maxProviderStatusOutput))
+	if err == nil && n == maxProviderStatusOutput {
+		// A full buffer cannot distinguish an exact-size stream from overflow or an open pipe.
+		var extra [1]byte
+		if _, readErr := io.ReadFull(r, extra[:]); readErr != io.EOF {
+			err = errIncompleteProviderStatus
+		}
+	}
+	if err != nil {
+		o.cancel()
+		return n, errIncompleteProviderStatus
+	}
+	o.complete = true
+	o.missingKey = o.stdout && missingAPIKeyLine.Match(buf.Bytes())
+	return n, nil
 }
 
 // vertexProjectIsSet mirrors the proxy's project sources and blank rule (lib/commands.js:1674-1677).
@@ -239,8 +334,10 @@ func credentialCheck(provider string) string {
 		return "LM Studio server reachability"
 	case "vertex":
 		return "Google credentials and Vertex settings"
-	case "google-ai":
+	case "antigravity":
 		return "a stored sign-in for the OAuth client in use"
+	case "gemini", "ollama":
+		return "API key presence and " + proxymodels.ProviderLabel(provider) + " settings"
 	}
 	return "authentication"
 }
@@ -253,7 +350,7 @@ func DescribeProviderAuth(provider, state string, opts ProviderMessageOptions) s
 			return describeLlama(opts.LlamaState)
 		case studioProvider:
 			return describeStudio(opts.StudioState)
-		case "opencode":
+		case "opencode", "gemini", "ollama":
 			return "API key present"
 		}
 		return "authenticated"
@@ -316,16 +413,27 @@ func (o ProviderMessageOptions) proxyReason(state, provider, label string) strin
 			return "OpenCode Go needs an API key: set CCP_OPENCODE_API_KEY or OPENCODE_API_KEY where the gateway starts, or opencode.apiKey in " + o.configFile() + "."
 		case "vertex":
 			return "claude-code-proxy got no Google access token for Vertex AI: Application Default Credentials are missing or expired, or Google could not be reached. Run `gcloud auth application-default login`, or set GOOGLE_APPLICATION_CREDENTIALS to a credentials file where the gateway starts; `\"" + o.ProxyBinary + "\" vertex auth status` prints the reason."
+		case "gemini":
+			return "The Gemini API needs an API key: set CCP_GEMINI_API_KEY or GEMINI_API_KEY where the gateway starts, or gemini.apiKey in " + o.configFile() + ". GOOGLE_API_KEY is not read, and neither are CCP_GOOGLE_AI_API_KEY and googleAi.apiKey. Then restart the gateway: " + o.restartHint() + ". `\"" + o.ProxyBinary + "\" gemini auth status` shows which source is used."
+		case "ollama":
+			return "Ollama Cloud needs an API key: create one at https://ollama.com/settings/keys, then set CCP_OLLAMA_API_KEY or OLLAMA_API_KEY where the gateway starts, or ollama.apiKey in " + o.configFile() + ". Then restart the gateway: " + o.restartHint() + ". `\"" + o.ProxyBinary + "\" ollama auth status` shows which source is used."
 		}
 		return "claude-code-proxy has no " + label + " sign-in. Run `\"" + o.ProxyBinary + "\" " + provider + " auth login`."
 	case "auth-unknown":
+		if provider == "gemini" || provider == "ollama" {
+			return "claude-code-proxy could not report " + label + " API key and settings status."
+		}
 		return "claude-code-proxy could not report " + label + " sign-in status."
 	case "config-invalid":
 		switch provider {
 		case "vertex":
 			return "claude-code-proxy reports a missing or invalid " + label + " setting, most often an unset Google Cloud project: set vertex.project in " + o.configFile() + ", or CCP_VERTEX_PROJECT or GOOGLE_CLOUD_PROJECT where the gateway starts. Run `\"" + o.ProxyBinary + "\" vertex auth status` to see which setting."
-		case "google-ai":
-			return "claude-code-proxy reports a stored " + label + " sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" google-ai auth status` to see which: sign in again with `\"" + o.ProxyBinary + "\" google-ai auth login`, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of " + o.configFile() + "."
+		case "antigravity":
+			return "claude-code-proxy reports a stored " + label + " sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" antigravity auth status` to see which: sign in again with `\"" + o.ProxyBinary + "\" antigravity auth login`, or correct CCP_ANTIGRAVITY_CLIENT_ID, CCP_ANTIGRAVITY_CLIENT_SECRET, CCP_ANTIGRAVITY_BASE_URL or CCP_ANTIGRAVITY_USER_AGENT where the gateway starts, or the antigravity section of " + o.configFile() + "."
+		case "gemini":
+			return "claude-code-proxy reports an invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" gemini auth status` to see which one, then correct the CCP_GEMINI_* variable where the gateway starts, or the gemini section of " + o.configFile() + "."
+		case "ollama":
+			return "claude-code-proxy reports an invalid " + label + " setting, or the provider turned off, where this check runs. Run `\"" + o.ProxyBinary + "\" ollama auth status` to see which, then correct CCP_OLLAMA_BASE_URL or CCP_OLLAMA_ENABLED where the gateway starts, or the ollama section of " + o.configFile() + "."
 		default:
 			return "claude-code-proxy reports a missing or invalid " + label + " setting. Run `\"" + o.ProxyBinary + "\" " + provider + " auth status` to see which setting."
 		}

@@ -86,8 +86,8 @@ func baseID(id string) string {
 	}
 	if base, ok := strings.CutSuffix(id, "-fast"); ok {
 		switch base {
-		case "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
-			"vertex/gemini-4-argon", "vertex/gemini-4-carbon", "vertex/gemini-4-hydrogen", "vertex/gemini-4-neon":
+		case "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash-cyber",
+			"vertex/gemini-4-argon", "vertex/gemini-4-carbon", "vertex/gemini-4-hydrogen", "vertex/gemini-4-neon", "vertex/gemini-3.8-flash-cyber":
 			return base
 		}
 	}
@@ -95,8 +95,7 @@ func baseID(id string) string {
 }
 
 // WindowModelID returns the ID whose window and compaction state a model shares: a Codex service-tier ID maps to
-// its base model, and the -fast name of gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen or gemini-4-neon,
-// bare or with the vertex/ prefix, maps to that base in the same spelling.
+// its base model, and a Vertex Priority PayGo ID maps to its base in the same spelling.
 func (r Resolver) WindowModelID(id string) string { return cmp.Or(baseID(r.BackendID(id)), "default") }
 
 func (r Resolver) providerPolicy(provider, id string) Model {

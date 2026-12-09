@@ -20,31 +20,33 @@ import (
 )
 
 const (
-	aliasTemplate   = "claude-{backendId}[1m]"
-	guarded         = "synthetic-413"
-	clientLimit     = 1000000
-	unknownWindow   = 200000
-	maxSafe         = 1<<53 - 1
-	earlyCodex      = "measured 2026-09-05: 920012 accepted; 935012 refused"
-	fastGrok        = "same model as grok-4.7 per claude-code-proxy grok-4.7-fast branch; window from grok-4.7 (models.dev 2026-10-17, Grok CLI README 2026-10-16); not a live probe"
-	museEvidence    = "claude-code-proxy dev 1b2e80b 2026-11-10 docs/providers/muse.md (context 1007997, max output 128000 for every Muse model); not a live probe"
-	vertexCatalog   = "models.dev google-vertex 2026-11-12"
-	vertexNew       = "models.dev google-vertex 2026-11-25"
-	vertexProxy     = "claude-code-proxy dev c31326c 2026-11-12 docs/providers/vertex.md, quoting Google's input limit"
-	googleAICatalog = "Google's model list as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it"
-	googleAINeon    = "Google's Antigravity documentation (\"up to 512K\" for Gemini 4 Neon, read as 512000) as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it, below the 1048576 of Google's model list"
+	aliasTemplate      = "claude-{backendId}[1m]"
+	guarded            = "synthetic-413"
+	clientLimit        = 1000000
+	unknownWindow      = 200000
+	maxSafe            = 1<<53 - 1
+	earlyCodex         = "measured 2026-09-05: 920012 accepted; 935012 refused"
+	fastGrok           = "same model as grok-4.7 per claude-code-proxy grok-4.7-fast branch; window from grok-4.7 (models.dev 2026-10-17, Grok CLI README 2026-10-16); not a live probe"
+	museEvidence       = "claude-code-proxy dev 1b2e80b 2026-11-10 docs/providers/muse.md (context 1007997, max output 128000 for every Muse model); not a live probe"
+	vertexCatalog      = "models.dev google-vertex 2026-11-12"
+	vertexNew          = "models.dev google-vertex 2026-11-25"
+	vertexProxy        = "claude-code-proxy dev c31326c 2026-11-12 docs/providers/vertex.md, quoting Google's input limit"
+	vertexCyber        = "Google Cloud model page for gemini-3.8-flash-cyber 2026-12-09"
+	antigravityCatalog = "Google's model list as claude-code-proxy dev 33d6cad 2026-12-03 docs/providers/antigravity.md quotes it"
+	antigravityNeon    = "Google's Antigravity documentation (\"up to 512K\" for Gemini 4 Neon, read as 512000) as claude-code-proxy dev 33d6cad 2026-12-03 docs/providers/antigravity.md quotes it, below the 1048576 of Google's model list"
+	geminiCatalog      = "models.dev google 2026-12-03"
 )
 
 func measured(backend, transport, id string, window, advertised int64, evidence string) Model {
 	return Model{Backend: backend, Transport: transport, BackendID: id, BackendWindow: window, AdvertisedWindow: advertised, PickerAlias: "claude-" + id + "[1m]", Measurement: evidence, Sentry: guarded}
 }
 
-func vertex(id string, window int64, source string) Model {
-	return measured("vertex", "proxy", id, window, min(window, clientLimit), fmt.Sprintf("%s (context %d); not a live probe", source, window))
+func proxyMeasured(provider, id string, window int64, source string) Model {
+	return measured(provider, "proxy", id, window, min(window, clientLimit), fmt.Sprintf("%s (context %d); not a live probe", source, window))
 }
 
-func googleAI(id string, window int64, source string) Model {
-	return measured("google-ai", "proxy", id, window, min(window, clientLimit), fmt.Sprintf("%s (context %d); not a live probe", source, window))
+func vertex(id string, window int64, source string) Model {
+	return proxyMeasured("vertex", id, window, source)
 }
 
 // modelRows is read-only. Keep the source order: the first row of each backend represents it in reports.
@@ -107,6 +109,8 @@ var modelRows = [...]Model{
 	vertex("vertex/gemini-4-hydrogen", 1048576, vertexNew),
 	vertex("gemini-4-neon", 1048576, vertexNew),
 	vertex("vertex/gemini-4-neon", 1048576, vertexNew),
+	vertex("gemini-3.8-flash-cyber", 1048576, vertexCyber),
+	vertex("vertex/gemini-3.8-flash-cyber", 1048576, vertexCyber),
 	vertex("vertex/openai/gpt-6-astra", 922000, vertexProxy),
 	vertex("vertex/openai/gpt-6.1-sol", 922000, vertexProxy),
 	vertex("vertex/openai/gpt-6.1-terra", 922000, vertexProxy),
@@ -114,11 +118,14 @@ var modelRows = [...]Model{
 	vertex("vertex/meta/muse-spark-1.3", 1048576, vertexProxy),
 	vertex("vertex/meta/muse-wonder-1.0", 1048576, vertexProxy),
 	vertex("vertex/meta/muse-ember-1.0", 1048576, vertexProxy),
-	googleAI("google-ai/gemini-4-hydrogen", 1048576, googleAICatalog),
-	googleAI("google-ai/gemini-4-carbon", 1048576, googleAICatalog),
-	googleAI("google-ai/gemini-pro-orchestrator-carbon", 1048576, googleAICatalog),
-	googleAI("google-ai/gemini-4-neon", 512000, googleAINeon),
-	googleAI("google-ai/gemini-pro-orchestrator-neon", 512000, googleAINeon),
+	proxyMeasured("antigravity", "antigravity/gemini-4-hydrogen", 1048576, antigravityCatalog),
+	proxyMeasured("antigravity", "antigravity/gemini-4-carbon", 1048576, antigravityCatalog),
+	proxyMeasured("antigravity", "antigravity/gemini-pro-orchestrator-carbon", 1048576, antigravityCatalog),
+	proxyMeasured("antigravity", "antigravity/gemini-4-neon", 512000, antigravityNeon),
+	proxyMeasured("antigravity", "antigravity/gemini-pro-orchestrator-neon", 512000, antigravityNeon),
+	proxyMeasured("gemini", "gemini/gemini-4-carbon", 1048576, geminiCatalog),
+	proxyMeasured("gemini", "gemini/gemini-4-hydrogen", 1048576, geminiCatalog),
+	proxyMeasured("gemini", "gemini/gemini-4-neon", 1048576, geminiCatalog),
 	{Backend: "anthropic", BackendID: "anthropic", Measurement: "upstream-managed native Anthropic passthrough", PickerAlias: "claude-anthropic", Sentry: "none"},
 }
 

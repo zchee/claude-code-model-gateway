@@ -51,6 +51,7 @@ import (
 	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
 	"github.com/zchee/claude-code-model-gateway/internal/readiness"
 	"github.com/zchee/claude-code-model-gateway/internal/wiring"
+	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
 )
 
 const (
@@ -329,12 +330,8 @@ func probeProvidersAndPolicyInputs(
 				providers = append(providers, r.Provider)
 			}
 		}
-		authRunner := func(runCtx context.Context, binary string, args []string) (int, error) {
-			_, _, code, err := runSubprocess(runCtx, 15*time.Second, binary, args, environ)
-			if err != nil && code < 0 {
-				return -1, err
-			}
-			return code, nil
+		authRunner := func(runCtx context.Context, binary string, args []string) (int, bool, error) {
+			return readiness.RunProviderStatus(runCtx, binary, args, environ, time.Second)
 		}
 		for _, p := range providers {
 			if p == "local" && llamaState == nil {
@@ -346,12 +343,12 @@ func probeProvidersAndPolicyInputs(
 				studioState = &st
 			}
 			authStates[p] = readiness.ProviderAuthState(ctx, p, readiness.ProviderAuthOptions{
-				Lookup:      lookup,
-				ConfigDir:   proxyCfgDir,
-				ProxyBinary: proxyBin,
-				RunStatus:   authRunner,
-				LlamaState:  llamaState,
-				StudioState: studioState,
+				Lookup:            lookup,
+				ConfigDir:         proxyCfgDir,
+				ProxyBinary:       proxyBin,
+				RunProviderStatus: authRunner,
+				LlamaState:        llamaState,
+				StudioState:       studioState,
 			})
 		}
 	}
@@ -562,7 +559,7 @@ func reportCatalogAndDiscoveryCache(
 	stateDir string,
 	defs []baseURLDef,
 	defaultURL string,
-	shimRows []rawModelRow,
+	shimRows jsontext.Value,
 	shimErr error,
 	policyResolver policy.Resolver,
 	node bool,
@@ -584,88 +581,47 @@ func reportCatalogAndDiscoveryCache(
 		logf("catalog: not written yet")
 	}
 
-	cachePath, err := resolver.DiscoveryCachePath()
-	if err != nil {
-		cachePath = "gateway-models.json"
-	}
-	type discoveryEntry struct {
-		id          string
-		displayName string
-		hasDisplay  bool
-	}
-	toDiscovery := func(rows []rawModelRow) []discoveryEntry {
-		out := make([]discoveryEntry, 0, len(rows))
-		for _, r := range rows {
-			lower := strings.ToLower(r.ID)
-			if !strings.Contains(lower, "claude") && !strings.Contains(lower, "anthropic") {
-				continue
-			}
-			out = append(out, discoveryEntry{
-				id:          policyResolver.ClientID(r.ID),
-				displayName: r.DisplayName,
-				hasDisplay:  r.DisplayName != "",
-			})
+	cachePath, pathErr := resolver.DiscoveryCachePath()
+	var doc jsonx.WireValue
+	var usable, hasCache bool
+	if pathErr != nil {
+		cachePath = "gateway-models.json" // Display only; the cache path is unavailable.
+	} else {
+		doc, usable = modelcache.ReadDiscoveryCache(cachePath)
+		// Keep the older age/count display for a readable BOM-prefixed or linked cache, but never
+		// use that read as evidence of freshness.
+		hasCache = usable
+		if !usable {
+			_, doc, hasCache = readWireJSON(cachePath, maxStateBytes)
+			hasCache = hasCache && doc.Kind == '{'
 		}
-		return out
 	}
-
-	var hasCache bool
-	var cacheFetchedAt float64
-	var cacheBaseURL string
-	var cachedModels []discoveryEntry
-	if _, doc, ok := readWireJSON(cachePath, maxStateBytes); ok && doc.Kind == '{' {
-		hasCache = true
-		cacheFetchedAt = math.NaN()
+	cacheFetchedAt := math.NaN()
+	cachedModelCount := 0
+	if hasCache {
 		if fa, ok := wireMember(doc, "fetchedAt"); ok && fa.Kind == '0' {
 			cacheFetchedAt = fa.Number
-		}
-		if bu, ok := wireMember(doc, "baseUrl"); ok {
-			if s, ok := wireString(bu); ok {
-				cacheBaseURL = s
-			}
 		}
 		if models, ok := wireMember(doc, "models"); ok && models.Kind == '[' {
 			for _, el := range models.Elements {
 				idVal, _ := wireMember(el, "id")
-				idStr, _ := wireString(idVal)
-				dnVal, hasDN := wireMember(el, "display_name")
-				dnStr, dnIsStr := wireString(dnVal)
-				lower := strings.ToLower(idStr)
-				if idVal.Kind != '"' || (!strings.Contains(lower, "claude") && !strings.Contains(lower, "anthropic")) {
-					continue
+				id, _ := wireString(idVal)
+				lower := strings.ToLower(id)
+				if strings.Contains(lower, "claude") || strings.Contains(lower, "anthropic") {
+					cachedModelCount++
 				}
-				cachedModels = append(cachedModels, discoveryEntry{
-					id:          idStr,
-					displayName: dnStr,
-					hasDisplay:  hasDN && dnIsStr,
-				})
 			}
 		}
 	}
 
-	expectedBaseURL := ""
-	if len(defs) > 0 {
-		switch defs[0].value {
-		case legacyBaseURL:
-			expectedBaseURL = legacyBaseURL
-		case defaultURL:
-			expectedBaseURL = defaultURL
-		}
+	expectedBaseURL := defaultURL
+	if len(defs) > 0 && defs[0].value == legacyBaseURL {
+		expectedBaseURL = legacyBaseURL
 	}
 
 	state := "live list unavailable"
 	if shimErr == nil {
-		liveDiscovery := toDiscovery(shimRows)
-		same := hasCache && expectedBaseURL != "" && cacheBaseURL == expectedBaseURL && len(cachedModels) == len(liveDiscovery)
-		if same {
-			for i := range cachedModels {
-				if cachedModels[i] != liveDiscovery[i] {
-					same = false
-					break
-				}
-			}
-		}
-		if same {
+		if usable && modelcache.DiscoveryCacheMatches(doc, expectedBaseURL, shimRows, policyResolver) {
 			state = "matches live list"
 		} else {
 			state = "stale"
@@ -679,7 +635,7 @@ func reportCatalogAndDiscoveryCache(
 			secs := max(0, math.Floor((float64(time.Now().UnixMilli())-cacheFetchedAt)/1000))
 			age = strconv.FormatInt(int64(secs), 10) + "s old"
 		}
-		summary = fmt.Sprintf("%s, %d models", age, len(cachedModels))
+		summary = fmt.Sprintf("%s, %d models", age, cachedModelCount)
 	}
 	logf("discovery cache: %s; %s; %s", cachePath, summary, state)
 	switch {
@@ -687,7 +643,7 @@ func reportCatalogAndDiscoveryCache(
 	case node:
 		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login%s", runbookRemedy)
 	default:
-		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login; run ensure or restart after the gateway updates it.")
+		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login; run catalog --refresh from a wired project, then restart the Claude Code session.")
 	}
 }
 

@@ -127,12 +127,16 @@ func ProviderLabel(provider string) string {
 	switch provider {
 	case "":
 		return "Proxy"
-	case "google-ai":
+	case "antigravity":
 		return "Google AI Ultra plan"
+	case "gemini":
+		return "Gemini API"
 	case "lmstudio":
 		return "LM Studio"
 	case "local":
 		return "Local GGUF"
+	case "ollama":
+		return "Ollama Cloud"
 	case "opencode":
 		return "OpenCode"
 	case "vertex":

@@ -60,58 +60,32 @@ func wireText(s string) jsonx.WireValue {
 	return jsonx.WireValue{Kind: '"', Text: utf16.Encode([]rune(s))}
 }
 
-// SyncDiscoveryCache writes the gateway discovery cache when EffectiveBaseURL returns DefaultBaseURL
-// without error and Shadow is false. An error from EffectiveBaseURL is returned without writing.
+// SyncDiscoveryCache updates this gateway's discovery cache from committed rows. Shadow mode skips
+// before resolving wiring; a resolution error is returned without touching the cache.
 func (c *Cache) SyncDiscoveryCache(force bool) (DiscoverySyncResult, error) {
 	result := DiscoverySyncResult{CachePath: c.discoveryPath}
 	if c.opts.Shadow {
 		result.State, result.Reason = "skipped", "shadow"
 		return result, nil
 	}
-	// The wiring, the committed generation, the Anthropic rows and the pins are read inside the same
-	// serialized operation that writes the file, so a writer that read older inputs can never write
-	// after one that read newer inputs. No commit lock is taken, so a sync completes while a refresh
-	// waits on a local probe.
+	// Keep the wiring and cache snapshot, the committed rows, and the final rename in one serialized
+	// operation. There is no network I/O or commit lock, so a sync can run while refresh probes wait.
 	c.discoveryMu.Lock()
 	defer c.discoveryMu.Unlock()
-	var baseURL string
+	var effectiveURL string
 	if c.opts.EffectiveBaseURL != nil {
 		var err error
-		if baseURL, err = c.opts.EffectiveBaseURL(); err != nil {
+		if effectiveURL, err = c.opts.EffectiveBaseURL(); err != nil {
 			return result, fmt.Errorf("modelcache: resolve the effective base URL: %w", err)
 		}
 	}
-	// The retired compatibility URL is skipped like any other unwired URL: no write, delete or dial.
-	if baseURL == "" || baseURL != c.opts.DefaultBaseURL {
-		result.State, result.Reason = "skipped", "gateway-not-wired"
-		return result, nil
-	}
-	if c.discoveryPath == "" {
-		return result, errors.New("modelcache: the discovery cache path is unavailable")
-	}
-
-	// Discovery uses the committed snapshot, so its IDs match the picker rows already published.
-	current := c.current.Load()
-	cached, _ := catalogData(anthropiccatalog.Read(c.catalogPath()))
-	rows := anthropiccatalog.WithPrevious(anthropiccatalog.WithCached(current.rows, cached, current.snapshot.Resolver()), c.serverRows(), c.currentPins())
-	models, err := discoveryModels(rows, current.snapshot.Resolver())
-	if err != nil {
-		return result, err
-	}
-	result.ModelCount = len(models)
-	if existing, err := readSmallFile(c.discoveryPath); err == nil && !force && sameDiscoveryModels(existing, models) {
-		result.State = "unchanged"
-		return result, nil
-	}
-	data, err := jsonx.EncodeState(discoveryDocument(baseURL, c.clock().UnixMilli(), models))
-	if err != nil {
-		return result, err
-	}
-	if err := writeDiscoveryFile(c.discoveryPath, data); err != nil {
-		return result, err
-	}
-	result.State = "wrote"
-	return result, nil
+	return SyncDiscoveryRows(c.discoveryPath, effectiveURL, c.opts.DefaultBaseURL, func() (jsontext.Value, policy.Resolver) {
+		current := c.current.Load()
+		resolver := current.snapshot.Resolver()
+		cached, _ := catalogData(anthropiccatalog.Read(c.catalogPath()))
+		rows := anthropiccatalog.WithPrevious(anthropiccatalog.WithCached(current.rows, cached, resolver), c.serverRows(), c.currentPins())
+		return rows, resolver
+	}, func() int64 { return c.clock().UnixMilli() }, force)
 }
 
 // writeDiscoveryFile replaces the discovery cache at path with data. Like the Anthropic catalog,
@@ -196,11 +170,7 @@ func discoveryModels(rows jsontext.Value, resolver policy.Resolver) ([]discovery
 
 // sameDiscoveryModels compares the cached models with the next ones by ID and display name
 // (lib/runtime.js:603-608).
-func sameDiscoveryModels(raw []byte, models []discoveryModel) bool {
-	doc, err := jsonx.DecodeWire(raw)
-	if err != nil {
-		return false
-	}
+func sameDiscoveryModels(doc jsonx.WireValue, models []discoveryModel) bool {
 	list := member(doc, "models")
 	if list.Kind != '[' || len(list.Elements) != len(models) {
 		return false

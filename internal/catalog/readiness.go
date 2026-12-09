@@ -27,14 +27,15 @@ import (
 // LlamaState and StudioState are deep-copied on construction from one refresh snapshot so later caller
 // mutations do not affect Probe results. ReadGrok supplies read-only Grok readiness without refreshing credentials.
 type LiveReadinessOptions struct {
-	Lookup      config.LookupEnv
-	ConfigDir   string
-	ProxyBinary string
-	CommandPath string
-	RunStatus   readiness.StatusRunner
-	ReadGrok    func(ctx context.Context) Readiness
-	LlamaState  *localprov.LlamaState
-	StudioState *localprov.StudioState
+	Lookup            config.LookupEnv
+	ConfigDir         string
+	ProxyBinary       string
+	CommandPath       string
+	RunStatus         readiness.StatusRunner
+	RunProviderStatus readiness.ProviderStatusRunner
+	ReadGrok          func(ctx context.Context) Readiness
+	LlamaState        *localprov.LlamaState
+	StudioState       *localprov.StudioState
 }
 
 // LiveReadinessSource resolves provider readiness for one catalog build using immutable local-engine
@@ -76,12 +77,13 @@ func (s *LiveReadinessSource) Probe(ctx context.Context, provider string) Readin
 	passed := readiness.SharedChecks{ProxyBinary: true, ProxyModels: true, ShimRunning: true, ServingVersionMatches: true}
 	return readiness.ProxyProviderReadiness(provider, passed, func(provider string) string {
 		return readiness.ProviderAuthState(ctx, provider, readiness.ProviderAuthOptions{
-			Lookup:      s.opts.Lookup,
-			ConfigDir:   s.opts.ConfigDir,
-			ProxyBinary: s.opts.ProxyBinary,
-			RunStatus:   s.opts.RunStatus,
-			LlamaState:  s.opts.LlamaState,
-			StudioState: s.opts.StudioState,
+			Lookup:            s.opts.Lookup,
+			ConfigDir:         s.opts.ConfigDir,
+			ProxyBinary:       s.opts.ProxyBinary,
+			RunStatus:         s.opts.RunStatus,
+			RunProviderStatus: s.opts.RunProviderStatus,
+			LlamaState:        s.opts.LlamaState,
+			StudioState:       s.opts.StudioState,
 		})
 	}, s.messageOptions())
 }

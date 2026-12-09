@@ -146,6 +146,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		routesOK, listed bool
 		shimRows         []rawModelRow
 		shimIDs          []string
+		shimRaw          jsontext.Value
 		shimErr          error
 		proxyRaw         jsontext.Value
 		proxyErr         error
@@ -154,14 +155,14 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		switch {
 		case sampled(proxyURL) && proxyURL == listingURL:
 			// The sampled endpoint serves both roles: its one answer is parsed once and the result is used for both.
-			shimRows, shimIDs, proxyRaw, shimErr = parseModelsAnswer(proxyAnswer.StatusCode, proxyAnswer.Body, proxyAnswer.Err)
-			proxyErr, listed = shimErr, true
+			shimRows, shimIDs, shimRaw, shimErr = parseModelsAnswer(proxyAnswer.StatusCode, proxyAnswer.Body, proxyAnswer.Err)
+			proxyRaw, proxyErr, listed = shimRaw, shimErr, true
 		case sampled(proxyURL):
 			_, _, proxyRaw, proxyErr = parseModelsAnswer(proxyAnswer.StatusCode, proxyAnswer.Body, proxyAnswer.Err)
 		case proxyURL == listingURL:
 			// One endpoint serves both roles: it is read once and the one answer is used for both.
-			shimRows, shimIDs, proxyRaw, shimErr = fetchModelsEndpoint(ctx, listingURL, 2*time.Second)
-			proxyErr, listed = shimErr, true
+			shimRows, shimIDs, shimRaw, shimErr = fetchModelsEndpoint(ctx, listingURL, 2*time.Second)
+			proxyRaw, proxyErr, listed = shimRaw, shimErr, true
 		default:
 			_, _, proxyRaw, proxyErr = fetchModelsEndpoint(ctx, proxyURL, 3*time.Second)
 		}
@@ -178,9 +179,9 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	switch {
 	case listed:
 	case sampled(listingURL):
-		shimRows, shimIDs, _, shimErr = parseModelsAnswer(proxyAnswer.StatusCode, proxyAnswer.Body, proxyAnswer.Err)
+		shimRows, shimIDs, shimRaw, shimErr = parseModelsAnswer(proxyAnswer.StatusCode, proxyAnswer.Body, proxyAnswer.Err)
 	default:
-		shimRows, shimIDs, _, shimErr = fetchModelsEndpoint(ctx, listingURL, 2*time.Second)
+		shimRows, shimIDs, shimRaw, shimErr = fetchModelsEndpoint(ctx, listingURL, 2*time.Second)
 	}
 
 	stableCmd, stableErr := selfinstall.StableCommandPath(resolver)
@@ -261,7 +262,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		logf("model-gateway: VERSION MISMATCH: CLI %s, serving shim %s. Run %q ensure to replace the stale supervisor.", buildVer, servingVersion, stableCmd)
 	}
 
-	reportCatalogAndDiscoveryCache(logf, resolver, stateDir, defs, defaultURL, shimRows, shimErr, policyResolver, legacy.node)
+	reportCatalogAndDiscoveryCache(logf, resolver, stateDir, defs, defaultURL, shimRaw, shimErr, policyResolver, legacy.node)
 	if reportPins(logf, errf, store, pinInputs, filepath.Join(stateDir, "wired-projects.json"), legacy.node) {
 		failed = true
 	}
