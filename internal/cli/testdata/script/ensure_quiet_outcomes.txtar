@@ -52,6 +52,7 @@ want-exit 1
 stderr '^model-gateway: unsafe proxy binary'
 
 # 5. Completed ready path: plain ensures discovery cache and prints status; subsequent quiet emits additionalContext without systemMessage.
+env-set CODEX_GATEWAY_PROBE_TIMEOUT_MS=2000
 write-proxy 1.0.0 authed 0700
 mock-shim healthy
 mock-proxy
@@ -67,6 +68,7 @@ stdout '"additionalContext":"[^"]*discovery cache: unchanged'
 ! stdout 'systemMessage'
 
 # 6. Start not ok, wait cut short: sleeper child stays alive without binding /healthz across the quiet wait window; ensure --quiet exits 0 with JSON notice and records ensure-hook-wait-cut-short.
+env-set CODEX_GATEWAY_PROBE_TIMEOUT_MS=500
 reset-shim
 write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
 write-sleeper-exe ${WORK}/bin/slow-shim ${WORK}/slow-shim.pid

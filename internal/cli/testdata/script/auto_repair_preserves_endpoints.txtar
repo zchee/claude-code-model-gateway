@@ -27,12 +27,15 @@ stderr 'cannot serve the legacy endpoint http://api\.anthropic\.com'
 snap-check legacy-only
 
 # 2. Effective default URL with shadowed legacy user URL preserves legacy ANTHROPIC_BASE_URL across ensure and readiness-gate.
+# Use the normal ownership probe budget for the healthy cases below.
+env-set CODEX_GATEWAY_PROBE_TIMEOUT_MS=2000
 write-template ${PROJECT}/.claude/settings.local.json default_local.json
 write-template ${HOME}/.claude/settings.json legacy_local.json
 
 model-gateway ensure --quiet
 check-json stdout
 no-trailing-nl stdout
+! stdout 'model-gateway could not start:|could not confirm the owner'
 grep '"ANTHROPIC_BASE_URL": *"http://api\.anthropic\.com"' ${HOME}/.claude/settings.json
 ! grep '127\.0\.0\.1' ${HOME}/.claude/settings.json
 
@@ -49,6 +52,7 @@ snap shadowed-foreign ${HOME}/.claude/settings.json
 model-gateway ensure --quiet
 check-json stdout
 no-trailing-nl stdout
+! stdout 'model-gateway could not start:|could not confirm the owner'
 snap-check shadowed-foreign
 
 set-stdin prompt.json
