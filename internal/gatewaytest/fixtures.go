@@ -75,7 +75,7 @@ func (env Environment) serve(t testing.TB, server *http.Server) (string, <-chan 
 	return "http://" + ln.Addr().String(), stopped
 }
 
-// StartModelProxy serves a model catalog and sends message requests to the supplied JSON or SSE handler.
+// StartModelProxy serves health, a model catalog, and optional scripted JSON or SSE message responses.
 func (env Environment) StartModelProxy(t testing.TB, models []string, messages http.Handler) string {
 	t.Helper()
 	catalog := make([]map[string]string, 0, len(models))
@@ -83,6 +83,12 @@ func (env Environment) StartModelProxy(t testing.TB, models []string, messages h
 		catalog = append(catalog, map[string]string{"id": model})
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"ok":true}`); err != nil {
+			t.Error(err)
+		}
+	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.MarshalWrite(w, map[string]any{"data": catalog}); err != nil {

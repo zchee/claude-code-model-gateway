@@ -151,12 +151,13 @@ func hprTIDOf(st *unix.Stat_t) hprTFileID { return hprTFileID{Dev: uint64(st.Dev
 // hprTSetUp is the row's set-up record: the witness directory's and FIFO's identities, the configured proxy port and
 // the row's key.
 type hprTSetUp struct {
-	DirDev  uint64 `json:"dirDev"`
-	DirIno  uint64 `json:"dirIno"`
-	FIFODev uint64 `json:"fifoDev"`
-	FIFOIno uint64 `json:"fifoIno"`
-	Port    int    `json:"port"`
-	Key     string `json:"key"`
+	DirDev   uint64 `json:"dirDev"`
+	DirIno   uint64 `json:"dirIno"`
+	FIFODev  uint64 `json:"fifoDev"`
+	FIFOIno  uint64 `json:"fifoIno"`
+	Port     int    `json:"port"`
+	Key      string `json:"key"`
+	Upstream string `json:"upstream,omitzero"`
 }
 
 // hprTStandInMain is the stand-in proxy. It never returns.
@@ -164,7 +165,8 @@ func hprTStandInMain() {
 	time.AfterFunc(hprTStandInLife, func() { os.Exit(hprTStandInExpired) })
 	venue.Require()
 	serve := slices.Equal(os.Args[1:], []string{"serve", "--no-monitor"})
-	if !serve && !slices.Equal(os.Args[1:], []string{"--version"}) {
+	auth := slices.Equal(os.Args[1:], []string{"codex", "auth", "status"})
+	if !serve && !auth && !slices.Equal(os.Args[1:], []string{"--version"}) {
 		os.Exit(hprTStandInRefused)
 	}
 	setUp, key, witness, ok := hprTStandInRow()
@@ -186,6 +188,13 @@ func hprTStandInMain() {
 			os.Exit(hprTStandInRefused)
 		}
 	}
+	if auth {
+		if setUp.Upstream == "" {
+			os.Exit(hprTStandInRefused)
+		}
+		fmt.Println("ChatGPT account")
+		os.Exit(0)
+	}
 	if !serve {
 		report("version", "-")
 		fmt.Println(hprTStandInVersion)
@@ -202,10 +211,19 @@ func hprTStandInMain() {
 		os.Exit(hprTStandInRefused)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"stand-in","object":"model"}]}`)
-	})
+	if setUp.Upstream != "" && !mountRecoveryFixture(mux, setUp.Upstream, pid, nonce) {
+		os.Exit(hprTStandInRefused)
+	}
+	if setUp.Upstream == "" {
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		})
+		mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"stand-in","object":"model"}]}`)
+		})
+	}
 	mux.HandleFunc("GET /stand-in/identity", func(w http.ResponseWriter, r *http.Request) {
 		challenge := r.URL.Query().Get("challenge")
 		if len(challenge) != 64 {
@@ -338,6 +356,7 @@ type hprTReport struct {
 // hprTChildRecord is a proxy lifecycle record with its child.
 type hprTChildRecord struct {
 	Event    string `json:"event"`
+	Outcome  string `json:"outcome"`
 	ExitCode *int   `json:"exitCode"`
 	Child    struct {
 		Component string `json:"component"`
@@ -372,6 +391,11 @@ func hprTNewRestartRow() *hprTRestartRow {
 // reserved port is released for the stand-in last.
 func (r *hprTRestartRow) setup(t *testing.T) {
 	t.Helper()
+	r.setupAt(t, 0, "")
+}
+
+func (r *hprTRestartRow) setupAt(t *testing.T, port int, upstream string) {
+	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -382,17 +406,20 @@ func (r *hprTRestartRow) setup(t *testing.T) {
 	if r.homeFD, err = unix.Open(r.home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err != nil {
 		t.Fatal(err)
 	}
-	var lc net.ListenConfig
-	ln, err := gatewaytest.NewEnv(home, nil, nil, nil).Listen(t.Context(), "tcp4", "127.0.0.1:0", lc.Listen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := ln.Close(); err != nil {
-			t.Errorf("fixture: release the reserved proxy port %d: %v", r.proxyPort, err)
+	if port == 0 {
+		var lc net.ListenConfig
+		ln, err := gatewaytest.NewEnv(home, nil, nil, nil).Listen(t.Context(), "tcp4", "127.0.0.1:0", lc.Listen)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	r.proxyPort = ln.Addr().(*net.TCPAddr).Port
+		defer func() {
+			if err := ln.Close(); err != nil {
+				t.Errorf("fixture: release the reserved proxy port %d: %v", r.proxyPort, err)
+			}
+		}()
+		port = ln.Addr().(*net.TCPAddr).Port
+	}
+	r.proxyPort = port
 	if !hprTValidPort(r.proxyPort) {
 		t.Fatalf("the system handed out the reserved port %d", r.proxyPort)
 	}
@@ -423,7 +450,7 @@ func (r *hprTRestartRow) setup(t *testing.T) {
 	_, _ = rand.Read(r.key)
 	record, err := json.Marshal(hprTSetUp{
 		DirDev: r.dirID.Dev, DirIno: r.dirID.Ino, FIFODev: r.fifoID.Dev, FIFOIno: r.fifoID.Ino,
-		Port: r.proxyPort, Key: hex.EncodeToString(r.key),
+		Port: r.proxyPort, Key: hex.EncodeToString(r.key), Upstream: upstream,
 	})
 	if err != nil {
 		t.Fatal(err)

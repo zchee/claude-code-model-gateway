@@ -63,7 +63,7 @@ const (
 	hprTMaxOutput = 64 << 10
 	// hprTJournalName is the lifecycle journal under <state>/logs.
 	hprTJournalName = "lifecycle.jsonl"
-	// hprTDecided is how many models requests must reach the holder before a row concludes. A recovery tick sends at
+	// hprTDecided is how many health requests must reach the holder before a row concludes. A recovery tick sends at
 	// most two and a new tick starts only after the previous one finished, so the fifth arrival belongs to at least the
 	// third tick: at least two decisions about the held port have completed.
 	hprTDecided = 5
@@ -357,7 +357,7 @@ func (r *hprTRow) absent(t *testing.T, name string) {
 }
 
 // hprTHolder is the row's own listener on the proxy port, bound before the supervisor starts and kept until the row
-// ends. It answers every models request with one status and counts the requests as they arrive.
+// ends. It answers every health request with one status and counts the requests as they arrive.
 type hprTHolder struct {
 	probes atomic.Int64
 }
@@ -368,11 +368,11 @@ func hprTServeHolder(t *testing.T, ln net.Listener, status int) *hprTHolder {
 	t.Helper()
 	h := &hprTHolder{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		h.probes.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+		_, _ = fmt.Fprintf(w, `{"ok":%t}`, status == http.StatusOK)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: hprTRequestTimeout}
 	served := make(chan error, 1)
@@ -457,7 +457,7 @@ func TestShadowProxyUnmanaged(t *testing.T) {
 
 			hprTWaitUntil(t, s, 15*time.Second, "the supervisor's recovery decided about the held port twice", func() bool {
 				return holder.probes.Load() >= hprTDecided
-			}, func() string { return fmt.Sprintf("%d models requests seen", holder.probes.Load()) })
+			}, func() string { return fmt.Sprintf("%d health requests seen", holder.probes.Load()) })
 			hprTNoEffects(t, r.records(t, false), "while it runs")
 			r.absent(t, "proxy.pid.json")
 			r.absent(t, "proxy.pid")

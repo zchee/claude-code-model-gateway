@@ -207,7 +207,7 @@ func statusCliTCheckSampledReport(t *testing.T, lines []string, running bool, pr
 	if running {
 		head = append(head,
 			"models advertised to Claude Code: 7",
-			"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff")
+			"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff")
 	}
 	report := strings.Join(lines, "\n")
 	if len(lines) < len(head)+1 {

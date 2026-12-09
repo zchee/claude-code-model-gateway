@@ -99,12 +99,16 @@ func setupCliTRunDecoyHelper(t testing.TB, args []string, status int, body strin
 				_ = f.Close()
 			}
 			mu.Unlock()
-			if body != "" {
+			response := body
+			if status == http.StatusOK && r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+				response = `{"ok":true}`
+			}
+			if response != "" {
 				w.Header().Set("Content-Type", "application/json")
 			}
 			w.WriteHeader(status)
-			if body != "" {
-				_, _ = io.WriteString(w, body)
+			if response != "" {
+				_, _ = io.WriteString(w, response)
 			}
 		}),
 	}

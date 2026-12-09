@@ -60,7 +60,7 @@ const (
 const (
 	statCoreTReadyMessage     = "Codex readiness confirms local binary, /v1/models, authentication, shim, and serving-version checks. It does not prove a streaming request will succeed."
 	statCoreTShimDownMessage  = "Codex dispatch refused: the model-gateway shim is down. Run `\"" + statCoreTCommand + "\" ensure`, then retry. No Anthropic fallback was used."
-	statCoreTProxyDownMessage = "Codex dispatch refused: claude-code-proxy is not answering on /v1/models. The running shim supervisor retries recovery with bounded backoff; check " + statCoreTLogs + "/guardian.log if it does not recover. No Anthropic fallback was used."
+	statCoreTProxyDownMessage = "Codex dispatch refused: claude-code-proxy did not list its models on /v1/models within 2 s. The running shim supervisor restarts the proxy with bounded backoff only when its /healthz stops answering, so a listing slowed by a live model catalog (LM Studio, Ollama Cloud) clears without a restart once the catalog answers; check " + statCoreTLogs + "/guardian.log if /healthz is down too. No Anthropic fallback was used."
 )
 
 // statCoreTBuffer is an output stream that the unit may write from more than one goroutine.
@@ -549,7 +549,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultTail()),
@@ -575,7 +575,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: DOWN",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: proxy-down",
 				statCoreTProxyDownMessage,
@@ -589,7 +589,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12; fallback catalog (proxy unreachable)",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultTail()),
@@ -602,7 +602,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12; models.json catalog (proxy unreachable)",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultTail()),
@@ -670,7 +670,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-foreign (PID 7272, owner unidentified: unidentified)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultTail()),
@@ -695,7 +695,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultTail()),
@@ -709,7 +709,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 				"context window claude: full (1M through the [1m] alias pins) [default]; autoCompactWindow 200000 from CLAUDE_CODE_AUTO_COMPACT_WINDOW caps this session; native window 200000; exact compaction trigger unverified (native engine headroom applies)",
@@ -727,7 +727,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 				"context window claude: full (1M through the [1m] alias pins) [default]; native window 1000000; exact compaction trigger unverified (native engine headroom applies)",
@@ -749,7 +749,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultWindows(), []string{
@@ -769,7 +769,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultWindows(), []string{"Anthropic catalog: 0s old; 0 models; upstream HTTP 401; serving Codex/Grok only"}, statCoreTDefaultPins()),
@@ -783,7 +783,7 @@ func statCoreTTestReport(t *testing.T) {
 			want: slices.Concat([]string{
 				"proxy (claude-code-proxy) on :{proxy}: answering /v1/models",
 				"models advertised to Claude Code: 12",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :{listing}: running-ours (serving 1.2.3)",
 				"Codex readiness: ready",
 			}, statCoreTDefaultWindows(), []string{"Anthropic catalog: 0s old; 1 models; catalog timeout; serving cached Anthropic rows"}, statCoreTDefaultPins()),

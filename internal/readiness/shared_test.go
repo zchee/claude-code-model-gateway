@@ -326,7 +326,7 @@ func TestHealthzCodexReadiness(t *testing.T) {
 				latest:    &readiness.ProxyAuthResult{ProxyBinary: true, ProxyModels: false, CodexAuth: true, CheckedAt: time.UnixMilli(5000)},
 				health:    health,
 				wantState: "proxy-down",
-				wantMsg:   "Codex dispatch refused: claude-code-proxy is not answering on /v1/models. The running shim supervisor retries recovery with bounded backoff; check " + filepath.Join(logsDir, "guardian.log") + " if it does not recover. No Anthropic fallback was used.",
+				wantMsg:   "Codex dispatch refused: claude-code-proxy did not list its models on /v1/models within 2 s. The running shim supervisor restarts the proxy with bounded backoff only when its /healthz stops answering, so a listing slowed by a live model catalog (LM Studio, Ollama Cloud) clears without a restart once the catalog answers; check " + filepath.Join(logsDir, "guardian.log") + " if /healthz is down too. No Anthropic fallback was used.",
 			},
 			"error: shim down names quoted stable ensure": {
 				latest:    check,

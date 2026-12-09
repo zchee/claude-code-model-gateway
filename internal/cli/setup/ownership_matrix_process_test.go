@@ -689,8 +689,11 @@ func TestSetupOwnershipMatrix(t *testing.T) {
 				if snap.Shim.State != shimstate.RunningOurs || snap.Codex.Checks == nil || !snap.Codex.Checks.ProxyModels || !snap.Codex.Ready {
 					t.Errorf("status snapshot = (shim:%s, codex:%+v), want (RunningOurs, ready with ProxyModels)", snap.Shim.State, snap.Codex)
 				}
-				if !slices.Contains(proxyDecoy.reqs(t), "GET /v1/models") {
-					t.Errorf("healthy foreign proxy reqs = %v, want GET /v1/models", proxyDecoy.reqs(t))
+				requests := proxyDecoy.reqs(t)
+				for _, target := range []string{"GET /v1/models", "GET /healthz"} {
+					if !slices.Contains(requests, target) {
+						t.Errorf("healthy foreign proxy reqs = %v, want %s", requests, target)
+					}
 				}
 				if got := proxyMutates.Load(); got != 0 {
 					t.Errorf("proxy start/stop attempts = %d, want 0", got)

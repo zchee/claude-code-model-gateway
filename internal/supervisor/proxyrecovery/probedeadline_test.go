@@ -57,7 +57,7 @@ func recov2TClientHello(b []byte) bool {
 
 // recov2TModelsRequest reports whether b starts with the probe's models request line.
 func recov2TModelsRequest(b []byte) bool {
-	return bytes.HasPrefix(b, []byte("GET /v1/models HTTP/1.1\r\n"))
+	return bytes.HasPrefix(b, []byte("GET /healthz HTTP/1.1\r\n"))
 }
 
 // recov2TStillOpen reports whether the client still holds c open at this instant. It reads the socket without
@@ -297,7 +297,7 @@ func recov2TObserve(t *testing.T, tc recov2TCase) (o recov2TObservation) {
 	if tc.redirect != "" {
 		location := fmt.Sprintf(tc.redirect, peer.port)
 		probed = startProxy(t, func(path string, _ uint16) answer {
-			if path == "/v1/models" {
+			if path == "/healthz" {
 				return answer{status: http.StatusFound, location: location}
 			}
 			return answer{status: http.StatusNotFound}
@@ -377,13 +377,13 @@ func recov2TObserve(t *testing.T, tc recov2TCase) (o recov2TObservation) {
 func TestModelsProbeBoundsWhatItStarts(t *testing.T) {
 	tests := map[string]recov2TCase{
 		"error: a redirect to https on a listener that never completes the handshake is false at the bound": {
-			redirect: "https://127.0.0.1:%d/v1/models", tls: true,
+			redirect: "https://127.0.0.1:%d/healthz", tls: true,
 		},
 		"error: a redirect to https whose handshake never completes is false at once when the caller cancels": {
-			redirect: "https://127.0.0.1:%d/v1/models", tls: true, cancel: true,
+			redirect: "https://127.0.0.1:%d/healthz", tls: true, cancel: true,
 		},
 		"error: a redirect to a listener that accepts and never answers is false at the bound": {
-			redirect: "http://127.0.0.1:%d/v1/models",
+			redirect: "http://127.0.0.1:%d/healthz",
 		},
 		"error: a listener that accepts and never answers is false at the bound": {},
 	}
@@ -416,7 +416,7 @@ func TestModelsProbeBoundsWhatItStarts(t *testing.T) {
 			} else if o.took < deadlineEarliest || o.took > deadlineLatest {
 				t.Errorf("the probe took %v, want between %v and %v", o.took, deadlineEarliest, deadlineLatest)
 			}
-			if o.lines != nil && (len(o.lines) != 1 || o.lines[0] != "GET /v1/models HTTP/1.1") {
+			if o.lines != nil && (len(o.lines) != 1 || o.lines[0] != "GET /healthz HTTP/1.1") {
 				t.Errorf("requests seen by the probed listener = %q, want the one models request", o.lines)
 			}
 			if !o.witnessed {

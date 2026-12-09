@@ -387,6 +387,11 @@ func ensureMatNewWorld(t *testing.T, proxyStatus int) *ensureMatWorld {
 	proxySrv := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/healthz" && proxyStatus == http.StatusOK {
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"ok":true}`)
+				return
+			}
 			if req.URL.Path == "/v1/models" && proxyStatus == http.StatusOK {
 				rw.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(rw, `{"data":[{"id":"gpt-6-astra","display_name":"gpt-6-astra (codex)"}]}`)

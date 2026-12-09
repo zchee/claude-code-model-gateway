@@ -53,6 +53,8 @@ type answer struct {
 	gzipped bool
 	// stall writes the head and part of a declared body, then nothing more until the client leaves.
 	stall bool
+	// silent holds the connection open without writing a response.
+	silent bool
 	// chunks, when nonzero, writes the declared body in that many parts, one every interval, so that bytes keep
 	// arriving.
 	chunks   int
@@ -61,9 +63,10 @@ type answer struct {
 
 // head is the part of a request the fake proxy saw.
 type head struct {
-	Line      string
-	Host      string
-	UserAgent string
+	Line       string
+	Host       string
+	UserAgent  string
+	Connection int
 }
 
 // fakeProxy is an HTTP/1.1 listener on loopback, written by hand so that the test controls every byte and every
@@ -129,13 +132,14 @@ func (p *fakeProxy) serve() {
 		}
 		p.mu.Lock()
 		p.accepted++
+		id := p.accepted
 		p.conns = append(p.conns, c)
 		p.mu.Unlock()
-		p.handlers.Go(func() { p.handle(c) })
+		p.handlers.Go(func() { p.handle(c, id) })
 	}
 }
 
-func (p *fakeProxy) handle(c net.Conn) {
+func (p *fakeProxy) handle(c net.Conn, id int) {
 	defer func() { _ = c.Close() }()
 	br := bufio.NewReader(c)
 	for {
@@ -146,11 +150,16 @@ func (p *fakeProxy) handle(c net.Conn) {
 		_ = req.Body.Close()
 		p.mu.Lock()
 		p.heads = append(p.heads, head{
-			Line: fmt.Sprintf("%s %s %s", req.Method, req.RequestURI, req.Proto), Host: req.Host, UserAgent: req.UserAgent(),
+			Line: fmt.Sprintf("%s %s %s", req.Method, req.RequestURI, req.Proto), Host: req.Host, UserAgent: req.UserAgent(), Connection: id,
 		})
 		p.mu.Unlock()
 		p.reqOnce.Do(func() { close(p.requested) })
 		a := p.route(req.URL.Path, p.port)
+		if a.silent {
+			_, _ = br.ReadByte()
+			p.left()
+			return
+		}
 		if !p.pause(a.delay) || !p.answer(c, br, a) {
 			return
 		}
@@ -172,8 +181,14 @@ func (p *fakeProxy) pause(d time.Duration) bool {
 	}
 }
 
+const healthyProbeBody = `{"ok":true}`
+
 // defaultBody is the body of an answer that names none.
-var defaultBody = []byte(`{"data":[]}`)
+var defaultBody = []byte(healthyProbeBody)
+
+func paddedHealth(size int) []byte {
+	return []byte(healthyProbeBody + strings.Repeat(" ", size-len(healthyProbeBody)))
+}
 
 // answer writes the response a describes and reports whether the connection may serve another request.
 func (p *fakeProxy) answer(c net.Conn, br *bufio.Reader, a answer) bool {
@@ -436,14 +451,14 @@ const (
 // bodyBound is the bound on the encoded body of a models answer, the one the readiness check applies.
 const bodyBound = 1 << 20
 
-// gzipped returns size bytes of text compressed with gzip at its best compression.
-func gzipped(size int) []byte {
+// gzipped returns the gzip wire representation of body.
+func gzipped(body []byte) []byte {
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
 		panic(err)
 	}
-	if _, err := zw.Write(bytes.Repeat([]byte("x"), size)); err != nil {
+	if _, err := zw.Write(body); err != nil {
 		panic(err)
 	}
 	if err := zw.Close(); err != nil {
@@ -452,13 +467,8 @@ func gzipped(size int) []byte {
 	return buf.Bytes()
 }
 
-// TestModelsProbe decides the production probe (lib/process-supervision.js:993-997 with fetchUrl at :25-43): one GET
-// /v1/models to 127.0.0.1 on the port, true only for a 200 whose body has been read to its end within two seconds.
-// The content of the body is not judged: an empty body or one that is not JSON counts, a body cut short does not. The
-// two seconds bound the whole call: the head, the whole body and every redirect. A timer that restarts whenever bytes
-// arrive, or one that restarts for each redirect, is not that bound. A body over 1 MiB is no answer, as for the
-// readiness check, where the source would read it whole. The bound counts the body's bytes as sent: a chunked body
-// that declares no length is bounded as well, and a gzip body is counted before any decoding.
+// TestModelsProbe preserves the whole-call deadline and the bound on encoded response bytes for the recovery probe.
+// A complete 200 with a valid health document is required; neither partial data nor gzip bytes qualify.
 func TestModelsProbe(t *testing.T) {
 	status := func(code int) func(string, uint16) answer {
 		return func(string, uint16) answer { return answer{status: code} }
@@ -468,7 +478,7 @@ func TestModelsProbe(t *testing.T) {
 	}
 	// The gzip body is prepared once, before any probe runs, so that its compression is no part of a call's two
 	// seconds; the handler only writes these bytes.
-	compressed := gzipped(4 * bodyBound)
+	compressed := gzipped([]byte(healthyProbeBody))
 	if len(compressed) >= bodyBound {
 		t.Fatalf("test precondition: the gzip body is %d bytes as sent, want under the %d-byte bound", len(compressed), bodyBound)
 	}
@@ -487,22 +497,21 @@ func TestModelsProbe(t *testing.T) {
 			route: func(string, uint16) answer { return answer{status: http.StatusOK, delay: time.Second} },
 			want:  true,
 		},
-		"success: a complete 200 whose body is not JSON is true": {route: body([]byte("models listed")), want: true},
-		"success: a complete 200 with an empty body is true":     {route: body([]byte{}), want: true},
-		"success: a 200 whose body is exactly the bound is true": {route: body([]byte(strings.Repeat("x", bodyBound))), want: true},
-		"error: a 200 whose body is one byte over the bound is false": {
-			route: body([]byte(strings.Repeat("x", bodyBound+1))),
+		"error: a complete 200 whose body is not JSON is false":  {route: body([]byte("OK"))},
+		"error: a complete 200 with an empty body is false":      {route: body([]byte{})},
+		"success: a 200 whose body is exactly the bound is true": {route: body(paddedHealth(bodyBound)), want: true},
+		"error: a 200 whose valid body is one byte over the bound is false": {
+			route: body(paddedHealth(bodyBound + 1)),
 		},
 		"error: a complete chunked 200 without a length one byte over the bound is false": {
 			route: func(string, uint16) answer {
-				return answer{status: http.StatusOK, chunked: true, body: bytes.Repeat([]byte("x"), bodyBound+1)}
+				return answer{status: http.StatusOK, chunked: true, body: paddedHealth(bodyBound + 1)}
 			},
 		},
-		"success: a gzip 200 under the bound as sent whose decoded text is over it is true": {
+		"error: a gzip 200 under the encoded bound is not a plain health document": {
 			route: func(string, uint16) answer {
 				return answer{status: http.StatusOK, gzipped: true, body: compressed}
 			},
-			want: true,
 		},
 		"error: a 200 whose connection closes before its declared length is false": {
 			route: func(string, uint16) answer { return answer{status: http.StatusOK, short: true} },
@@ -531,8 +540,8 @@ func TestModelsProbe(t *testing.T) {
 		},
 		"error: a redirect and its target that each answer in 1.2 seconds are false at the two-second bound": {
 			route: func(path string, _ uint16) answer {
-				if path == "/v1/models" {
-					return answer{status: http.StatusFound, location: "/v1/models/moved", delay: 1200 * time.Millisecond}
+				if path == "/healthz" {
+					return answer{status: http.StatusFound, location: "/healthz/moved", delay: 1200 * time.Millisecond}
 				}
 				return answer{status: http.StatusOK, delay: 1200 * time.Millisecond}
 			},
@@ -589,7 +598,7 @@ func TestModelsProbeCancellation(t *testing.T) {
 			// before its caller's context ended; it has then cancelled, shut the fake proxy down and joined the
 			// probe. Every other outcome is decided inside the trial and returns no reason.
 			trial := func() string {
-				p := startProxy(t, func(string, uint16) answer { return answer{status: http.StatusOK, delay: time.Hour} })
+				p := startProxy(t, func(string, uint16) answer { return answer{silent: true} })
 				fn := newProbe(t, p.port)
 				ctx, cancel := context.WithCancel(t.Context())
 				t.Cleanup(cancel)
@@ -684,6 +693,12 @@ func TestModelsProbeCancellation(t *testing.T) {
 				if c.returned.After(cancelling.Add(tt.within)) {
 					return inconclusive(fmt.Sprintf("the probe returned %v after cancel was called and %v after it returned, so whether it came within %v of the context's end is unknown", c.returned.Sub(cancelling), c.returned.Sub(cancelled), tt.within))
 				}
+				if diff := gocmp.Diff([]string{"GET /healthz HTTP/1.1"}, p.lines()); diff != "" {
+					t.Errorf("cancelled request (-want +got):\n%s", diff)
+				}
+				if !p.sawDeparture() {
+					t.Error("the peer never observed the cancelled client close its socket")
+				}
 				return ""
 			}
 			const trials = 3
@@ -713,19 +728,19 @@ func TestModelsProbeRedirects(t *testing.T) {
 	to := func(code int, location func(own, other uint16) string) func(string, uint16, uint16) answer {
 		return func(path string, own, other uint16) answer {
 			switch path {
-			case "/v1/models":
+			case "/healthz":
 				return answer{status: code, location: location(own, other)}
-			case "/v1/models/moved":
+			case "/healthz/moved":
 				return answer{status: http.StatusOK}
 			}
 			return answer{status: http.StatusNotFound}
 		}
 	}
-	relative := func(uint16, uint16) string { return "/v1/models/moved" }
-	// chain redirects /v1/models to /hop/1 and each /hop/k to /hop/k+1, and answers 200 at /hop/last.
+	relative := func(uint16, uint16) string { return "/healthz/moved" }
+	// chain redirects /healthz to /hop/1 and each /hop/k to /hop/k+1, and answers 200 at /hop/last.
 	chain := func(last int) func(string, uint16, uint16) answer {
 		return func(path string, _, _ uint16) answer {
-			if path == "/v1/models" {
+			if path == "/healthz" {
 				return answer{status: http.StatusFound, location: "/hop/1"}
 			}
 			var k int
@@ -739,19 +754,19 @@ func TestModelsProbeRedirects(t *testing.T) {
 		}
 	}
 	hops := func(n int) []string {
-		paths := []string{"/v1/models"}
+		paths := []string{"/healthz"}
 		for k := 1; k <= n; k++ {
 			paths = append(paths, fmt.Sprintf("/hop/%d", k))
 		}
 		return paths
 	}
-	first := []string{"/v1/models"}
-	followed := []string{"/v1/models", "/v1/models/moved"}
+	first := []string{"/healthz"}
+	followed := []string{"/healthz", "/healthz/moved"}
 	tests := map[string]struct {
 		route func(path string, own, other uint16) answer
 		want  bool
 		// paths are the request targets the probed listener must see, in order; elsewhere are those another
-		// listener on another port must see, which answers 200 only for /v1/models/moved.
+		// listener on another port must see, which answers 200 only for /healthz/moved.
 		paths, elsewhere []string
 	}{
 		"success: a 301 is followed to its location": {route: to(http.StatusMovedPermanently, relative), want: true, paths: followed},
@@ -760,20 +775,20 @@ func TestModelsProbeRedirects(t *testing.T) {
 		"success: a 307 is followed to its location": {route: to(http.StatusTemporaryRedirect, relative), want: true, paths: followed},
 		"success: a 308 is followed to its location": {route: to(http.StatusPermanentRedirect, relative), want: true, paths: followed},
 		"success: an absolute location on the same listener is followed": {
-			route: to(http.StatusFound, func(own, _ uint16) string { return fmt.Sprintf("http://127.0.0.1:%d/v1/models/moved", own) }),
+			route: to(http.StatusFound, func(own, _ uint16) string { return fmt.Sprintf("http://127.0.0.1:%d/healthz/moved", own) }),
 			want:  true,
 			paths: followed,
 		},
 		"success: an absolute location on another listener is followed there": {
 			route: func(path string, _, other uint16) answer {
-				if path == "/v1/models" {
-					return answer{status: http.StatusFound, location: fmt.Sprintf("http://127.0.0.1:%d/v1/models/moved", other)}
+				if path == "/healthz" {
+					return answer{status: http.StatusFound, location: fmt.Sprintf("http://127.0.0.1:%d/healthz/moved", other)}
 				}
 				return answer{status: http.StatusNotFound}
 			},
 			want:      true,
 			paths:     first,
-			elsewhere: []string{"/v1/models/moved"},
+			elsewhere: []string{"/healthz/moved"},
 		},
 		"error: a 300 with a location is not followed": {route: to(http.StatusMultipleChoices, relative), paths: first},
 		"error: a 304 with a location is not followed": {route: to(http.StatusNotModified, relative), paths: first},
@@ -786,7 +801,7 @@ func TestModelsProbeRedirects(t *testing.T) {
 		"error: an eleventh request is never sent": {route: chain(10), paths: hops(9)},
 		"error: a location with user information is refused without a request to it": {
 			route: to(http.StatusFound, func(own, _ uint16) string {
-				return fmt.Sprintf("http://user:secret@127.0.0.1:%d/v1/models/moved", own)
+				return fmt.Sprintf("http://user:secret@127.0.0.1:%d/healthz/moved", own)
 			}),
 			paths: first,
 		},
@@ -794,7 +809,7 @@ func TestModelsProbeRedirects(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			other := startProxy(t, func(path string, _ uint16) answer {
-				if path == "/v1/models/moved" {
+				if path == "/healthz/moved" {
 					return answer{status: http.StatusOK}
 				}
 				return answer{status: http.StatusNotFound}
@@ -828,7 +843,7 @@ func TestModelsProbeRedirects(t *testing.T) {
 }
 
 // TestModelsProbeRequest decides what goes on the wire: the request line, the Host header and the User-Agent the
-// source sends (http.get of http://127.0.0.1:<port>/v1/models with user-agent model-gateway,
+// source sends (http.get of http://127.0.0.1:<port>/healthz with user-agent model-gateway,
 // lib/process-supervision.js:28), and a fresh connection for every call of one probe even when the proxy offers to
 // keep the connection alive (test/gateway-drain.test.js:815). The monitor calls one probe for every probe of a tick,
 // so the probe is constructed once and called again.
@@ -855,7 +870,7 @@ func TestModelsProbeRequest(t *testing.T) {
 			}
 			want := make([]head, tt.calls)
 			for i := range want {
-				want[i] = head{Line: "GET /v1/models HTTP/1.1", Host: fmt.Sprintf("127.0.0.1:%d", p.port), UserAgent: "model-gateway"}
+				want[i] = head{Line: "GET /healthz HTTP/1.1", Host: fmt.Sprintf("127.0.0.1:%d", p.port), UserAgent: "model-gateway", Connection: i + 1}
 			}
 			if diff := gocmp.Diff(want, heads); diff != "" {
 				t.Errorf("requests seen (-want +got):\n%s", diff)

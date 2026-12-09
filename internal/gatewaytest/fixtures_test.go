@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -40,40 +41,55 @@ import (
 )
 
 func TestModelProxy(t *testing.T) {
-	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, nil)
 	const event = "data: [DONE]\n\n"
-	base := env.StartModelProxy(t, []string{"fixture-model"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		if _, err := io.WriteString(w, event); err != nil {
-			t.Error(err)
-		}
-	}))
-	tests := map[string]struct{ method, path, contentType, body string }{
-		"success: model catalog":    {"GET", "/v1/models", "application/json", `{"data":[{"id":"fixture-model"}]}`},
-		"success: scripted message": {"POST", "/v1/messages", "text/event-stream", event},
+	type exchange struct{ method, path, contentType, body string }
+	catalog := exchange{"GET", "/v1/models", "application/json", `{"data":[{"id":"fixture-model"}]}`}
+	tests := map[string]struct {
+		requests []exchange
+		messages int64
+	}{
+		"success: model catalog":    {requests: []exchange{catalog}},
+		"success: scripted message": {requests: []exchange{{"POST", "/v1/messages", "text/event-stream", event}}, messages: 1},
+		"success: fixture health is independent of listing and messages": {requests: []exchange{
+			{"GET", "/healthz", "application/json", `{"ok":true}`}, catalog,
+		}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			req, err := http.NewRequestWithContext(t.Context(), tt.method, base+tt.path, nil)
-			if err != nil {
-				t.Fatal(err)
+			env := gatewaytest.NewEnv(t.TempDir(), nil, nil, nil)
+			var messages atomic.Int64
+			base := env.StartModelProxy(t, []string{"fixture-model"}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				messages.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if _, err := io.WriteString(w, event); err != nil {
+					t.Error(err)
+				}
+			}))
+			for _, request := range tt.requests {
+				req, err := http.NewRequestWithContext(t.Context(), request.method, base+request.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ip := net.ParseIP(req.URL.Hostname()); !ip.IsLoopback() || req.URL.Port() == "" {
+					t.Fatalf("not a loopback fixture URL: %s", base)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				if err := resp.Body.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if diff := gocmp.Diff([]string{"200 OK", request.contentType, request.body}, []string{resp.Status, resp.Header.Get("Content-Type"), string(body)}); diff != "" {
+					t.Errorf("%s %s response (-want +got):\n%s", request.method, request.path, diff)
+				}
 			}
-			if ip := net.ParseIP(req.URL.Hostname()); !ip.IsLoopback() || req.URL.Port() == "" {
-				t.Fatalf("not a loopback fixture URL: %s", base)
-			}
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, readErr := io.ReadAll(resp.Body)
-			if err := resp.Body.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if readErr != nil {
-				t.Fatal(readErr)
-			}
-			if diff := gocmp.Diff([]string{"200 OK", tt.contentType, tt.body}, []string{resp.Status, resp.Header.Get("Content-Type"), string(body)}); diff != "" {
-				t.Errorf("response (-want +got):\n%s", diff)
+			if got := messages.Load(); got != tt.messages {
+				t.Errorf("message handler called %d times, want %d", got, tt.messages)
 			}
 		})
 	}

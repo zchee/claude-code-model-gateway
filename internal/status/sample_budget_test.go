@@ -1264,7 +1264,7 @@ func TestStatusProbeBudgetOneSample(t *testing.T) {
 			wantHead := []string{
 				"proxy (claude-code-proxy) on :" + proxy.port + ": answering /v1/models",
 				"models advertised to Claude Code: 7",
-				"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+				"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 				"shim (model router) on :" + listing.port + ": stopped",
 				"Codex readiness: ready",
 			}

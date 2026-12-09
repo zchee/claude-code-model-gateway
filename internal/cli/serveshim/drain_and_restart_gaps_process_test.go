@@ -390,8 +390,8 @@ var (
 	// drgTOutageRe and drgTRecoveredRe match the recovery monitor's outage line for the first attempt since the proxy
 	// last answered and its healthy line, as the supervisor writes them on stderr: an ISO time, a space, the message and
 	// the newline that ends the line, so that a line still being written at the end of a read does not count.
-	drgTOutageRe    = regexp.MustCompile(`(?m)^\d{4}-\d{2}-\d{2}T\S+ model-gateway: proxy /v1/models unavailable; restart attempt 1\n`)
-	drgTRecoveredRe = regexp.MustCompile(`(?m)^\d{4}-\d{2}-\d{2}T\S+ model-gateway: proxy recovered and /v1/models is ready\n`)
+	drgTOutageRe    = regexp.MustCompile(`(?m)^\d{4}-\d{2}-\d{2}T\S+ model-gateway: proxy /healthz unavailable; restart attempt 1\n`)
+	drgTRecoveredRe = regexp.MustCompile(`(?m)^\d{4}-\d{2}-\d{2}T\S+ model-gateway: proxy recovered and /healthz answers\n`)
 
 	// errDrgTBound ends a wait for stderr lines whose ceiling passed while the supervisor ran; errDrgTEnded ends one
 	// whose supervisor ended first.
@@ -686,9 +686,9 @@ func TestProxyRecoveryLogWaitBeforeStop(t *testing.T) {
 		"success: the healthy line a later check writes after the replacement's start is read before the supervisor stops": {
 			release: true, ceiling: drgTLogCeiling,
 			want: []string{
-				"model-gateway: proxy /v1/models unavailable; restart attempt 1",
-				"model-gateway: proxy restart started; /v1/models is not ready yet",
-				"model-gateway: proxy recovered and /v1/models is ready",
+				"model-gateway: proxy /healthz unavailable; restart attempt 1",
+				"model-gateway: proxy restart started; /healthz does not answer yet",
+				"model-gateway: proxy recovered and /healthz answers",
 			},
 		},
 		// Catches a wait without a bound, a wait that reads only after the supervisor stopped, a wait that counts the
@@ -697,8 +697,8 @@ func TestProxyRecoveryLogWaitBeforeStop(t *testing.T) {
 		"error: a healthy line that never comes ends the wait at its bound while the supervisor runs": {
 			ceiling: 0, wantErr: errDrgTBound,
 			want: []string{
-				"model-gateway: proxy /v1/models unavailable; restart attempt 1",
-				"model-gateway: proxy restart started; /v1/models is not ready yet",
+				"model-gateway: proxy /healthz unavailable; restart attempt 1",
+				"model-gateway: proxy restart started; /healthz does not answer yet",
 			},
 		},
 	}
@@ -753,9 +753,9 @@ func TestProxyRecoveryLogWaitBeforeStop(t *testing.T) {
 // outage line included, which the offset excludes; each read of the wait returns them and the row's next suffix.
 func TestProxyRecoveryLogWaitVerdicts(t *testing.T) {
 	const (
-		outage    = "model-gateway: proxy /v1/models unavailable; restart attempt 1"
-		notReady  = "model-gateway: proxy restart started; /v1/models is not ready yet"
-		recovered = "model-gateway: proxy recovered and /v1/models is ready"
+		outage    = "model-gateway: proxy /healthz unavailable; restart attempt 1"
+		notReady  = "model-gateway: proxy restart started; /healthz does not answer yet"
+		recovered = "model-gateway: proxy recovered and /healthz answers"
 	)
 	at := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	lines := func(msgs ...string) string {

@@ -70,7 +70,11 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	if slices.Equal(os.Args[1:], []string{"serve-worker"}) && os.Getenv("MODEL_GATEWAY_TEST_SANDBOX") != "" {
-		if err := ownedFixtureWorker(); err != nil {
+		worker := ownedFixtureWorker
+		if os.Getenv(realRecoveryWorkerKey) == "1" {
+			worker = runRealRecoveryWorker
+		}
+		if err := worker(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

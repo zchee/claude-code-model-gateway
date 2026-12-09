@@ -131,7 +131,7 @@ func statusCliTTestInjected(t *testing.T) {
 	runningHead := []string{
 		"proxy (claude-code-proxy) on :18765: answering /v1/models",
 		"models advertised to Claude Code: 12",
-		"proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff",
+		"proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff",
 		"shim (model router) on :9: running-ours (serving 1.2.3)",
 	}
 	tests := map[string]struct {
