@@ -78,7 +78,7 @@ install_tools() (
     trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi' EXIT
     for kind in go node; do
         case $kind in
-            go) archive=$gover.linux-amd64.tar.gz; expected=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;;
+            go) archive=$gover.linux-amd64.tar.gz; expected=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;;
             node) archive=node-$nodever-linux-x64.tar.xz; expected=60e3b0a8500819514aca603487c254298cd776de0698d3cd08f11dba5b8289a8 ;;
         esac
         dest=$base/$archive.toolchain
@@ -469,7 +469,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     expanded=$(ssh -G "${sshopts[@]}" "$host" | awk '$1 == "hostname" {print $2}')
     [[ -n $expanded ]] || usage_fail 'could not resolve SSH configuration'
     reject_local "${host##*@}" "$expanded"
-    gover=go1.27.4
+    gover=go1.27.5
     # Send only the functions and validated arguments; stdin remains the tree archive.
     program=$(declare -f venue_refuse venue_home venue_file_kind venue_state_clear venue_ports_clear venue_attest venue_require fail usage_fail conformance_failure fetch tool_version_ok install_tools negative_control restore_attestation venue_owner venue_scope_state venue_recover_scopes prune_runs cleanup_neg_control remote_main)
     owner_source=$(<"$root/hack/conformance-owner.py")

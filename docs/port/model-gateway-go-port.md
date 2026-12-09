@@ -24,7 +24,7 @@
   the new pin (INV-07: citations into the two changed files shifted and checked line by line, the policy table
   extended); the reviews of v1 through v4 still cite the old pin. Every lane reads the source from an export of the pinned
   commit (T0.0), never from the moving checkout.
-- Target: module `github.com/zchee/claude-code-model-gateway` (`go.mod:1`), `go 1.27` (toolchain go1.27.4), Apache-2.0,
+- Target: module `github.com/zchee/claude-code-model-gateway` (`go.mod:1`), `go 1.27` (toolchain go1.27.5), Apache-2.0,
   remote `git@github.com:zchee/claude-code-model-gateway.git`. The first commit of `port/phase-0` tracks the user's
   `main.go` (`package main`, no `main` function yet) and `README.md` unchanged; the plan builds on `main.go`.
 - Porting spec: `docs/port/` is authoritative for the committed inventories, review records and this plan; copies under
