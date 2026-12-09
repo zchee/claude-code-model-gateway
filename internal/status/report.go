@@ -141,7 +141,7 @@ func advertisedModels(health *shimstate.Health) ([]string, error) {
 	}
 	recovery := "proxy recovery: unavailable until the shim supervisor is refreshed"
 	if truthy(member(doc, "proxyRecovery")) {
-		recovery = "proxy recovery: shim supervisor probes /v1/models and restarts an unavailable proxy with bounded backoff"
+		recovery = "proxy recovery: shim supervisor probes /healthz and restarts a proxy that stops answering it, with bounded backoff"
 	}
 	return []string{"models advertised to Claude Code: " + count, recovery}, nil
 }

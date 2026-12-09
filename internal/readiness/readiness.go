@@ -426,7 +426,7 @@ func codexMessage(state string, store upstreamstate.Store, opts CodexReadinessOp
 	case "auth-missing":
 		return "Codex dispatch refused: ChatGPT sign-in is required. Run " + command + " login`, finish browser OAuth, then run " + command + " setup` and retry. Credentials live in `~/.config/claude-code-proxy/`."
 	case "proxy-down":
-		return "Codex dispatch refused: claude-code-proxy is not answering on /v1/models. The running shim supervisor retries recovery with bounded backoff; check " + filepath.Join(opts.LogsDir, "guardian.log") + " if it does not recover. No Anthropic fallback was used."
+		return "Codex dispatch refused: claude-code-proxy did not list its models on /v1/models within 2 s. The running shim supervisor restarts the proxy with bounded backoff only when its /healthz stops answering, so a listing slowed by a live model catalog (LM Studio, Ollama Cloud) clears without a restart once the catalog answers; check " + filepath.Join(opts.LogsDir, "guardian.log") + " if /healthz is down too. No Anthropic fallback was used."
 	case "shim-down":
 		return "Codex dispatch refused: the model-gateway shim is down. Run " + command + " ensure`, then retry. No Anthropic fallback was used."
 	case "serving-version-mismatch":

@@ -36,9 +36,9 @@ import (
 type State string
 
 // The outcomes of a recovery tick. The managed outcomes keep the source's spelling. A tick that makes an attempt
-// journals its outcome in that spelling; healthy, backing-off and a tick inside the startup grace journal nothing,
-// and neither does a new tick after Stop. A tick whose attempt was already journaled may still return stopped when
-// Stop arrives during it. ProxyDown is the unmanaged mode's only failure.
+// journals its outcome in that spelling. A tick that has not made an attempt journals nothing, and neither does a
+// new tick after Stop. A tick whose attempt was already journaled may still return stopped when Stop arrives during
+// it. ProxyDown is the unmanaged mode's only failure.
 const (
 	// Healthy means a probe answered.
 	Healthy State = "healthy"
@@ -94,7 +94,7 @@ type Options struct {
 	Port uint16
 	// Now reads the clock for grace and backoff.
 	Now func() time.Time
-	// Probe reports whether the proxy answers its models request with status 200 on a fresh connection.
+	// Probe reports whether the proxy answers its health request on a fresh connection.
 	Probe func(context.Context) bool
 	// Listening reports whether a listener holds Port.
 	Listening func(context.Context) (bool, error)
@@ -124,9 +124,8 @@ type Options struct {
 }
 
 const (
-	// startupGrace is how long a proxy this monitor started is left alone, counted from the moment Start returned: the
-	// proxy binds its port at once but answers its models request only after model discovery
-	// (lib/process-supervision.js:1052-1054).
+	// startupGrace is how long a proxy this monitor started is left alone, counted from the moment Start returned:
+	// it may hold its port before /healthz answers.
 	startupGrace = 30 * time.Second
 	// initialBackoff and maximumBackoff bound the retry schedule min(30 s, 1 s * 2^(n-1))
 	// (lib/process-supervision.js:1050-1051, 1102-1104).
@@ -526,7 +525,7 @@ func (m *Monitor) logf(format string, args ...any) {
 	if m.o.Log == nil || !m.admit() {
 		return
 	}
-	m.o.Log(fmt.Sprintf(format, args...))
+	m.o.Log(fmt.Sprintf("model-gateway: "+format, args...))
 }
 
 // reset starts the retry schedule again after an answer and reports whether an attempt had been made since the last one.
@@ -555,7 +554,7 @@ func (m *Monitor) tick(ctx context.Context) Result {
 	}
 	if m.o.Probe(ctx) {
 		if m.o.Managed && m.reset() {
-			m.logf("model-gateway: proxy recovered and /v1/models is ready")
+			m.logf("proxy recovered and /healthz answers")
 		}
 		return Result{State: Healthy}
 	}
@@ -585,13 +584,14 @@ func (m *Monitor) tick(ctx context.Context) Result {
 		return stoppedResult
 	}
 	live, err := m.o.Listening(ctx)
-	if err != nil || live {
+	confirm := err != nil || live
+	if confirm {
 		if !m.admit() {
 			return stoppedResult
 		}
 		if m.o.Probe(ctx) {
 			if m.reset() {
-				m.logf("model-gateway: proxy recovered and /v1/models is ready")
+				m.logf("proxy recovered and /healthz answers")
 			}
 			return Result{State: Healthy}
 		}
@@ -611,7 +611,7 @@ func (m *Monitor) tick(ctx context.Context) Result {
 	if !m.journal("proxy-recovery-started", map[string]any{"outcome": fmt.Sprintf("attempt-%d", n)}) {
 		return stoppedResult
 	}
-	m.logf("model-gateway: proxy /v1/models unavailable; restart attempt %d", n)
+	m.logf("proxy /healthz unavailable; restart attempt %d", n)
 
 	if !m.admit() {
 		return stoppedResult
@@ -628,6 +628,27 @@ func (m *Monitor) tick(ctx context.Context) Result {
 		return m.finish(Result{State: OwnerUnknown, RetryAt: retryAt})
 	}
 	col, holder, refusal := m.classify(ctx, bound, retryAt)
+	if !confirm && (col == columnOwn || col == columnOther) {
+		// A listener appeared after the first sample. Confirm the miss, then check that the same record still
+		// establishes authority; neither the pre-probe record nor a miss authorizes acting on a changed holder.
+		if !m.admit() {
+			return stoppedResult
+		}
+		if m.o.Probe(ctx) {
+			_ = m.reset()
+			res := m.finish(Result{State: Healthy})
+			if res.State == Healthy {
+				m.logf("proxy recovered and /healthz answers")
+			}
+			return res
+		}
+		freshCol, freshHolder, freshRefusal := m.classify(ctx, true, retryAt)
+		if freshRefusal.State != "" {
+			refusal = freshRefusal
+		} else if freshCol != col || freshHolder != holder {
+			refusal = Result{State: OwnerUnknown, RetryAt: retryAt}
+		}
+	}
 	switch refusal.State {
 	case "":
 		return m.act(ctx, col, holder, retryAt)
@@ -842,13 +863,13 @@ func (m *Monitor) start(ctx context.Context, retryAt time.Time) Result {
 		_ = m.reset()
 		res := m.finish(Result{State: Recovered, PID: pid})
 		if res.State == Recovered {
-			m.logf("model-gateway: proxy recovered and /v1/models is ready")
+			m.logf("proxy recovered and /healthz answers")
 		}
 		return res
 	}
 	res := m.finish(Result{State: Starting, PID: pid, RetryAt: retryAt})
 	if res.State == Starting {
-		m.logf("model-gateway: proxy restart started; /v1/models is not ready yet")
+		m.logf("proxy restart started; /healthz does not answer yet")
 	}
 	return res
 }

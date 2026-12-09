@@ -17,6 +17,8 @@ package proxyrecovery
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -30,20 +32,20 @@ const (
 	// modelsTimeout bounds one whole probe call: the head, every redirect and the body
 	// (lib/process-supervision.js:995). It also bounds each dial and each TLS handshake on its own.
 	modelsTimeout = 2 * time.Second
-	// maxModelsBody bounds the encoded body of a models answer; a healthy listing is far smaller.
+	// maxModelsBody is the existing encoded body limit, retained for the health probe.
 	maxModelsBody = 1 << 20
 	// maxModelsRequests bounds the requests of one call, the first included.
 	maxModelsRequests = 10
 )
 
-// ModelsProbe returns a probe that asks the proxy on the loopback port for its model list on a fresh connection and
-// reports whether it answered 200 with a complete body within two seconds. The two seconds bound the whole call: the
-// head, every redirect and the body. Only 301, 302, 303, 307 and 308 are followed, at most ten requests are sent,
-// and a location with user information is refused. A body over 1 MiB of encoded body bytes, as sent and before any
-// decoding, is no answer. When the call returns, its own work, its dials and TLS handshakes have ended and every
-// connection they returned is closed; a name lookup inside the standard library may outlast the call.
+// ModelsProbe, named for its original endpoint, returns a probe of the proxy's /healthz on the loopback port. It
+// requires a complete 200 response containing a JSON object with its own case-sensitive boolean ok set to true.
+// Two seconds bound the whole call: the head, every redirect and the body. Only 301, 302, 303, 307 and 308 are
+// followed, at most ten requests are sent, and a location with user information is refused. A body over 1 MiB of
+// encoded body bytes, as sent and before any decoding, is no answer. When the call returns, its dials and TLS
+// handshakes have ended and every connection they returned is closed; a standard library name lookup may outlast it.
 func ModelsProbe(port uint16) func(context.Context) bool {
-	url := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))) + "/v1/models"
+	url := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))) + "/healthz"
 	return func(ctx context.Context) bool {
 		ctx, cancel := context.WithTimeout(ctx, modelsTimeout)
 		dials := &callDials{}
@@ -69,10 +71,20 @@ func ModelsProbe(port uint16) func(context.Context) bool {
 		if resp.StatusCode != http.StatusOK {
 			return false
 		}
-		// The source answers only once the whole body arrived (lib/process-supervision.js:34-37): a body that fails or
-		// ends at the deadline before its end is no answer, and one over the bound is not read further.
-		n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxModelsBody+1))
-		return err == nil && n <= maxModelsBody
+		// Read the complete answer, but no more than one byte past the encoded body limit.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsBody+1))
+		if err != nil || len(body) > maxModelsBody {
+			return false
+		}
+		// Raw values keep unrelated properties from affecting the result. As in JSON.parse, the last member of
+		// an exact name wins, even when an earlier value has a different JSON type.
+		// The standard decoder's nesting limit still applies, even to unrelated properties.
+		var object map[string]jsontext.Value
+		if err := json.Unmarshal(body, &object, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
+			return false
+		}
+		deadline, _ := ctx.Deadline()
+		return object["ok"].Kind() == 't' && time.Now().Before(deadline) && ctx.Err() == nil
 	}
 }
 
