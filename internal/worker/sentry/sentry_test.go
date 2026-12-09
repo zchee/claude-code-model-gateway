@@ -94,7 +94,7 @@ func TestResolveTarget(t *testing.T) {
 		"success: Grok keeps tier":                         {"claude-grok-4.7-fast[1m]", "grok-4.7-fast", 0, &policy.Sentry{BackendWindow: 500000, CompactTrigger: 460000, Source: "derived"}},
 		"success: Gemini 4 -fast shares bare key":          {"claude-gemini-4-carbon-fast[1m]", "gemini-4-carbon", 0, &policy.Sentry{BackendWindow: 1048576, CompactTrigger: 1008576, Source: "derived"}},
 		"success: Vertex Gemini 4 -fast shares vertex key": {"claude-vertex/gemini-4-carbon-fast[1m]", "vertex/gemini-4-carbon", 0, &policy.Sentry{BackendWindow: 1048576, CompactTrigger: 1008576, Source: "derived"}},
-		"success: Google AI Neon uses 512k trigger":        {"claude-google-ai/gemini-4-neon[1m]", "google-ai/gemini-4-neon", 0, &policy.Sentry{BackendWindow: 512000, CompactTrigger: 472000, Source: "derived"}},
+		"success: plan Neon uses its 512k window":          {"claude-antigravity/gemini-4-neon[1m]", "antigravity/gemini-4-neon", 0, &policy.Sentry{BackendWindow: 512000, CompactTrigger: 472000, Source: "derived"}},
 		"success: native Claude has no sentry":             {"claude-opus-5-5", "opus-5-5", 0, nil},
 		"success: no model uses default key":               {"", "default", 0, nil},
 	}

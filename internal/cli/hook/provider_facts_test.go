@@ -23,6 +23,9 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
+
+	gocmp "github.com/google/go-cmp/cmp"
 )
 
 // hookaTLedgerPath is the upstream sync ledger, relative to the repository root.
@@ -39,17 +42,41 @@ const (
 // about the Google AI Ultra plan provider: values a check can compare, not prose. Prose about the
 // provider is reviewed by a person, not matched by word patterns.
 func TestProviderFacts(t *testing.T) {
+	examples := map[string]struct {
+		text, token    string
+		whole, warning bool
+	}{
+		"success: sentence-final punctuation is not an identifier character": {text: "The proxy reads GEMINI_API_KEY.", token: "GEMINI_API_KEY", whole: true},
+		"success: prefixed key does not count":                               {text: "The proxy reads CCP_GEMINI_API_KEY.", token: "GEMINI_API_KEY"},
+		"success: the terms warning can name consequences as verbs":          {text: "Under the terms, Google forbids this third-party access and may suspend or terminate your account.\n\nRun `antigravity auth login`.", warning: true},
+	}
+	var exampleErrors []error
+	for name, tt := range examples {
+		var got, want bool
+		switch tt.token {
+		case "":
+			got, want = hookaTWarnsBeforePlanLogin(tt.text), tt.warning
+		default:
+			got, want = hookaTWholeProviderToken(tt.text, tt.token), tt.whole
+		}
+		if got != want {
+			exampleErrors = append(exampleErrors, fmt.Errorf("%s: got %t, want %t", name, got, want))
+		}
+	}
 	tests := map[string]struct {
 		name  string
 		check func(text string) error
 	}{
-		"success: the plugin manifest's keywords hold the provider id google-ai as one element": {
-			name:  "plugin/.claude-plugin/plugin.json",
-			check: func(text string) error { return hookaTKeywordsHold(text, "google-ai") },
+		"success: manifest keywords match the final keyword list": {
+			name: "plugin/.claude-plugin/plugin.json", check: hookaTProviderManifest,
 		},
-		"success: the skill's description names the provider by its plan label": {
-			name:  hookaTSkillPath,
-			check: func(text string) error { return hookaTDescriptionHolds(text, "Google AI Ultra plan") },
+		"success: operator guidance matches the final provider split": {
+			name: hookaTSkillPath,
+			check: func(text string) error {
+				manifest := hookaTAsset(t, hookaTRoot, "plugin/.claude-plugin/plugin.json")
+				readme := hookaTAsset(t, hookaTRoot, "README.md")
+				return errors.Join(errors.Join(exampleErrors...), hookaTProviderGuidance(readme, manifest, text))
+			},
 		},
 		"success: the ledger names the full Go commits that applied e30fe0931d85": {
 			name: hookaTLedgerPath,
@@ -103,9 +130,9 @@ func TestProviderFactParsers(t *testing.T) {
 	commits := func(text string) error { return hookaTLedgerCommits(text, upstream, hookaTPortCode, hookaTPortText) }
 	notCarried := func(text string) error { return hookaTNotCarried(text, skill, "google-ai-plan") }
 	entries := "- `" + skill + "`: the reason.\n- `google-ai-plan`: the reason.\n"
-	skillText := "Run `google-ai auth login`, then `\"$HOME/.claude/model-gateway/bin/claude-code-proxy\" google-ai auth status`.\n" +
-		"Set `CCP_GOOGLE_AI_CLIENT_ID` and `CCP_GOOGLE_AI_CLIENT_SECRET`.\n" +
-		"Models: `gemini-4-hydrogen`, `google-ai/gemini-4-carbon`, `gemini-pro-orchestrator-carbon`, `gemini-4-neon`, `gemini-pro-orchestrator-neon`.\n" +
+	skillText := "Run `antigravity auth login`, then `\"$HOME/.claude/model-gateway/bin/claude-code-proxy\" antigravity auth status`.\n" +
+		"Set `CCP_ANTIGRAVITY_CLIENT_ID` and `CCP_ANTIGRAVITY_CLIENT_SECRET`.\n" +
+		"Models: `gemini-4-hydrogen`, `antigravity/gemini-4-carbon`, `gemini-pro-orchestrator-carbon`, `gemini-4-neon`, `gemini-pro-orchestrator-neon`.\n" +
 		"```text\nclaude-gemini-4-carbon-fast[1m] claude-vertex/gemini-4-carbon-fast[1m]\n```\n" +
 		"Defaults: `gpt-6.2-astra-ultrafast`, `gpt-6.2-sol-ultrafast`.\n"
 	skillLiterals := func(text string) error {
@@ -221,23 +248,23 @@ func TestProviderFactParsers(t *testing.T) {
 			text: strings.Replace(skillText, `"$HOME/`, `"~/`, 1), check: skillLiterals,
 		},
 		"success: a command on a fenced line after the bare executable": {
-			text: strings.Replace(skillText, "`google-ai auth login`", "the proxy's login", 1) + "```sh\nclaude-code-proxy google-ai auth login\n```\n", check: skillLiterals,
+			text: strings.Replace(skillText, "`antigravity auth login`", "the proxy's login", 1) + "```sh\nclaude-code-proxy antigravity auth login\n```\n", check: skillLiterals,
 		},
 		"error: a variable only as plain text behind an escaped code mark": {
-			text:  strings.Replace(skillText, "`CCP_GOOGLE_AI_CLIENT_SECRET`", "the secret", 1) + "Use \\`CCP_GOOGLE_AI_CLIENT_SECRET` as literal text.\n",
+			text:  strings.Replace(skillText, "`CCP_ANTIGRAVITY_CLIENT_SECRET`", "the secret", 1) + "Use \\`CCP_ANTIGRAVITY_CLIENT_SECRET` as literal text.\n",
 			check: skillLiterals, wantErr: "escaped code mark",
 		},
 		"error: a suffixed lookalike variable": {
-			text: strings.Replace(skillText, "`CCP_GOOGLE_AI_CLIENT_ID`", "`CCP_GOOGLE_AI_CLIENT_ID_OLD`", 1), check: skillLiterals, wantErr: `exactly "CCP_GOOGLE_AI_CLIENT_ID"`,
+			text: strings.Replace(skillText, "`CCP_ANTIGRAVITY_CLIENT_ID`", "`CCP_ANTIGRAVITY_CLIENT_ID_OLD`", 1), check: skillLiterals, wantErr: `exactly "CCP_ANTIGRAVITY_CLIENT_ID"`,
 		},
 		"error: a suffixed lookalike model id": {
 			text: strings.Replace(skillText, "`gemini-4-hydrogen`", "`gemini-4-hydrogen-lite`", 1), check: skillLiterals, wantErr: `exactly "gemini-4-hydrogen" or`,
 		},
 		"error: a command whose last word carries a suffix": {
-			text: strings.Replace(skillText, "`google-ai auth login`", "`google-ai auth login-extra`", 1), check: skillLiterals, wantErr: `the command "google-ai auth login"`,
+			text: strings.Replace(skillText, "`antigravity auth login`", "`antigravity auth login-extra`", 1), check: skillLiterals, wantErr: `the command "antigravity auth login"`,
 		},
 		"error: a command after an unrelated executable": {
-			text: strings.Replace(skillText, "`google-ai auth login`", "`other-proxy google-ai auth login`", 1), check: skillLiterals, wantErr: `the command "google-ai auth login"`,
+			text: strings.Replace(skillText, "`antigravity auth login`", "`other-proxy antigravity auth login`", 1), check: skillLiterals, wantErr: `the command "antigravity auth login"`,
 		},
 	}
 	for name, tt := range tests {
@@ -255,30 +282,154 @@ func TestProviderFactParsers(t *testing.T) {
 	}
 }
 
-// hookaTKeywordsHold reports whether a plugin manifest's keywords hold id as one whole element.
-func hookaTKeywordsHold(manifest, id string) error {
+func hookaTProviderManifest(manifest string) error {
 	var doc struct {
+		Name     string   `json:"name"`
+		Version  string   `json:"version"`
 		Keywords []string `json:"keywords"`
 	}
 	if err := json.Unmarshal([]byte(manifest), &doc); err != nil {
-		return fmt.Errorf("parse the manifest: %w", err)
+		return fmt.Errorf("parse plugin manifest: %w", err)
 	}
-	if !slices.Contains(doc.Keywords, id) {
-		return fmt.Errorf("the keywords %q do not hold %q as one element", doc.Keywords, id)
+	if doc.Name != "model-gateway" || doc.Version != "0.57.0" {
+		return fmt.Errorf("not the Go plugin identity: %s %s", doc.Name, doc.Version)
+	}
+	want := strings.Fields("codex openai gpt chatgpt grok kimi cursor muse vertex gemini antigravity ollama opencode llama.cpp gguf lm-studio model-picker gateway proxy subscription")
+	if diff := gocmp.Diff(want, doc.Keywords); diff != "" {
+		return fmt.Errorf("manifest keyword order (-want +got):\n%s", diff)
 	}
 	return nil
 }
 
-// hookaTDescriptionHolds reports whether a skill's front-matter description contains label exactly.
-func hookaTDescriptionHolds(skill, label string) error {
-	_, description, err := hookaTFrontmatter(skill)
+func hookaTProviderGuidance(readme, manifest, skill string) error {
+	var doc struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(manifest), &doc); err != nil {
+		return err
+	}
+	_, desc, err := hookaTFrontmatter(skill)
 	if err != nil {
-		return fmt.Errorf("front matter: %w", err)
+		return err
 	}
-	if !strings.Contains(description, label) {
-		return fmt.Errorf("the description %q does not contain %q", description, label)
+	var problems []error
+	for _, entry := range []struct{ name, text string }{{"README", readme}, {"manifest description", doc.Description}, {"skill description", desc}} {
+		for _, label := range []string{"Vertex AI", "Gemini API", "Google AI Ultra plan", "Ollama Cloud"} {
+			if !strings.Contains(entry.text, label) {
+				problems = append(problems, fmt.Errorf("%s does not name %s", entry.name, label))
+			}
+		}
 	}
-	return nil
+	for _, token := range []string{"CCP_VERTEX_LOCATION_OVERRIDES", "CCP_VERTEX_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "vertex.project", "gemini.apiKey", "CCP_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CCP_GOOGLE_AI_API_KEY", "googleAi.apiKey", "CCP_ANTIGRAVITY_CLIENT_ID", "CCP_ANTIGRAVITY_CLIENT_SECRET", "claude-gemini/*", "claude-antigravity/*", "gemini-gemini-4-carbon", "claude-ollama/gemma4:31b", "CCP_OLLAMA_API_KEY", "OLLAMA_API_KEY", "ollama.apiKey", "https://ollama.com/settings/keys", "model_not_in_accessible_catalog", "catalog --refresh", "matches live list"} {
+		if !hookaTWholeProviderToken(skill, token) {
+			problems = append(problems, fmt.Errorf("skill lacks whole token %q", token))
+		}
+	}
+	for setting, value := range map[string]string{"CCP_OLLAMA_ENABLED": "0", "ollama.enabled": "false"} {
+		assignment := regexp.MustCompile(`(?:^|[^\w.])` + regexp.QuoteMeta(setting) + "`?" + `(?:\s*[:=]\s*|\s+to\s+)` + "`?" + value + `\b`)
+		if !assignment.MatchString(skill) {
+			problems = append(problems, fmt.Errorf("skill lacks disable setting %s=%s", setting, value))
+		}
+	}
+	if !hookaTWarnsBeforePlanLogin(skill) {
+		problems = append(problems, errors.New("warning about Antigravity third-party terms must precede the first sign-in instruction"))
+	}
+	return errors.Join(problems...)
+}
+
+func hookaTWarnsBeforePlanLogin(text string) bool {
+	login := hookaTFirstProviderAction(text, "antigravity auth login")
+	if login < 0 {
+		return false
+	}
+	for paragraph := range strings.SplitSeq(strings.ToLower(text[:login]), "\n\n") {
+		if hookaTWholeProviderToken(paragraph, "terms") && (strings.Contains(paragraph, "third-party") || strings.Contains(paragraph, "third party")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hookaTWholeProviderToken(text, token string) bool {
+	for range hookaTProviderTokenOffsets(text, token) {
+		return true
+	}
+	return false
+}
+
+func hookaTProviderTokenOffsets(text, token string) []int {
+	if token == "" {
+		return nil
+	}
+	isIdentifier := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+	var found []int
+	for cursor := 0; cursor < len(text); {
+		relative := strings.Index(text[cursor:], token)
+		if relative < 0 {
+			break
+		}
+		start := cursor + relative
+		cursor = start + len(token)
+		previous, _ := utf8.DecodeLastRuneInString(text[:start])
+		next, size := utf8.DecodeRuneInString(text[cursor:])
+		if isIdentifier(previous) || previous == '.' || previous == '-' || isIdentifier(next) {
+			continue
+		}
+		if next == '.' || next == '-' {
+			suffix := strings.TrimLeft(text[cursor+size:], ".-")
+			if r, _ := utf8.DecodeRuneInString(suffix); isIdentifier(r) {
+				continue
+			}
+		}
+		found = append(found, start)
+	}
+	return found
+}
+
+var (
+	hookaTProviderDirective  = regexp.MustCompile(`(?i)^(?:(?:please|then|so)\s+|you\s+(?:can|should|must|may)\s+)*(?:run|set|export|configure|add|use|sign in with)\b`)
+	hookaTProviderExecutable = regexp.MustCompile(`^(?:\$\s+)?(?:"[^"\n]*/claude-code-proxy"|(?:[^\s"` + "`" + `]*/)?claude-code-proxy)\s*$`)
+)
+
+// hookaTFirstProviderAction finds direct instructions and executable examples, not conversational mentions.
+func hookaTFirstProviderAction(text, token string) int {
+	offset := 0
+	fenced := false
+	for line := range strings.Lines(text) {
+		if hookaTFence.MatchString(line) {
+			fenced = !fenced
+			offset += len(line)
+			continue
+		}
+		for _, column := range hookaTProviderTokenOffsets(line, token) {
+			left := line[:column]
+			// Only the preceding clause can govern the action: a previous qualification is not a negation.
+			start := strings.LastIndexAny(left, ",;!?") + 1
+			if period := strings.LastIndex(left, ". ") + 2; period > start && period > 1 {
+				start = period
+			}
+			clause := strings.TrimLeft(left[start:], " \t-*`")
+			if hookaTProviderDirective.MatchString(clause) {
+				return offset + start
+			}
+			bare := strings.TrimSpace(strings.TrimLeft(line, " \t-*`"))
+			prefix := strings.TrimSpace(strings.Trim(left, " \t-*`"))
+			if tail, ok := strings.CutPrefix(prefix, "Sign-in:"); ok {
+				prefix = strings.TrimSpace(strings.TrimLeft(tail, "`"))
+			}
+			standaloneCode := fenced || strings.HasPrefix(strings.TrimSpace(line), "`")
+			if strings.HasPrefix(bare, "#") {
+				continue
+			}
+			standalone := prefix == "" || prefix == "$"
+			assignment := strings.HasPrefix(token, "CCP_") && strings.HasPrefix(strings.TrimSpace(line[column+len(token):]), "=")
+			if hookaTProviderExecutable.MatchString(prefix+" ") || standalone && (standaloneCode || assignment) {
+				return offset + column
+			}
+		}
+		offset += len(line)
+	}
+	return -1
 }
 
 // hookaTFence opens or closes a fenced code block: three or more backticks or tildes, at any
@@ -327,7 +478,7 @@ var hookaTProxyExecutables = []string{"claude-code-proxy", `"~/.claude/model-gat
 // hookaTSkillLiteralProblems reports the Google AI literals a skill does not hold in its code. A
 // variable name or a model id counts only as the whole content of a code span or a whole
 // white-space-delimited token of a fenced block, so a suffixed lookalike does not count; a Google AI
-// model counts by its bare id or by its google-ai/ id. A command counts when the words of a code span
+// model counts by its bare id or by its antigravity/ id. A command counts when the words of a code span
 // or of a fenced line are exactly the command, optionally after one recognised claude-code-proxy
 // executable. A line outside fenced code with a backslash right before a backtick is unsupported: it
 // is reported as an escaped code mark and none of its spans count.
@@ -350,8 +501,8 @@ func hookaTSkillLiteralProblems(text string) []string {
 		whole, codes = append(whole, strings.Fields(block)...), append(codes, strings.Split(block, "\n")...)
 	}
 	for _, literal := range []string{
-		"CCP_GOOGLE_AI_CLIENT_ID",
-		"CCP_GOOGLE_AI_CLIENT_SECRET",
+		"CCP_ANTIGRAVITY_CLIENT_ID",
+		"CCP_ANTIGRAVITY_CLIENT_SECRET",
 		"claude-gemini-4-carbon-fast[1m]",
 		"claude-vertex/gemini-4-carbon-fast[1m]",
 		"gpt-6.2-astra-ultrafast",
@@ -362,11 +513,11 @@ func hookaTSkillLiteralProblems(text string) []string {
 		}
 	}
 	for _, model := range []string{"gemini-4-hydrogen", "gemini-4-carbon", "gemini-pro-orchestrator-carbon", "gemini-4-neon", "gemini-pro-orchestrator-neon"} {
-		if !slices.Contains(whole, model) && !slices.Contains(whole, "google-ai/"+model) {
-			problems = append(problems, fmt.Sprintf("no code span or fenced token is exactly %q or %q", model, "google-ai/"+model))
+		if !slices.Contains(whole, model) && !slices.Contains(whole, "antigravity/"+model) {
+			problems = append(problems, fmt.Sprintf("no code span or fenced token is exactly %q or %q", model, "antigravity/"+model))
 		}
 	}
-	for _, command := range []string{"google-ai auth login", "google-ai auth status"} {
+	for _, command := range []string{"antigravity auth login", "antigravity auth status"} {
 		want := strings.Fields(command)
 		if !slices.ContainsFunc(codes, func(code string) bool {
 			words := strings.Fields(code)

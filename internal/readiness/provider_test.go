@@ -108,7 +108,7 @@ func TestProviderAuthState(t *testing.T) {
 				provider: "google-ai", env: map[string]string{}, run: exitWith(1, nil), want: "auth-missing", spawns: 1,
 			},
 			"error: Google AI invalid OAuth client or setting": {
-				provider: "google-ai", env: map[string]string{}, run: exitWith(2, nil), want: "config-invalid", spawns: 1,
+				provider: "google-ai", env: map[string]string{}, run: exitWith(2, nil), want: "auth-unknown", spawns: 1,
 			},
 			"error: Google AI status timed out": {
 				provider: "google-ai", env: map[string]string{}, run: exitWith(0, context.DeadlineExceeded), want: "auth-unknown", spawns: 1,
@@ -378,7 +378,7 @@ func TestVertexReadiness(t *testing.T) {
 	})
 }
 
-func TestGoogleAIAndConfigInvalidFallbackReadiness(t *testing.T) {
+func TestConfigInvalidFallbackReadiness(t *testing.T) {
 	dir := t.TempDir()
 	proxyBin := filepath.Join(dir, "claude-code-proxy")
 	msgOpts := readiness.ProviderMessageOptions{
@@ -387,53 +387,6 @@ func TestGoogleAIAndConfigInvalidFallbackReadiness(t *testing.T) {
 		CommandPath: filepath.Join(dir, "my gateway", "bin", "model-gateway"),
 	}
 	healthy := readiness.SharedChecks{ProxyBinary: true, ProxyModels: true, ShimRunning: true, ServingVersionMatches: true}
-	cfgFile := filepath.Join(dir, "config.json")
-
-	t.Run("google_ai_states", func(t *testing.T) {
-		tests := map[string]struct {
-			auth    string
-			message string
-			doctor  string
-		}{
-			"success: ready": {
-				auth:    "ready",
-				message: "Google AI Ultra plan readiness confirms local binary, /v1/models, a stored sign-in for the OAuth client in use, shim, and serving-version checks. It does not prove a streaming request will succeed.",
-				doctor:  "authenticated",
-			},
-			"error: auth missing": {
-				auth:    "auth-missing",
-				message: `claude-code-proxy has no Google AI Ultra plan sign-in. Run ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `.`,
-				doctor:  `MISSING (claude-code-proxy has no Google AI Ultra plan sign-in. Run ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `.)`,
-			},
-			"error: config invalid": {
-				auth:    "config-invalid",
-				message: `claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run ` + "`" + `"` + proxyBin + `" google-ai auth status` + "`" + ` to see which: sign in again with ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of ` + cfgFile + `.`,
-				doctor:  `NOT CONFIGURED (claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run ` + "`" + `"` + proxyBin + `" google-ai auth status` + "`" + ` to see which: sign in again with ` + "`" + `"` + proxyBin + `" google-ai auth login` + "`" + `, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of ` + cfgFile + `.)`,
-			},
-			"error: auth unknown": {
-				auth:    "auth-unknown",
-				message: "claude-code-proxy could not report Google AI Ultra plan sign-in status.",
-				doctor:  "status unavailable",
-			},
-		}
-		for name, tt := range tests {
-			t.Run(name, func(t *testing.T) {
-				got := readiness.ProxyProviderReadiness("google-ai", healthy, func(string) string { return tt.auth }, msgOpts)
-				if got.State != tt.auth {
-					t.Errorf("State = %q, want %q", got.State, tt.auth)
-				}
-				if got.Ready != (tt.auth == "ready") {
-					t.Errorf("Ready = %v, want %v", got.Ready, tt.auth == "ready")
-				}
-				if diff := gocmp.Diff(tt.message, got.Message); diff != "" {
-					t.Errorf("ProxyProviderReadiness message mismatch (-want +got):\n%s", diff)
-				}
-				if diff := gocmp.Diff(tt.doctor, readiness.DescribeProviderAuth("google-ai", tt.auth, msgOpts)); diff != "" {
-					t.Errorf("DescribeProviderAuth mismatch (-want +got):\n%s", diff)
-				}
-			})
-		}
-	})
 
 	t.Run("unknown_provider_config_invalid_fallback", func(t *testing.T) {
 		tests := map[string]struct {

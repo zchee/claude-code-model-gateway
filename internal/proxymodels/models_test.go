@@ -21,8 +21,10 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-code-model-gateway/internal/policy"
 	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
 	"github.com/zchee/claude-code-model-gateway/internal/venue"
+	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
 )
 
 func TestMain(m *testing.M) {
@@ -134,8 +136,10 @@ func TestProviderLabel(t *testing.T) {
 		"success: opencode": {"opencode", "OpenCode"}, "success: kimi": {"kimi", "Kimi"}, "success: unknown": {"mistral", "Mistral"},
 		"success: codex": {"codex", "Codex"}, "success: cursor": {"cursor", "Cursor"}, "success: grok": {"grok", "Grok"},
 		"success: lmstudio": {"lmstudio", "LM Studio"}, "success: local": {"local", "Local GGUF"}, "success: muse": {"muse", "Muse"},
-		"success: google-ai": {"google-ai", "Google AI Ultra plan"},
-		"success: vertex":    {"vertex", "Vertex AI"}, "success: empty": {"", "Proxy"},
+		"success: antigravity": {"antigravity", "Google AI Ultra plan"},
+		"success: gemini":      {"gemini", "Gemini API"},
+		"success: ollama":      {"ollama", "Ollama Cloud"},
+		"success: vertex":      {"vertex", "Vertex AI"}, "success: empty": {"", "Proxy"},
 		"success: capitalize constructor provider": {"constructor", "Constructor"},
 	}
 	for name, tt := range tests {
@@ -147,10 +151,48 @@ func TestProviderLabel(t *testing.T) {
 	}
 }
 
+func TestRetiredProviderListing(t *testing.T) {
+	tests := map[string]struct{ listing string }{
+		"success: retired provider is generic only when actually listed": {`[{"id":"google-ai/gemini-4-carbon","display_name":"google-ai/gemini-4-carbon (google-ai)"}]`},
+	}
+	const id = "google-ai/gemini-4-carbon"
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			routes := proxymodels.ParseListing(jsontext.Value(tt.listing))
+			want := proxymodels.Route{ID: id, Provider: "google-ai"}
+			if diff := gocmp.Diff([]proxymodels.Route{want}, routes); diff != "" {
+				t.Fatalf("advertised routes (-want +got):\n%s", diff)
+			}
+			if got := proxymodels.ProviderLabel(want.Provider); got != "Google-ai" {
+				t.Errorf("retired provider label = %q, want generic Google-ai", got)
+			}
+			listed := policy.NewResolver(policy.ResolverInputs{Routes: proxymodels.NewTable(routes)})
+			picker := "claude-" + id
+			s := route.NewSnapshot(listed, "proxy", nil, nil)
+			if got, ok := s.ProxyID(picker); !ok || got != want {
+				t.Errorf("listed %q: route=%+v, ok=%t; want %+v", picker, got, ok, want)
+			}
+			model := listed.Resolve(picker)
+			if model == nil || model.Backend != want.Provider || model.BackendID != id || model.Transport != "proxy" || model.BackendWindow != 0 || model.Sentry != "none" || listed.AdvertisedWindow(id) != 200000 || listed.ClientID(id) != picker {
+				t.Errorf("listed %q: policy=%+v, advertised=%d, picker=%q; want generic 200000-token proxy row", id, model, listed.AdvertisedWindow(id), listed.ClientID(id))
+			}
+			unlisted := policy.Resolver{}
+			if got := unlisted.Resolve(picker + "[1m]"); got == nil || got.Transport != "anthropic" {
+				t.Errorf("unlisted %q: %+v, want native", picker, got)
+			}
+			if got := listed.WindowModelID(picker + "-fast"); got != id+"-fast" {
+				t.Errorf("retired tier-like spelling uses window key %q, want %q", got, id+"-fast")
+			}
+		})
+	}
+}
+
 func TestDisplayName(t *testing.T) {
 	tests := map[string]struct{ id, provider, want string }{
-		"success: opencode":  {"glm-5.3", "opencode", "glm-5.3 (OpenCode)"},
-		"success: google-ai": {"google-ai/gemini-4-carbon", "google-ai", "google-ai/gemini-4-carbon (Google AI Ultra plan)"},
+		"success: opencode":    {"glm-5.3", "opencode", "glm-5.3 (OpenCode)"},
+		"success: antigravity": {"antigravity/gemini-4-carbon", "antigravity", "antigravity/gemini-4-carbon (Google AI Ultra plan)"},
+		"success: gemini":      {"gemini/gemini-4-carbon", "gemini", "gemini/gemini-4-carbon (Gemini API)"},
+		"success: ollama":      {"ollama/gemma4:31b", "ollama", "ollama/gemma4:31b (Ollama Cloud)"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

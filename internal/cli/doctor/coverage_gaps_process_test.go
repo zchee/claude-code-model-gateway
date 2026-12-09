@@ -327,67 +327,33 @@ func TestDoctorRetainsLiveReplacementWorkerAndProxyRecords(t *testing.T) {
 	}
 }
 
-func TestDoctorGoogleAIAndGeminiFast(t *testing.T) {
+func TestDoctorAntigravityAndGeminiFast(t *testing.T) {
 	const (
-		proxyBody   = `{"object":"list","data":[{"id":"google-ai/gemini-4-carbon","display_name":"google-ai/gemini-4-carbon (google-ai)"},{"id":"google-ai/gemini-4-neon","display_name":"google-ai/gemini-4-neon (google-ai)"},{"id":"gemini-4-carbon-fast","display_name":"gemini-4-carbon-fast (vertex)"}]}`
-		listingBody = `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"},{"id":"claude-google-ai/gemini-4-carbon[1m]"},{"id":"claude-google-ai/gemini-4-neon[1m]"},{"id":"claude-gemini-4-carbon-fast[1m]"}]}`
+		proxyBody   = `{"object":"list","data":[{"id":"antigravity/gemini-4-carbon","display_name":"antigravity/gemini-4-carbon (antigravity)"},{"id":"antigravity/gemini-4-neon","display_name":"antigravity/gemini-4-neon (antigravity)"},{"id":"gemini-4-carbon-fast","display_name":"gemini-4-carbon-fast (vertex)"}]}`
+		listingBody = `{"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"},{"id":"claude-antigravity/gemini-4-carbon[1m]"},{"id":"claude-antigravity/gemini-4-neon[1m]"},{"id":"claude-gemini-4-carbon-fast[1m]"}]}`
 	)
-	tests := map[string]struct {
-		googleAIAuthExit int
-		// wantLogLines returns the complete report lines, given the staged proxy binary and its config file.
-		wantLogLines func(proxyBin, configFile string) []string
-	}{
-		"success: authenticated google-ai and Gemini 4 -fast policy rows match live shim": {
-			googleAIAuthExit: 0,
-			wantLogLines: func(string, string) []string {
-				return []string{
-					"proxy google-ai auth: authenticated",
-					"proxy vertex auth: authenticated",
-					"live shim model ids: PASS (match the installed policy)",
-					"google-ai/gemini-4-carbon | claude-google-ai/gemini-4-carbon[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-29",
-					"google-ai/gemini-4-neon | claude-google-ai/gemini-4-neon[1m] | 512000 | 512000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 472000 (derived) | 2026-11-29",
-					"gemini-4-carbon-fast | claude-gemini-4-carbon-fast[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-12",
-				}
-			},
-		},
-		"success: missing google-ai sign-in reports Google AI Ultra plan label": {
-			googleAIAuthExit: 1,
-			wantLogLines: func(proxyBin, _ string) []string {
-				return []string{"proxy google-ai auth: MISSING (claude-code-proxy has no Google AI Ultra plan sign-in. Run `\"" + proxyBin + "\" google-ai auth login`.)"}
-			},
-		},
-		"success: config-invalid google-ai reports OAuth client and googleAi guidance": {
-			googleAIAuthExit: 2,
-			wantLogLines: func(proxyBin, configFile string) []string {
-				return []string{"proxy google-ai auth: NOT CONFIGURED (claude-code-proxy reports a stored Google AI Ultra plan sign-in it cannot use (issued to another OAuth client than the one in use, or from an older proxy version) or an invalid Google AI Ultra plan setting. Run `\"" + proxyBin + "\" google-ai auth status` to see which: sign in again with `\"" + proxyBin + "\" google-ai auth login`, or correct CCP_GOOGLE_AI_CLIENT_ID, CCP_GOOGLE_AI_CLIENT_SECRET, CCP_GOOGLE_AI_BASE_URL or CCP_GOOGLE_AI_USER_AGENT where the gateway starts, or the googleAi section of " + configFile + ".)"}
-			},
-		},
+	f := docCliTNewFixture(t, docCliTOptions{
+		proxyModelsBody:     proxyBody,
+		listingModelsStatus: http.StatusOK,
+		listingModelsBody:   listingBody,
+	})
+	f.env["CCP_VERTEX_PROJECT"] = "test-project"
+	docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
+	requireDoctorStatusPorts(t, f)
+	cwdWitness := stageDoctorVersionCWD(t, f)
+	t.Chdir(f.project)
+	code, ok := docCliTRun(t, t.Context(), f.call())
+	if !ok {
+		return
 	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := docCliTNewFixture(t, docCliTOptions{
-				googleAIAuthExit:    tt.googleAIAuthExit,
-				proxyModelsBody:     proxyBody,
-				listingModelsStatus: http.StatusOK,
-				listingModelsBody:   listingBody,
-			})
-			f.env["CCP_VERTEX_PROJECT"] = "test-project"
-			docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
-
-			code, ok := docCliTRun(t, t.Context(), f.call())
-			if !ok {
-				return
-			}
-			// The staged proxy binary and its config file are the fixture's own paths, as doctor passes them.
-			configDir, err := f.call().Paths.ProxyConfigDir()
-			if err != nil {
-				t.Fatalf("fixture error: the proxy config directory: %v", err)
-			}
-			want := tt.wantLogLines(filepath.Join(f.stateDir, "bin", "claude-code-proxy"), filepath.Join(configDir, "config.json"))
-			docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: 0}.with(docLstTLog, want...))
-		})
-	}
+	assertDoctorStatusCWD(t, cwdWitness, f.project)
+	docLstTAssert(t, docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}, docLstTExpect{code: 0}.with(docLstTLog,
+		"proxy antigravity auth: authenticated",
+		"proxy vertex auth: authenticated",
+		"live shim model ids: PASS (match the installed policy)",
+		"antigravity/gemini-4-carbon | claude-antigravity/gemini-4-carbon[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-12-03",
+		"antigravity/gemini-4-neon | claude-antigravity/gemini-4-neon[1m] | 512000 | 512000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 472000 (derived) | 2026-12-03",
+		"gemini-4-carbon-fast | claude-gemini-4-carbon-fast[1m] | 1048576 | 1000000 | 1000000 | unverified (native engine headroom) | synthetic-413 | 1008576 (derived) | 2026-11-12"))
 }
 
 func TestDoctorPreMigrationLegacyShim(t *testing.T) {

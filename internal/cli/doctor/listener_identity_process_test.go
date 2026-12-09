@@ -2905,7 +2905,7 @@ func TestDoctorRowOracleControls(t *testing.T) {
 				"binary: MISSING",
 				"Setup is already complete.",
 				"grok auth: Grok CLI auth is missing. Run `grok` and log in again.",
-				"proxy google-ai auth: MISSING (claude-code-proxy has no Google AI Ultra plan sign-in. Run `\"/fixture/bin/claude-code-proxy\" google-ai auth login`.)",
+				"proxy google-ai auth: MISSING (claude-code-proxy has no Google-ai sign-in. Run `\"/fixture/bin/claude-code-proxy\" google-ai auth login`.)",
 				"proxy vertex auth: run gcloud auth application-default login",
 				"discovery cache: /fixture/discovery.json; not cached; OAuth login",
 				"lifecycle evidence: ensure-hook-wait-cut-short",

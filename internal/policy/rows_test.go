@@ -95,18 +95,22 @@ func expectedRows() []policy.Model {
 	vertex(1310720, 1000000, "vertex/meta/", "llama-4-scout-17b-16e-instruct-maas")
 	source = "models.dev google-vertex 2026-11-25"
 	gemini("gemini-4-hydrogen gemini-4-neon")
+	source = "Google Cloud model page for gemini-3.8-flash-cyber 2026-12-09"
+	gemini("gemini-3.8-flash-cyber")
 	source = "claude-code-proxy dev c31326c 2026-11-12 docs/providers/vertex.md, quoting Google's input limit"
 	vertex(922000, 922000, "vertex/openai/", "gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna")
 	vertex(1048576, 1000000, "vertex/meta/", "muse-spark-1.3 muse-wonder-1.0 muse-ember-1.0")
-	googleAI := func(window, advertised int64, ids string) {
+	proxy := func(backend string, window int64, ids string) {
 		for id := range strings.FieldsSeq(ids) {
-			add("google-ai", "proxy", id, window, advertised, fmt.Sprintf("%s (context %d); not a live probe", source, window))
+			add(backend, "proxy", backend+"/"+id, window, min(window, 1000000), fmt.Sprintf("%s (context %d); not a live probe", source, window))
 		}
 	}
-	source = "Google's model list as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it"
-	googleAI(1048576, 1000000, "google-ai/gemini-4-hydrogen google-ai/gemini-4-carbon google-ai/gemini-pro-orchestrator-carbon")
-	source = `Google's Antigravity documentation ("up to 512K" for Gemini 4 Neon, read as 512000) as claude-code-proxy dev fff079f 2026-11-29 docs/providers/google-ai.md quotes it, below the 1048576 of Google's model list`
-	googleAI(512000, 512000, "google-ai/gemini-4-neon google-ai/gemini-pro-orchestrator-neon")
+	source = "Google's model list as claude-code-proxy dev 33d6cad 2026-12-03 docs/providers/antigravity.md quotes it"
+	proxy("antigravity", 1048576, "gemini-4-hydrogen gemini-4-carbon gemini-pro-orchestrator-carbon")
+	source = `Google's Antigravity documentation ("up to 512K" for Gemini 4 Neon, read as 512000) as claude-code-proxy dev 33d6cad 2026-12-03 docs/providers/antigravity.md quotes it, below the 1048576 of Google's model list`
+	proxy("antigravity", 512000, "gemini-4-neon gemini-pro-orchestrator-neon")
+	source = "models.dev google 2026-12-03"
+	proxy("gemini", 1048576, "gemini-4-carbon gemini-4-hydrogen gemini-4-neon")
 	return append(rows, policy.Model{Backend: "anthropic", BackendID: "anthropic", Measurement: "upstream-managed native Anthropic passthrough", PickerAlias: "claude-anthropic", Sentry: "none"})
 }
 

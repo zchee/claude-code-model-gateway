@@ -46,7 +46,8 @@ var envProxyVariables = []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "htt
 // TestGatewayFixtureHelper dispatches the child processes this package launches through gatewaytest.
 func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
-		cacheEnvProxyHelper: func(_ testing.TB, args []string) { runCacheEnvProxyChild(t, args) },
+		cacheEnvProxyHelper:           func(_ testing.TB, args []string) { runCacheEnvProxyChild(t, args) },
+		modelcacheDiscoveryFIFOHelper: modelcacheDiscoveryFIFOChild,
 	})
 }
 

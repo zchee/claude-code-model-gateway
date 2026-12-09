@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -63,19 +62,18 @@ func TestMissingVersionWritesString(t *testing.T) {
 func TestPrepare(t *testing.T) {
 	const unmeasured = "grok-composer-unmeasured"
 	tests := map[string]struct {
-		ids       []string
-		windows   policy.Windows
-		want      []catalog.Model
-		wantErr   string
-		labelBase string
+		ids     []string
+		windows policy.Windows
+		want    []catalog.Model
+		wantErr string
 	}{
 		"error: unmeasured listing and saved direct maximum": {
 			ids: []string{"claude-" + unmeasured}, windows: policy.Windows{"grok": {CompactAt: 120000}},
 			wantErr: "cannot format a direct compaction maximum without a synthetic sentry",
 		},
-		"error: invalid label before an earlier model's window note": {
+		"error: empty suffix words do not mask an earlier model's window note": {
 			ids: []string{"claude-" + unmeasured, "claude-gpt-1--fast"}, windows: policy.Windows{"grok": {CompactAt: 120000}},
-			wantErr: `cannot label Codex model "gpt-1--fast": empty suffix word`, labelBase: "gpt-1--fast",
+			wantErr: "cannot format a direct compaction maximum without a synthetic sentry",
 		},
 		"success: unmeasured listing without a direct maximum": {
 			ids:  []string{"claude-" + unmeasured},
@@ -102,12 +100,6 @@ func TestPrepare(t *testing.T) {
 			if tc.wantErr != "" {
 				if prepared != nil || err == nil || err.Error() != tc.wantErr {
 					t.Fatalf("Prepare returned buildable=%t, error=%v; want no prepared inputs and %q", prepared != nil, err, tc.wantErr)
-				}
-				if tc.labelBase != "" {
-					labelErr, ok := errors.AsType[*catalog.LabelError](err)
-					if !ok || labelErr.Base != tc.labelBase {
-						t.Fatalf("error = %T %v; want LabelError for %q", err, err, tc.labelBase)
-					}
 				}
 				return
 			}
@@ -191,20 +183,37 @@ func TestSlugCasingAndCollisionOrder(t *testing.T) {
 	}
 }
 
-func TestBuildInvalidLabel(t *testing.T) {
-	const invalid = "claude-codex-gpt-1--fast"
-	tests := map[string]struct{ ids []string }{
-		"error: invalid legacy label without a policy": {[]string{invalid}},
-		"error: discard earlier valid rows too":        {[]string{"claude-grok-4.5", invalid}},
+func TestCodexCatalogLabels(t *testing.T) {
+	type identity struct{ Slug, ID, Label, Provider string }
+	tests := map[string]struct{ want []identity }{
+		"success: versionless and versioned names have stable slugs": {[]identity{
+			{"codex-gpt-daybreak-blue-latest", "claude-gpt-daybreak-blue-latest[1m]", "GPT Daybreak Blue Latest", "codex"},
+			{"codex-gpt-daybreak-blue-l-750cd5", "claude-gpt-daybreak-blue-latest-fast[1m]", "GPT Daybreak Blue Latest Fast", "codex"},
+			{"codex-gpt-5-3-codex-spark-fast", "claude-gpt-5.3-codex-spark-fast[1m]", "GPT-5.3 Codex Spark Fast", "codex"},
+			{"codex-gpt-6-2-astra-ultrafast", "claude-gpt-6.2-astra-ultrafast[1m]", "GPT-6.2 Astra Ultrafast", "codex"},
+		}},
+		"success: empty dash words are omitted": {[]identity{
+			{"codex-gpt-5-3-codex-spark", "claude-gpt-5.3-codex--spark-[1m]", "GPT-5.3 Codex Spark", "codex"},
+			{"codex-gpt-daybreak-blue", "claude-gpt-daybreak--blue-[1m]", "GPT Daybreak Blue", "codex"},
+			{"codex-gpt", "claude-gpt-[1m]", "GPT", "codex"},
+		}},
 	}
-	for name, tc := range tests {
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := catalog.Build(t.Context(), tc.ids, catalog.Inputs{})
-			if diff := gocmp.Diff(catalog.Catalog{}, got); diff != "" {
-				t.Errorf("catalog (-want +got):\n%s", diff)
+			ids := make([]string, 0, len(tt.want))
+			for _, row := range tt.want {
+				ids = append(ids, row.ID)
 			}
-			if data, err := jsonx.EncodeState(got); err == nil {
-				t.Errorf("invalid catalog serialized: %s", data)
+			prepared, err := catalog.Prepare(ids, catalog.Inputs{SharedChecks: &catalog.Checks{}}, policy.ResolverInputs{}, nil)
+			if err != nil {
+				t.Fatalf("catalog rejected %q: %v", ids, err)
+			}
+			var got []identity
+			for _, row := range prepared.Build(t.Context()).Models {
+				got = append(got, identity{row.Slug, row.ID, row.Label, row.Provider})
+			}
+			if diff := gocmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("model identities (-want +got):\n%s", diff)
 			}
 		})
 	}
