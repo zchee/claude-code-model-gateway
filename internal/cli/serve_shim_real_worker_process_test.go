@@ -184,8 +184,9 @@ func TestGatewayFixtureHelper(t *testing.T) {
 	gatewaytest.DispatchHelper(t, map[string]gatewaytest.HelperFunc{
 		cliWTRowHelper: cliWTRowProcess,
 
-		cliPLInheritorHelper: cliPLInheritorChild,
-		cliPLCommandHelper:   cliPLCommandChild,
+		cliPLInheritorHelper:       cliPLInheritorChild,
+		cliPLCommandHelper:         cliPLCommandChild,
+		"linked-config-initialize": configLinkInitializeChild,
 	})
 }
 
