@@ -561,6 +561,7 @@ func TestConfigLinkKeepStopped(t *testing.T) {
 			}
 			code, out, stderr := f.run(t.Context(), "migrate", "--keep-stopped", "--sessions-closed")
 			configLinkSuccess(t, code, out, stderr)
+			configLinkNoServeInvocations(t, f, "commit")
 			if out != "migration committed: keep-stopped\n" {
 				t.Errorf("keep-stopped stdout=%q", out)
 			}
@@ -584,6 +585,7 @@ func TestConfigLinkKeepStopped(t *testing.T) {
 			}
 			code, out, stderr = f.run(t.Context(), "migrate", "--keep-stopped", "--sessions-closed")
 			configLinkSuccess(t, code, out, stderr)
+			configLinkNoServeInvocations(t, f, "replay")
 			if out != "migration committed: keep-stopped\n" {
 				t.Errorf("keep-stopped replay stdout=%q", out)
 			}
@@ -593,6 +595,20 @@ func TestConfigLinkKeepStopped(t *testing.T) {
 			configLinkUnchanged(t, f.gateway, beforeReplay)
 			configLinkAssertDown(t, f)
 		})
+	}
+}
+
+func configLinkNoServeInvocations(t *testing.T, f configLinkHome, operation string) {
+	t.Helper()
+	body, err := os.ReadFile(f.serveInvocations())
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("keep-stopped %s: read serving invocations: %v", operation, err)
+	}
+	if len(body) != 0 {
+		t.Fatalf("keep-stopped %s: unexpected serving invocations: %q", operation, body)
 	}
 }
 

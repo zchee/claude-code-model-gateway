@@ -58,7 +58,7 @@ import (
 //     supervisor under test, which reaps them; one whose supervisor died is reaped by the system. The package's
 //     TestMain runs its venue guard, which bounds itself nominally (hprTGuardBound), and then sends a process whose
 //     executable, resolved by the system and not taken from its argument list, is an installed copy to
-//     hprTStandInMain, which never returns to the tests. Its first statement arms its exit timer (hprTStandInLife); it
+//     hprTStandInMain, which never returns to the tests. Its first statement arms its exit timer for the row; it
 //     then runs the venue guard again, accepts only "serve --no-monitor" or "--version", derives its row from where it
 //     is installed and reads the row's set-up record there, and only then acquires the witness. A stand-in that is
 //     refused exits without binding or writing anything.
@@ -90,8 +90,10 @@ const (
 	// hprTGuardBound nominally bounds the venue guard that the package's TestMain runs before a stand-in's own code:
 	// three system queries, each bounded at 10 s plus a 1 s wait delay.
 	hprTGuardBound = 33 * time.Second
-	// hprTStandInLife bounds a stand-in from its first statement, whatever happens to its supervisor.
+	// hprTStandInLife is the default limit from the stand-in's first statement, whatever happens to its supervisor.
 	hprTStandInLife = 30 * time.Second
+	// hprTStandInReadyBound is the time a row gives a stand-in to answer and report its bind attempt.
+	hprTStandInReadyBound = 12 * time.Second
 	// hprTStandInExpired and hprTStandInRefused are a stand-in's exit statuses when its life ran out and when it refused
 	// to serve.
 	hprTStandInExpired = 7
@@ -99,7 +101,7 @@ const (
 	// hprTStandInVersion is what a stand-in prints for --version.
 	hprTStandInVersion = "claude-code-proxy 9.8.7"
 	// hprTContainLimit bounds teardown's first wait for end of input on the witness; the second waits up to
-	// hprTGuardBound + hprTStandInLife + hprTMargin more.
+	// a full stand-in lifetime plus the guard that runs before its timer and a margin.
 	hprTContainLimit = 10 * time.Second
 	hprTMargin       = 5 * time.Second
 	// hprTMaxAnswer bounds every answer body the test reads.
@@ -160,9 +162,19 @@ type hprTSetUp struct {
 	Upstream string `json:"upstream,omitzero"`
 }
 
+// hprTStandInLifetime selects the timer and cleanup bound for a row.
+func hprTStandInLifetime(stream bool) time.Duration {
+	if !stream {
+		return hprTStandInLife
+	}
+	// Allow the guard inside the timer, initial identity, worker readiness, and the stream request.
+	// The margin covers final polls, whose checks may finish after their wait deadlines.
+	return hprTGuardBound + hprTStandInReadyBound + recoveryStreamReadyBound + recoveryStreamRequestBound + 3*hprTRequestTimeout + hprTMargin
+}
+
 // hprTStandInMain is the stand-in proxy. It never returns.
 func hprTStandInMain() {
-	time.AfterFunc(hprTStandInLife, func() { os.Exit(hprTStandInExpired) })
+	time.AfterFunc(hprTStandInLifetime(os.Getenv(realRecoveryWorkerKey) == "1"), func() { os.Exit(hprTStandInExpired) })
 	venue.Require()
 	serve := slices.Equal(os.Args[1:], []string{"serve", "--no-monitor"})
 	auth := slices.Equal(os.Args[1:], []string{"codex", "auth", "status"})
@@ -375,8 +387,9 @@ type hprTRestartRow struct {
 	read                         int
 	reports                      []hprTReport
 	// evidenceErr is the first report that could not be validated; it is reported after containment.
-	evidenceErr error
-	done        bool
+	evidenceErr   error
+	done          bool
+	streamStandIn bool
 }
 
 // hprTNewRestartRow returns a row whose teardown the caller defers at once, before setup.
@@ -627,8 +640,8 @@ func (r *hprTRestartRow) find(kind, nonce string) (hprTReport, bool) {
 // teardown lets the launcher reap the supervisor, closes the witness's admission and drains the witness to end of
 // input, and only then reports an evidence error. It runs once, from the test function, before the test's context
 // is cancelled; on a failed start it returns as soon as the launcher has reaped what it started. After admission is
-// closed, everything it waits for ends by one deadline: hprTContainLimit plus hprTGuardBound + hprTStandInLife +
-// hprTMargin, 78 s.
+// closed, everything it waits for ends by one deadline: the initial containment wait plus the guard before the
+// stand-in's timer, the timer's bound, and a margin.
 func (r *hprTRestartRow) teardown(t *testing.T) {
 	t.Helper()
 	if r.done {
@@ -639,7 +652,7 @@ func (r *hprTRestartRow) teardown(t *testing.T) {
 	if r.readFD < 0 {
 		return
 	}
-	longest := hprTGuardBound + hprTStandInLife + hprTMargin
+	longest := hprTGuardBound + hprTStandInLifetime(r.streamStandIn) + hprTMargin
 	var st unix.Stat_t
 	if err := unix.Fstatat(r.dirFD, "fifo", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || hprTIDOf(&st) != r.fifoID {
 		t.Errorf("the witness's name is no longer the pinned FIFO (%v); keeping the fixtures for a stand-in's whole life", err)
@@ -750,7 +763,7 @@ func (r *hprTRestartRow) identify(ctx context.Context) (*hprTStandInConn, bool) 
 func (r *hprTRestartRow) awaitStandIn(t *testing.T, s *hprTSupervisor, excluded ...string) hprTIdentity {
 	t.Helper()
 	var id hprTIdentity
-	hprTWaitUntil(t, s, 12*time.Second, "a new stand-in of this row answered on the configured port", func() bool {
+	hprTWaitUntil(t, s, hprTStandInReadyBound, "a new stand-in of this row answered on the configured port", func() bool {
 		r.poll(t)
 		c, ok := r.identify(t.Context())
 		if !ok {

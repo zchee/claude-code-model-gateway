@@ -217,7 +217,7 @@ func newConfigLinkHome(t *testing.T, linked bool) configLinkHome {
 	})
 	configLinkMkdir(t, f.env["TMPDIR"], f.env["PATH"])
 	configLinkWrite(t, f.env["CODEX_GATEWAY_HOSTS_FILE"], "127.0.0.1 localhost\n", 0o600)
-	configLinkWrite(t, f.source, "#!/bin/sh\ncase \"$CONFIG_LINK_FIXTURE_VERSION\" in\n1.2.3) printf '%s\\n' '1.2.3';;\n*) printf '%s\\n' "+configLinkQuote(version.String())+";;\nesac\n", 0o700)
+	configLinkWrite(t, f.source, "#!/bin/sh\ncase \"$1\" in\nserve-shim|serve-worker)\n  printf '%s\\n' \"$1\" >> "+configLinkQuote(f.serveInvocations())+"\n  exit $?;;\nesac\ncase \"$CONFIG_LINK_FIXTURE_VERSION\" in\n1.2.3) printf '%s\\n' '1.2.3';;\n*) printf '%s\\n' "+configLinkQuote(version.String())+";;\nesac\n", 0o700)
 	if f.env["MODEL_GATEWAY_TEST_SANDBOX"] != base || f.env["CODEX_GATEWAY_USAGE_ENDPOINT"] != "0" || public == worker || worker == proxy || proxy == public {
 		t.Fatal("indeterminate: sandbox, usage, or port isolation was not retained")
 	}
@@ -304,6 +304,10 @@ func configLinkBytes(t testing.TB, path, want string, mode fs.FileMode) {
 
 func (f configLinkHome) logicalGateway() string { return filepath.Join(f.config, "model-gateway") }
 func (f configLinkHome) userSettings() string   { return filepath.Join(f.physical, "settings.json") }
+
+func (f configLinkHome) serveInvocations() string {
+	return filepath.Join(f.base, "serve-invocations")
+}
 
 func (f configLinkHome) localSettings() string {
 	return filepath.Join(f.project, ".claude", "settings.local.json")

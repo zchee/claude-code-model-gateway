@@ -46,6 +46,9 @@ const (
 	recoveryOutage         = "proxy /healthz unavailable; restart attempt 1"
 	recoveryPending        = "proxy restart started; /healthz does not answer yet"
 	recoveryHealthy        = "proxy recovered and /healthz answers"
+
+	recoveryStreamReadyBound   = 20 * time.Second
+	recoveryStreamRequestBound = 12 * time.Second
 )
 
 func runRealRecoveryWorker() error {
@@ -223,6 +226,7 @@ func startRecoveryWire(t *testing.T, proxyPort int, realWorker bool, prepare fun
 	base := upstreamEnv.StartUpstream(t, http.HandlerFunc(f.serve))
 	t.Cleanup(f.finish)
 	r := hprTNewRestartRow()
+	r.streamStandIn = realWorker
 	returned := false
 	defer func() {
 		if !returned {
@@ -232,7 +236,7 @@ func startRecoveryWire(t *testing.T, proxyPort int, realWorker bool, prepare fun
 	r.setupAt(t, proxyPort, base)
 	f.identityRow = r
 	extra := map[string]string{"CODEX_GATEWAY_PORT": strconv.Itoa(ports[1]), "CODEX_GATEWAY_WORKER_PORT": strconv.Itoa(ports[2])}
-	if realWorker {
+	if r.streamStandIn {
 		// Recovery, readiness, and catalog refresh all use the same User-Agent. Route only the worker via a
 		// separate local listener that marks its traffic, while still forwarding the original stream to the stand-in.
 		target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", proxyPort)}
@@ -438,7 +442,7 @@ func observeRecoveryStream(t *testing.T, r *hprTRestartRow, s *hprTSupervisor, f
 	t.Helper()
 	// A startup check made before the stand-in listened may be cached for 15 seconds. Give the worker a
 	// full cache lifetime, the bounded listing probe, and enough time to publish its replacement answer.
-	hprTWaitUntil(t, s, 20*time.Second, "real worker published the proxy catalog and ready Codex checks", func() bool {
+	hprTWaitUntil(t, s, recoveryStreamReadyBound, "real worker published the proxy catalog and ready Codex checks", func() bool {
 		status, raw, err := hprTGetPublic(t.Context(), s.port, "/healthz")
 		return err == nil && status == http.StatusOK && strings.Contains(string(raw), `"catalog":"proxy"`) && strings.Contains(string(raw), `"state":"ready"`)
 	})
@@ -446,7 +450,7 @@ func observeRecoveryStream(t *testing.T, r *hprTRestartRow, s *hprTSupervisor, f
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), recoveryStreamRequestBound)
 	defer cancel()
 	body := `{"model":"claude-gpt-6.1-sol[1m]","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/messages", s.port), strings.NewReader(body))
