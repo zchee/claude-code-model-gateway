@@ -156,6 +156,11 @@ func TestHomeLockReleasedDespiteInheritedDescriptor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := cpeTNewHome(t)
 			sandbox := hlrTSandbox(t, h)
+			if tt.exit == hlrTWithdrawnUnderLock {
+				// Only the legacy launcher, not the configuration directories, should appear under lock.
+				sinsTMkdir(t, filepath.Dir(h.gatewayHome), 0o700)
+				sinsTMkdir(t, h.gatewayHome, 0o700)
+			}
 			cpeTAge(t, h.root)
 			want := cpeTTree(t, h.root)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -172,7 +177,9 @@ func TestHomeLockReleasedDespiteInheritedDescriptor(t *testing.T) {
 			case hlrTWithdrawnUnderLock:
 				resolver = hlrTGatedResolver(h, func() {
 					child = hlrTInherit(t, sandbox, h.home)
-					h.place(t, h.launcher, cpeTNodeCommand)
+					if err := os.WriteFile(h.launcher, h.imageBytes(t, cpeTNodeCommand), 0o600); err != nil {
+						t.Fatalf("fixture: write the legacy launcher under the home lock: %v", err)
+					}
 					want = cpeTTree(t, h.root)
 				})
 			case hlrTCheckErrorUnderLock:

@@ -99,6 +99,12 @@ func TestHomeLockReleaseFailureText(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			h := cpeTNewHome(t)
+			if tt.exit == hlrmTCheckErrorUnderLock {
+				// Keep the configuration mapping fixed; only the malformed history may appear under lock.
+				for _, dir := range []string{filepath.Dir(h.gatewayHome), h.gatewayHome, filepath.Join(h.gatewayHome, "migration")} {
+					sinsTMkdir(t, dir, 0o700)
+				}
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
@@ -248,8 +254,7 @@ func hlrmTSwapLock(t *testing.T, home string) error {
 	return nil
 }
 
-// hlrmTPlaceBogusEntry creates hlrmTBogusEntry in the migration root of gatewayHome, creating the missing directories
-// private to this user.
+// hlrmTPlaceBogusEntry creates only hlrmTBogusEntry in the existing migration root of gatewayHome.
 func hlrmTPlaceBogusEntry(gatewayHome string) error {
-	return os.MkdirAll(filepath.Join(gatewayHome, "migration", hlrmTBogusEntry), 0o700)
+	return os.Mkdir(filepath.Join(gatewayHome, "migration", hlrmTBogusEntry), 0o700)
 }

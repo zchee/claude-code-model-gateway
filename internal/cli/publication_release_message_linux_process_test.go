@@ -186,6 +186,13 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 			if tt.command == "env" {
 				f.blockPinState(t)
 			}
+			migrationRoot := filepath.Join(f.gatewayHome, "migration")
+			if tt.exit == plmTCheckErrorUnderLock {
+				// Keep the configuration mapping fixed; only the malformed history may appear under lock.
+				if err := os.MkdirAll(migrationRoot, 0o700); err != nil {
+					t.Fatalf("fixture: create the empty migration root: %v", err)
+				}
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
@@ -202,7 +209,7 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 				case plmTCancelUnderLock:
 					cancel()
 				case plmTCheckErrorUnderLock:
-					fixtureErr = os.MkdirAll(filepath.Join(f.gatewayHome, "migration", plmTBogusEntry), 0o700)
+					fixtureErr = os.Mkdir(filepath.Join(migrationRoot, plmTBogusEntry), 0o700)
 				}
 			}}
 			versionReached := false

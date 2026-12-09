@@ -162,8 +162,38 @@ func TestConfigLinkLockedEligibility(t *testing.T) {
 	}
 }
 
+const configLinkPinProbeReceipt = "pin probe invoked\n"
+
+func configLinkEnvProbe(t *testing.T, f configLinkHome) string {
+	t.Helper()
+	probe := filepath.Join(f.env["PATH"], "claude-fixture")
+	receipt := filepath.Join(f.base, "pin-probe-receipt")
+	configLinkWrite(t, probe, "#!/bin/sh\nprintf %s "+configLinkQuote(configLinkPinProbeReceipt)+" > "+configLinkQuote(receipt)+" || exit 1\n"+
+		"[ \"$1\" = --version ] || exit 0\nprintf 'claude 2.1.0\\n'\n", 0o700)
+	f.env["CODEX_GATEWAY_CLAUDE_BIN"] = probe
+	configLinkAbsent(t, receipt)
+	return receipt
+}
+
+func TestConfigLinkEnvBoundaryDirectControl(t *testing.T) {
+	f := newConfigLinkHome(t, false)
+	configLinkMkdir(t, f.gateway)
+	configLinkWrite(t, f.userSettings(), "{\"theme\":\"dark\",\"env\":{\"PERSONAL\":\"retain\"}}\n", 0o600)
+	receipt := configLinkEnvProbe(t, f)
+	var out, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	code := gatewayenv.Run(ctx, f.call(&out, &stderr), map[string]bool{"--write-user": true})
+	configLinkSuccess(t, code, out.String(), stderr.String())
+	configLinkCheckWiring(t, f.userSettings(), f.publicURL(), filepath.Join(f.logicalGateway(), "bin", "model-gateway"))
+	if got, err := os.ReadFile(receipt); err != nil || string(got) != configLinkPinProbeReceipt {
+		t.Errorf("pin probe receipt %s = %q, %v; want %q", receipt, got, err, configLinkPinProbeReceipt)
+	}
+}
+
 func TestConfigLinkEnvBoundary(t *testing.T) {
 	f := newConfigLinkHome(t, true)
+	receipt := configLinkEnvProbe(t, f)
 	other := filepath.Join(f.base, "other")
 	const sentinel = "{\"theme\":\"light\"}\n"
 	configLinkWrite(t, filepath.Join(other, "settings.json"), sentinel, 0o600)
@@ -176,6 +206,7 @@ func TestConfigLinkEnvBoundary(t *testing.T) {
 	call.Environ = func() []string {
 		if !reached {
 			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+			configLinkAbsent(t, receipt)
 			reached = true
 			configLinkReplace(t, f, "../other")
 			boundary = configLinkSnapshot(t, f.base)
@@ -185,6 +216,7 @@ func TestConfigLinkEnvBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	code := gatewayenv.Run(ctx, call, map[string]bool{"--write-user": true})
+	configLinkAbsent(t, receipt)
 	if reached {
 		configLinkUnchanged(t, f.base, boundary)
 	}
