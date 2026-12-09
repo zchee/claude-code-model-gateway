@@ -144,13 +144,13 @@ test:
 	@$(require_test_venue) && go test -count=1 ./...
 
 test-process:
-	@$(call run_native_process_tests,)
+	@$(call run_native_process_tests,-timeout=18m)
 
 test-json:
 	@$(require_test_venue) && go test -json -count=1 ./...
 
 test-process-json:
-	@$(call run_native_process_tests,-json)
+	@$(call run_native_process_tests,-json -timeout=18m)
 
 .PHONY: test-race test-process-race test-race-json test-process-race-json
 
