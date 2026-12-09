@@ -443,6 +443,92 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 	}
 }
 
+func TestShadowInspectorAssets(t *testing.T) {
+	tests := map[string]struct{ path, heading string }{
+		"success: README describes inspection without shadow serving":        {"README.md", "Shadow Mode"},
+		"success: shipped skill describes inspection without shadow serving": {hookaTSkillPath, "Removed or not supported"},
+	}
+	const inspectorAction = `(?:\s+|\s*[:—–]\s*)(?:(?:only|to)\s+)?`
+	checks := []struct {
+		label   string
+		pattern *regexp.Regexp
+	}{
+		{"shadow serving unavailable in this version", regexp.MustCompile(`\b(?:shadow (?:mode )?serving|serving in shadow mode)\b.{0,80}\b(?:not available|unavailable|not supported|unsupported|disabled|not enabled)\b.{0,80}\b(?:this|current) (?:version|release)\b|\b(?:this|the current) (?:version|release)\b.{0,80}\b(?:does not (?:support|allow|enable)|has no)\b.{0,80}\b(?:shadow (?:mode )?serving|serving in shadow mode)\b`)},
+		{"preflight validates or lists prospective resources", regexp.MustCompile(`\bshadow preflight\b` + inspectorAction + `\b(?:validat\w*|check\w*|list\w*|print\w*|inspect\w*|show\w*)\b.{0,100}\b(?:inventor\w*|resource\w*|isolat\w*|bind\w*|path\w*)\b|\b(?:validat\w*|check\w*|list\w*|print\w*|inspect\w*|show\w*)\b.{0,100}\b(?:inventor\w*|resource\w*|isolat\w*|bind\w*|path\w*)\b.{0,80}\b(?:use|run|with|via) (?:model-gateway )?shadow preflight\b`)},
+		{"report evaluates recorded evidence", regexp.MustCompile(`\bshadow report\b` + inspectorAction + `\b(?:evaluat\w*|read\w*|inspect\w*|summari[sz]\w*|report\w*|check\w*|show\w*|print\w*|pass/fail)\b.{0,100}\b(?:evidence|record\w*|logs?|soak)\b|\b(?:evaluat\w*|read\w*|inspect\w*|summari[sz]\w*|report\w*|check\w*|show\w*|print\w*)\b.{0,100}\b(?:evidence|record\w*|logs?|soak)\b.{0,80}\b(?:use|run|with|via) (?:model-gateway )?shadow report\b`)},
+	}
+	const (
+		verb        = `(?:serve-shim|serve-worker|stop|status|doctor)`
+		command     = verb + `(?: --json)?`
+		commandList = command + `(?:(?:,\s*(?:and |or )?| (?:and|or) )` + command + `)*`
+		invoke      = `(?:run|use|execute|invoke)\s+(?:\S*model-gateway["']?\s+)?` + verb + `\b`
+		shadowScope = `(?:in|under|with) shadow mode(?: enabled)?`
+	)
+	// Split prose clauses after folding wrapped lines, without splitting paths such as soak.jsonl.
+	clauseBreak := regexp.MustCompile(`[.!?;]\s+|\s+(?:but|whereas|however)\s+`)
+	blockBreak := regexp.MustCompile(`\n[ \t]*(?:\n|[-*][ \t]+)`)
+	separator := regexp.MustCompile(`,\s*(?:and |or )?| (?:and|or) `)
+	negatedDenial := regexp.MustCompile(`\b(?:does not|do not|never)\s+(?:refuse|reject|disallow)\s+` + commandList + `\b`)
+	denials := []*regexp.Regexp{
+		regexp.MustCompile(`\b(?:refus(?:e[sd]?|ing)|reject(?:s|ed|ing)?|disallow(?:s|ed|ing)?|(?:does|do) not (?:allow|support|accept)|not available(?: for)?)(?:\s+|\s*:\s*)(?:(?:the|following|commands?)\s+)*:?\s*(` + commandList + `)\b`),
+		regexp.MustCompile(`\b(` + commandList + `)\b\s+(?:(?:commands?|in shadow mode)\s+)?(?:is|are|will be)\s+(?:always\s+)?(?:refused|rejected|disallowed|unavailable|disabled|not (?:allowed|supported|available|accepted))\b`),
+	}
+	shadowAdvice := regexp.MustCompile(`\b` + shadowScope + `\s*,?\s*(?:you (?:can|should) )?` + invoke + `|(?:^|[;,]\s*)(?:you (?:can|should) )?` + invoke + `[^.;]*\b` + shadowScope + `\b`)
+	shellAdvice := regexp.MustCompile(`(?m)^\s*(?:export )?model_gateway_shadow=1[ \t;\n]+(?:\S*model-gateway["']?\s+)?` + verb + `\b`)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			raw := hookaTAsset(t, hookaTRoot, tt.path)
+			_, section, found := strings.Cut(raw, "\n## "+tt.heading+"\n")
+			if !found {
+				t.Fatalf("%s: no %q section", tt.path, tt.heading)
+			}
+			section, _, _ = strings.Cut(section, "\n## ")
+			plain := strings.NewReplacer("`", "", "**", "").Replace(strings.ToLower(section))
+			var clauses []string
+			refused := make(map[string]bool)
+			for _, block := range blockBreak.Split(plain, -1) {
+				prose := strings.Join(strings.Fields(block), " ")
+				parts := clauseBreak.Split(prose, -1)
+				clauses = append(clauses, parts...)
+				for _, clause := range parts {
+					if negatedDenial.MatchString(clause) {
+						t.Errorf("%s %q: contradicts shadow refusal: %q", tt.path, tt.heading, clause)
+						continue
+					}
+					if tt.heading != "Shadow Mode" && !strings.Contains(prose, "shadow") {
+						continue // Ordinary command notes in the skill do not describe shadow mode.
+					}
+					for _, denial := range denials {
+						for _, match := range denial.FindAllStringSubmatch(clause, -1) {
+							for _, name := range separator.Split(match[1], -1) {
+								refused[name] = true
+							}
+						}
+					}
+				}
+			}
+			for _, check := range checks {
+				if !slices.ContainsFunc(clauses, check.pattern.MatchString) {
+					t.Errorf("%s %q: missing %s", tt.path, tt.heading, check.label)
+				}
+			}
+			for _, verb := range []string{"serve-shim", "serve-worker", "stop", "status", "doctor"} {
+				if !refused[verb] {
+					t.Errorf("%s %q: no explicit shadow refusal for %q", tt.path, tt.heading, verb)
+				}
+			}
+			for _, clause := range clauses {
+				if command := shadowAdvice.FindString(strings.TrimSpace(clause)); command != "" {
+					t.Errorf("%s %q: recommends a refused command in shadow mode: %q", tt.path, tt.heading, command)
+				}
+			}
+			if command := shellAdvice.FindString(plain); command != "" {
+				t.Errorf("%s %q: invokes a refused command in shadow mode: %q", tt.path, tt.heading, strings.TrimSpace(command))
+			}
+		})
+	}
+}
+
 // hookaTSkillPath is the plugin's skill file, relative to the repository root.
 const hookaTSkillPath = "plugin/skills/model-gateway/SKILL.md"
 

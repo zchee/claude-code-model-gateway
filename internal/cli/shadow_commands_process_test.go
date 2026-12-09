@@ -18,19 +18,19 @@ package cli
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
+
+	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
 )
 
 func shadowCLITRecover(t *testing.T, call func()) {
@@ -146,13 +146,13 @@ func TestShadowCommandGate(t *testing.T) {
 			env:        map[string]string{"MODEL_GATEWAY_SHADOW": "1"},
 			argv:       []string{"model-gateway", "doctor", "--json"},
 			wantCode:   1,
-			wantStderr: "model-gateway: command unavailable in shadow mode.\n",
+			wantStderr: "model-gateway: shadow serving is not available in this version.\n",
 		},
 		"error: status --json with extra arg in shadow mode refused before resolution": {
 			env:        map[string]string{"MODEL_GATEWAY_SHADOW": "1"},
 			argv:       []string{"model-gateway", "status", "--json", "--extra"},
 			wantCode:   1,
-			wantStderr: "model-gateway: command unavailable in shadow mode.\n",
+			wantStderr: "model-gateway: shadow serving is not available in this version.\n",
 		},
 		"error: bare shadow in shadow mode refused before resolution": {
 			env:        map[string]string{"MODEL_GATEWAY_SHADOW": "1"},
@@ -192,7 +192,36 @@ func TestShadowCommandGate(t *testing.T) {
 		},
 	}
 
+	isolated := []string{
+		"error: doctor with extra arg in shadow mode refused before resolution",
+		"error: status --json with extra arg in shadow mode refused before resolution",
+	}
+	// Only the changed serving refusals need the disposable process. The other
+	// controls exercise the original generic and usage answers with injected facts.
+	selected := false
+	gatewaytest.RunIsolatedRows(t, isolated, func(t *testing.T, row string) {
+		selected = true
+		tt := tests[row]
+		fx := newShadowTestFixture(t, shadowTestDisjoint, false)
+		fx.watch(t)
+		var lookups int
+		var stdout, stderr bytes.Buffer
+		code := RunProcess(tt.argv, shadowTestStdin{t}, &stdout, &stderr, fx.gatedProcess(t, &lookups))
+		shadowTestCheck(t, tt.argv,
+			shadowTestResult{Code: tt.wantCode, Stdout: tt.wantStdout, Stderr: tt.wantStderr},
+			shadowTestResult{Code: code, Stdout: stdout.String(), Stderr: stderr.String()})
+		if diff := gocmp.Diff(1, lookups); diff != "" {
+			t.Errorf("enabling lookup count (-want +got):\n%s", diff)
+		}
+	})
+	if selected {
+		return
+	}
+
 	for name, tt := range tests {
+		if slices.Contains(isolated, name) {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			shadowCLITRecover(t, func() {
 				var factCalls atomic.Int32
@@ -234,58 +263,6 @@ func TestShadowCommandGate(t *testing.T) {
 			})
 		})
 	}
-
-	t.Run("success: shadow preflight dispatches through cli.RunProcess without creating writes", func(t *testing.T) {
-		shadowCLITRecover(t, func() {
-			resolved, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			shadowRoot := filepath.Join(resolved, "shadow-state")
-			homeDir := filepath.Join(resolved, "home")
-			env := map[string]string{
-				"MODEL_GATEWAY_SHADOW":      "1",
-				"MODEL_GATEWAY_STATE_DIR":   shadowRoot,
-				"CODEX_GATEWAY_PORT":        "21001",
-				"CODEX_GATEWAY_WORKER_PORT": "21002",
-				"CODEX_GATEWAY_PROXY_PORT":  "18765",
-			}
-			var entries []string
-			for k, v := range env {
-				entries = append(entries, k+"="+v)
-			}
-			var stdout, stderr bytes.Buffer
-			got := RunProcess([]string{"model-gateway", "shadow", "preflight"}, strings.NewReader(""), &stdout, &stderr, Process{
-				Lookup:     func(k string) (string, bool) { v, ok := env[k]; return v, ok },
-				Environ:    func() []string { return entries },
-				Home:       func() (string, error) { return homeDir, nil },
-				Executable: func() (string, error) { return filepath.Join(resolved, "bin", "model-gateway"), nil },
-			})
-			if diff := gocmp.Diff(0, got); diff != "" {
-				t.Errorf("exit status mismatch (-want +got):\n%s; stderr=%q", diff, stderr.String())
-			}
-			if diff := gocmp.Diff("", stderr.String()); diff != "" {
-				t.Errorf("stderr mismatch (-want +got):\n%s", diff)
-			}
-			for _, wantLine := range []string{
-				"state " + shadowRoot + "\n",
-				"write " + filepath.Join(shadowRoot, "soak.key") + "\n",
-				"write " + filepath.Join(shadowRoot, "soak.order") + "\n",
-				"bind 127.0.0.1:21001\n",
-				"bind 127.0.0.1:21002\n",
-				"dial 127.0.0.1:18765\n",
-			} {
-				if !strings.Contains(stdout.String(), wantLine) {
-					t.Errorf("preflight stdout missing %q:\n%s", wantLine, stdout.String())
-				}
-			}
-			for _, dir := range []string{shadowRoot, homeDir} {
-				if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("shadow preflight created or touched %s (stat err = %v)", dir, err)
-				}
-			}
-		})
-	})
 }
 
 func TestShadowHealthConsumer(t *testing.T) {

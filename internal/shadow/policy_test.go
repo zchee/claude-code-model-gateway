@@ -54,16 +54,15 @@ func TestAllowed(t *testing.T) {
 			argv []string
 			want bool
 		}{
-			// The eight admitted vectors. A gate that refuses any of them, for example one that
-			// treats the first token as the executable name, fails here.
-			"success: serve-shim":       {argv: []string{"serve-shim"}, want: true},
-			"success: serve-worker":     {argv: []string{"serve-worker"}, want: true},
-			"success: status":           {argv: []string{"status"}, want: true},
-			"success: status --json":    {argv: []string{"status", "--json"}, want: true},
-			"success: doctor":           {argv: []string{"doctor"}, want: true},
-			"success: stop":             {argv: []string{"stop"}, want: true},
+			// The two admitted vectors; serving and its management commands are not inspectors.
 			"success: shadow preflight": {argv: []string{"shadow", "preflight"}, want: true},
 			"success: shadow report":    {argv: []string{"shadow", "report"}, want: true},
+			"error: serve-shim":         {argv: []string{"serve-shim"}, want: false},
+			"error: serve-worker":       {argv: []string{"serve-worker"}, want: false},
+			"error: status":             {argv: []string{"status"}, want: false},
+			"error: status --json":      {argv: []string{"status", "--json"}, want: false},
+			"error: doctor":             {argv: []string{"doctor"}, want: false},
+			"error: stop":               {argv: []string{"stop"}, want: false},
 
 			// No command at all. A gate that admits an empty vector would let the root print its
 			// usage, which resolves paths, in shadow mode.
@@ -103,7 +102,7 @@ func TestAllowed(t *testing.T) {
 			"error: completions command":     {argv: []string{"completions", "zsh"}, want: false},
 			"error: hidden completion":       {argv: []string{"__complete", "status"}, want: false},
 			"error: hidden completion plain": {argv: []string{"__completeNoDesc", "status"}, want: false},
-			"error: help for an allowed verb": {
+			"error: help for status": {
 				argv: []string{"help", "status"}, want: false,
 			},
 
