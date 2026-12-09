@@ -72,8 +72,8 @@ const (
 	// staleEmptyCatalog is a saved Anthropic catalog with no rows, an hour and more old, so a
 	// listing with credentials waits for the refresh that replaces it.
 	staleEmptyCatalog = `{"data":[],"updatedAt":0}`
-	// oldDiscoveryCache is a discovery cache an earlier run left.
-	oldDiscoveryCache = `{"baseUrl":"http://127.0.0.1:19999","fetchedAt":0,"models":[]}`
+	// oldDiscoveryCache belongs to a different gateway, so the unwired startup leaves it alone.
+	oldDiscoveryCache = `{"baseUrl":"https://foreign.invalid","fetchedAt":0,"models":[]}`
 )
 
 // TestCatalogCacheArrivesWhole decides, for both catalog caches, what a non-recursive watcher on the

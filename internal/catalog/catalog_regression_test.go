@@ -395,10 +395,10 @@ func TestProviderPropertyNames(t *testing.T) {
 func TestCodexLabelUnicode(t *testing.T) {
 	tests := map[string]struct{ suffix, want string }{
 		"success: initial outside BMP is unchanged": {"𐐨-fast", "GPT-1 𐐨 Fast"},
-		"success: LF prevents suffix capture":       {"before\n-after", "GPT-1 before\n after"},
-		"success: CR prevents suffix capture":       {"before\r-after", "GPT-1 before\r after"},
-		"success: LS prevents suffix capture":       {"before -after", "GPT-1 before  after"},
-		"success: PS prevents suffix capture":       {"before -after", "GPT-1 before  after"},
+		"success: LF prevents suffix capture":       {"before\n-after", "GPT 1 Before\n After"},
+		"success: CR prevents suffix capture":       {"before\r-after", "GPT 1 Before\r After"},
+		"success: LS prevents suffix capture":       {"before\u2028-after", "GPT 1 Before\u2028 After"},
+		"success: PS prevents suffix capture":       {"before\u2029-after", "GPT 1 Before\u2029 After"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
