@@ -619,11 +619,17 @@ func reportCatalogAndDiscoveryCache(
 		expectedBaseURL = legacyBaseURL
 	}
 
+	const otherGatewayURLState = "stored baseUrl differs from expected"
 	state := "live list unavailable"
 	if shimErr == nil {
-		if usable && modelcache.DiscoveryCacheMatches(doc, expectedBaseURL, shimRows, policyResolver) {
+		owner, _ := wireMember(doc, "baseUrl")
+		switch {
+		case usable && owner.Kind == '"' && !slices.Equal(owner.Text, utf16.Encode([]rune(expectedBaseURL))) &&
+			modelcache.DiscoveryCacheRowsMatch(doc, shimRows, policyResolver):
+			state = otherGatewayURLState
+		case usable && modelcache.DiscoveryCacheMatches(doc, expectedBaseURL, shimRows, policyResolver):
 			state = "matches live list"
-		} else {
+		default:
 			state = "stale"
 		}
 	}
@@ -639,6 +645,8 @@ func reportCatalogAndDiscoveryCache(
 	}
 	logf("discovery cache: %s; %s; %s", cachePath, summary, state)
 	switch {
+	case state == otherGatewayURLState:
+		logf("discovery cache: the picker rows match the live list, but the stored baseUrl differs from the expected gateway URL. A wired catalog --refresh rewrites this cache only if its computed picker rows differ.")
 	case state != "stale" || expectedBaseURL == legacyBaseURL:
 	case node:
 		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login%s", runbookRemedy)

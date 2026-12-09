@@ -42,9 +42,11 @@ func ReadDiscoveryCache(path string) (jsonx.WireValue, bool) {
 
 // DiscoveryCacheMatches reports whether the decoded cache belongs to baseURL and exactly matches the listing rows.
 func DiscoveryCacheMatches(cache jsonx.WireValue, baseURL string, rows jsontext.Value, resolver policy.Resolver) bool {
-	if !discoveryOwnedBy(cache, baseURL) {
-		return false
-	}
+	return discoveryOwnedBy(cache, baseURL) && DiscoveryCacheRowsMatch(cache, rows, resolver)
+}
+
+// DiscoveryCacheRowsMatch reports whether the decoded cache matches the listing rows, regardless of its base URL.
+func DiscoveryCacheRowsMatch(cache jsonx.WireValue, rows jsontext.Value, resolver policy.Resolver) bool {
 	models, err := discoveryModels(rows, resolver)
 	return err == nil && sameDiscoveryModels(cache, models)
 }
