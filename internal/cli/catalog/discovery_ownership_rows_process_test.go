@@ -27,13 +27,14 @@ import (
 
 func TestCatalogDiscoveryOwnership(t *testing.T) {
 	const (
-		foreign  = "http://other-gateway.example"
-		current  = `[{"id":"claude-grok-build","display_name":"Grok build live"}]`
-		previous = `[{"id":"claude-google-ai/gemini-4-neon[1m]","display_name":"Retired row"}]`
+		foreign    = "http://other-gateway.example"
+		current    = `[{"id":"claude-grok-build","display_name":"Grok build live"}]`
+		previous   = `[{"id":"claude-google-ai/gemini-4-neon[1m]","display_name":"Retired row"}]`
+		linkTarget = "discovery-target.json"
 	)
 	type vector struct {
-		name, owner, source, first, rows, raw                               string
-		wired, changed, force, fifo, missingStaging, emptyCanonical, absent bool
+		name, owner, source, first, rows, raw                                        string
+		wired, changed, force, fifo, symlink, missingStaging, emptyCanonical, absent bool
 	}
 	tests := map[string]struct{ vectors []vector }{
 		"success: catalog refresh observes cache ownership too": {[]vector{
@@ -57,8 +58,9 @@ func TestCatalogDiscoveryOwnership(t *testing.T) {
 			{name: "FIFO", fifo: true},
 			{name: "empty canonical", emptyCanonical: true},
 		}},
-		"success: canonical final duplicate permits an unwired refresh": {[]vector{{name: "final canonical", first: foreign, owner: "canonical", changed: true}}},
-		"error: missing private staging preserves old bytes":            {[]vector{{name: "staging removed", owner: "canonical", wired: true, missingStaging: true}}},
+		"success: unwired caller ignores a symlink to a canonical cache": {[]vector{{name: "canonical target", owner: "canonical", symlink: true}}},
+		"success: canonical final duplicate permits an unwired refresh":  {[]vector{{name: "final canonical", first: foreign, owner: "canonical", changed: true}}},
+		"error: missing private staging preserves old bytes":             {[]vector{{name: "staging removed", owner: "canonical", wired: true, missingStaging: true}}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -102,13 +104,28 @@ func TestCatalogDiscoveryOwnership(t *testing.T) {
 				} else if v.raw != "" {
 					before = v.raw
 				}
+				contentPath := path
+				var targetBefore os.FileInfo
+				if v.symlink {
+					contentPath = filepath.Join(dir, linkTarget)
+					if err := os.Symlink(linkTarget, path); err != nil {
+						t.Fatal(err)
+					}
+				}
 				switch {
 				case v.fifo:
 					if err := unix.Mkfifo(path, 0o600); err != nil {
 						t.Fatal(err)
 					}
 				case !v.absent:
-					if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+					if err := os.WriteFile(contentPath, []byte(before), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if v.symlink {
+					var err error
+					targetBefore, err = os.Lstat(contentPath)
+					if err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -192,8 +209,20 @@ printf 'Signed in with a ChatGPT account\n'
 				} else if err != nil || !os.SameFile(initial, after) || initial.Mode() != after.Mode() {
 					t.Errorf("%s: cache identity or type changed: %v -> %v, %v", v.name, initial, after, err)
 				}
+				if v.symlink {
+					if strings.Contains(got.stderr, "discovery cache: wrote") {
+						t.Errorf("%s: unwired refresh reported publication: %q", v.name, got.stderr)
+					}
+					if dest, err := os.Readlink(path); err != nil || dest != linkTarget {
+						t.Errorf("%s: link target=%q, err=%v; want %q", v.name, dest, err, linkTarget)
+					}
+					targetAfter, err := os.Lstat(contentPath)
+					if err != nil || !targetAfter.Mode().IsRegular() || !os.SameFile(targetBefore, targetAfter) || targetBefore.Mode() != targetAfter.Mode() || targetBefore.Size() != targetAfter.Size() {
+						t.Fatalf("%s: target identity, type, mode or size changed: before=%v after=%v err=%v", v.name, targetBefore, targetAfter, err)
+					}
+				}
 				if !v.absent && !v.fifo {
-					raw, err := os.ReadFile(path)
+					raw, err := os.ReadFile(contentPath)
 					if err != nil || string(raw) != before {
 						t.Errorf("%s: original %d bytes changed (%d bytes, err %v)", v.name, len(before), len(raw), err)
 					}
