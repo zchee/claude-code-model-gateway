@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -384,10 +385,10 @@ func TestGateDeadlines(t *testing.T) {
 	}
 
 	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			f := setupCliTNewGateFixture(t)
 			setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
-			var pipeDone chan struct{}
+			var pipeTimedOut bool
 			if tt.holdPipe {
 				pipeR, pipeW, err := os.Pipe()
 				if err != nil {
@@ -397,49 +398,62 @@ func TestGateDeadlines(t *testing.T) {
 					_ = pipeW.Close()
 					_ = pipeR.Close()
 				})
-				if _, err := io.WriteString(pipeW, `{"hook_event_name":"UserPromptSubmit"`); err != nil {
+				// Buffer a valid event before the deadline starts. Keep the writer open
+				// so the next read times out rather than seeing EOF.
+				input := fmt.Sprintf(`{"hook_event_name":%q}`, tt.event)
+				if _, err := io.WriteString(pipeW, input); err != nil {
 					t.Fatal(err)
 				}
-				pipeDone = make(chan struct{})
+				prefix := make([]byte, len(input))
+				if _, err := io.ReadFull(pipeR, prefix); err != nil {
+					t.Fatalf("read OS pipe prefix: %v", err)
+				}
 				f.readInput = func(ctx context.Context) ([]byte, error) {
-					defer close(pipeDone)
-					stop := context.AfterFunc(ctx, func() { _ = pipeR.SetReadDeadline(time.Now()) })
-					defer stop()
-					if dl, ok := ctx.Deadline(); ok {
-						_ = pipeR.SetReadDeadline(dl)
+					dl, ok := ctx.Deadline()
+					if !ok {
+						t.Fatal("writer-held OS pipe has no input deadline")
 					}
-					var got []byte
-					buf := make([]byte, 256)
-					for {
-						n, err := pipeR.Read(buf)
-						if n > 0 {
-							got = append(got, buf[:n]...)
-						}
-						if err != nil {
-							if ctx.Err() != nil {
-								return nil, ctx.Err()
-							}
-							return got, err
-						}
+					if err := pipeR.SetReadDeadline(dl); err != nil {
+						t.Fatalf("set OS pipe read deadline: %v", err)
 					}
+					var extra [1]byte
+					n, err := pipeR.Read(extra[:])
+					if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatalf("read from writer-held OS pipe = (%d, %v); want zero bytes and a deadline error", n, err)
+					}
+					pipeTimedOut = true
+					return prefix, err
 				}
 			} else {
 				f.stdinText = fmt.Sprintf(`{"hook_event_name":%q}`, tt.event)
 			}
 
-			inputBudget := 80 * time.Millisecond
-			postBudget := 120 * time.Millisecond
-			var repairDeadline time.Time
-			var hasRepairDeadline bool
-			var sawSameDeadline atomic.Bool
+			waitForExpiry := func(ctx context.Context) {
+				t.Helper()
+				select {
+				case <-ctx.Done():
+					if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("phase context ended with %v; want deadline exceeded", err)
+					}
+				case <-time.After(30 * time.Second):
+					t.Fatal("phase context did not expire")
+				}
+			}
+			var repairDeadline, recoveryDeadline time.Time
 			lc := readinessgate.Lifecycle{
-				InputBudget: &inputBudget,
-				Budget:      &postBudget,
+				InputBudget: new(80 * time.Millisecond),
+				ReadHealth: func(context.Context, int) (*shimstate.Health, error) {
+					return nil, nil // Exercise the slow path without probing a real process or endpoint.
+				},
 				Repair: func(ctx context.Context, store wiring.Store, report func(string)) error {
-					repairDeadline, hasRepairDeadline = ctx.Deadline()
-					if tt.expireAt == "repair" {
-						<-ctx.Done()
+					repairDeadline, _ = ctx.Deadline()
+					switch tt.expireAt {
+					case "repair":
+						waitForExpiry(ctx)
 						return store.RepairContext(ctx, report)
+					case "recovery":
+						// Advance virtual time so a fresh recovery deadline would differ.
+						<-time.After(time.Second)
 					}
 					return nil
 				},
@@ -447,26 +461,19 @@ func TestGateDeadlines(t *testing.T) {
 					if tt.holdPipe {
 						return launch.Outcome{OK: false, Reason: "gateway down"}, nil
 					}
-					if dl, ok := ctx.Deadline(); ok && hasRepairDeadline && dl.Equal(repairDeadline) {
-						sawSameDeadline.Store(true)
-					}
-					if tt.expireAt == "recovery" {
-						<-ctx.Done()
-						return launch.Outcome{}, ctx.Err()
-					}
-					return launch.Outcome{OK: true}, nil
+					recoveryDeadline, _ = ctx.Deadline()
+					waitForExpiry(ctx)
+					return launch.Outcome{}, ctx.Err()
 				},
 			}
-			code, ok := setupCliTRunGate(t, readinessgate.WithLifecycle(t.Context(), lc), f.call())
+			call := f.call()
+			started := time.Now()
+			code, ok := setupCliTRunGate(t, readinessgate.WithLifecycle(t.Context(), lc), call)
 			if !ok {
 				return
 			}
-			if pipeDone != nil {
-				select {
-				case <-pipeDone:
-				case <-time.After(2 * time.Second):
-					t.Fatal("writer-held-open OS pipe read helper did not exit")
-				}
+			if tt.holdPipe && !pipeTimedOut {
+				t.Fatal("writer-held OS pipe did not time out")
 			}
 			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
 				t.Errorf("exit code (-want +got):\n%s; stderr=%q", diff, f.stderr.String())
@@ -477,14 +484,33 @@ func TestGateDeadlines(t *testing.T) {
 			if tt.wantErrSub != "" && !strings.Contains(f.stderr.String(), tt.wantErrSub) {
 				t.Errorf("stderr = %q; want substring %q", f.stderr.String(), tt.wantErrSub)
 			}
+			if tt.expireAt != "" {
+				if repairDeadline.IsZero() {
+					t.Error("repair callback did not observe a deadline")
+				} else if want := started.Add(25 * time.Second); !repairDeadline.Equal(want) {
+					t.Errorf("repair deadline = %v; want %v", repairDeadline, want)
+				}
+			}
 			if tt.expireAt == "repair" {
 				if _, err := os.Lstat(filepath.Join(f.stateDir, "wired-projects.json")); !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("cancelled Store.RepairContext admitted wired-projects.json edit: err=%v", err)
 				}
 			}
-			if tt.expireAt == "recovery" && !sawSameDeadline.Load() {
-				t.Error("recovery deadline differed from repair deadline; post-input budget must not restart across phases")
+			if tt.expireAt == "recovery" {
+				if recoveryDeadline.IsZero() {
+					t.Error("recovery callback did not observe a deadline")
+				} else if !recoveryDeadline.Equal(repairDeadline) {
+					t.Errorf("recovery deadline = %v; want repair deadline %v", recoveryDeadline, repairDeadline)
+				}
 			}
+		}
+		t.Run(name, func(t *testing.T) {
+			if tt.holdPipe {
+				// OS pipe deadlines use real time, not the synctest clock.
+				run(t)
+				return
+			}
+			synctest.Test(t, run)
 		})
 	}
 }
