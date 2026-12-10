@@ -1,14 +1,21 @@
-# Switch one machine from the checkout-run Node gateway to Go
+# Historical runbook: switching one machine from the checkout-run Node gateway to Go
 
-**This procedure is not signed for use.** The migration command it relies on is unfinished. Do not use this procedure to switch a working installation. See the [open points of the migration command](model-gateway-go-port.md#open-points-of-the-migration-command).
+**Historical record only. Do not execute any command or procedure in this document.** The proposed in-place switch assumed both runtimes used `~/.claude/model-gateway`. The Go gateway now uses `~/.claude/claude-model-gateway` by default. Every public migration mode refuses; there is no supported transfer or rollback. Keep using the Node plugin on a working installation. See the [current installation guidance](../../README.md#migrating-from-the-node-plugin).
+
+<details>
+<summary>Archived proposal and fixture observations (not instructions)</summary>
 
 ## 1. Decide whether this procedure applies
+
+**Historical record. Do not execute this section.**
 
 **If `$HOME/.claude` is a symbolic link, stay on Node with this revision. Do not stop it.** Use a separately verified build supporting your particular trusted link, or have the owner independently convert the layout to a real directory and verify Node there first. Changing the config or state environment variable is not a workaround.
 
 This is a manual, exclusive switch for an already working installation, not setup or sign-in. There is no pre-switch shadow trial. Do not invoke shadow serving; this procedure does not depend on the binary rejecting it. The real-account observations labeled SHADOW ONLY in the [daily acceptance matrix](daily-use.md) belong immediately **after** the switch, with the way back ready. One hosted Linux cycle without the evidence observer migrated and rolled back the pinned Node plugin and restarted Node in four fixture layouts, both starting and keeping Go stopped. It used a stand-in proxy, not the daily checkout revision, a real account or macOS. It did not rehearse emergency restoration.
 
 ## 2. Prepare while Node still works
+
+**Historical record. Do not execute this section.**
 
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
@@ -140,6 +147,8 @@ Check the candidate's reported version against the manifest; retain the checksum
 ```
 
 ## 3. Capture a restorable baseline before changing enablement or stopping Node
+
+**Historical record. Do not execute this section.**
 
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
@@ -333,6 +342,8 @@ The hosted fixture expected **1**, even with neither compatibility finding, beca
 
 ## 4. Exclude the old writer, stop Node, prove quiescence
 
+**Historical record. Do not execute this section.**
+
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
 | Safe staging and exclusive window | Pre-window success receipt, scoped inventory and disposable undo rehearsal; other writers paused; migrator identity observer tested and armed | Do not stage or stop Node. If a change was already attempted, reconcile offline; never repeat it. |
@@ -487,6 +498,8 @@ guard && snapshot stopped-disabled
 
 ## 5. Migrate once and verify the serving owner independently
 
+**Historical record. Do not execute this section.**
+
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
 | Authorized first forward | Both drill receipts checked, complete installed member comparison repeated, observer armed, no prior attempt on the sheet | Do not run migrate. Use pre-migration return or §8 if an attempt may have begun. |
@@ -538,6 +551,8 @@ Read Go status for public holder/readiness only, and separately verify the worke
 ```
 
 ## 6. Accept the daily routes before admitting other sessions
+
+**Historical record. Do not execute this section.**
 
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
@@ -669,6 +684,8 @@ No repository test proves these real-account turns, effective client/Haiku defau
 
 ## 7. If acceptance fails: choose the way back
 
+**Historical record. Do not execute this section.**
+
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
 | One permitted return identified | Scope-by-scope disable verified; original writer gone; intact commit for normal return, or rehearsed emergency preconditions | Keep consumers offline; no second migration or automatic cleanup. |
@@ -677,7 +694,11 @@ No repository test proves these real-account turns, effective client/Haiku defau
 
 A quiet terminal, lock pathname, missing listener or interrupted caller is not proof the first migrator has exited. Before emergency stop, file restoration or moving any history, independently establish that the exact migrator and all installers/handlers are gone, their locks are released, no new child can appear and writers remain excluded. If uncertain stay offline; never start rollback or restore alongside an in-flight command. Record the exact CLI birth/PID when launching from the terminal's job/process inspector; verify lock holders by open-file identity, not by deleting the lock path. If no reliable inventory was obtained, do not attempt a manual return.
 
-**Normal rollback — only after an unambiguously completed forward commit.** Refresh the current PID/port inventory before issuing rollback. A replacement generation, unexplained writer or unresolved file change is a reason to stay offline and reconcile, not to stop a stranger. Run once from the same project/home with the retained candidate.
+**Normal rollback — only after an unambiguously completed forward commit.**
+
+**Historical record. Do not execute this section.**
+
+Refresh the current PID/port inventory before issuing rollback. A replacement generation, unexplained writer or unresolved file change is a reason to stay offline and reconcile, not to stop a stranger. Run once from the same project/home with the retained candidate.
 
 Roll back the committed attempt; require clean completion and a terminal `rolled-back` result. Do not execute the printed blanket enable commands or cached Node CLI suggestion.
 
@@ -701,7 +722,11 @@ Compare both launchers, breadcrumb, stable binary, proxy binary, user and **all*
 
 **On clean normal rollback, skip emergency stop and file restoration; continue at Common return below.**
 
-**Emergency only — NOT REHEARSED ON THE LIVE TREE.** If the forward failed before the Go PID inventory existed, do not fabricate an empty `$SAVE/go.pids`. Establish the no-start case from a fully understood journal, actual files, complete process/port inventory and released writer locks. For unknown or possible start, enumerate every actual Go guardian, worker birth and proxy independently, including non-listening children, and build the exact inventories before considering a stop. If the original command or possible child is unaccounted for, leave everything offline. If nothing published and no Go process could have started, still verify disk, exact PIDs and ports before restoring scopes. If start was possible, identify the Go process from image, generation, state and start token. Only when it is positively this Go installation, use its ordinary ownership-aware stop. Unknown owner, stop refusal, changed link or unresolved child: stay offline and get independent help. Do not restore a binary under a running process.
+**Emergency only — NOT REHEARSED ON THE LIVE TREE.**
+
+**Historical record. Do not execute this section.**
+
+If the forward failed before the Go PID inventory existed, do not fabricate an empty `$SAVE/go.pids`. Establish the no-start case from a fully understood journal, actual files, complete process/port inventory and released writer locks. For unknown or possible start, enumerate every actual Go guardian, worker birth and proxy independently, including non-listening children, and build the exact inventories before considering a stop. If the original command or possible child is unaccounted for, leave everything offline. If nothing published and no Go process could have started, still verify disk, exact PIDs and ports before restoring scopes. If start was possible, identify the Go process from image, generation, state and start token. Only when it is positively this Go installation, use its ordinary ownership-aware stop. Unknown owner, stop refusal, changed link or unresolved child: stay offline and get independent help. Do not restore a binary under a running process.
 
 Stop only the identified Go installation when the normal rollback cannot safely be used; require confirmed termination and repeat the exact PID and port checks above.
 
@@ -711,9 +736,15 @@ guard && "$CANDIDATE" stop
 
 With clients and writers still closed, compare each known pathname with both the saved image and the migration's before/after image. Leave matches to the baseline alone. Restore individually from `$SAVE/pre-window/comparison` or `$SAVE/stopped-disabled/comparison` according to the verified role only files known to have been changed by this attempt, preserving owner, mode, link destinations and hard-link groups; quarantine only known introduced files whose baseline recorded absence. Reconcile later edits rather than overwriting them. Never apply an arbitrary manifest as a restore script, extract over the live home, recreate PIDs, copy runtime tokens, run the Node updater or use Node setup. Preserve the **entire** failed journal/preparation and related images privately outside the scanned migration directory before any future fresh attempt; never truncate events, delete locks or move unrelated prior histories. If you cannot distinguish histories or reconstruct the exact prior layout, leave the machine offline.
 
-**Common return (both paths).** Restore edits/absence at each scoped key, not blanket whole registry/settings. An unjournaled host install/marketplace change and ensure repairs can survive rollback; use the saved diffs to reconcile them including the agreed cache/backup policy, and verify no later edits would be discarded. Never use the extracted symlink as the source of the target bytes. For a Go plugin and marketplace added only by this window, and only after clean rollback or independently verified restoration, undo them separately from restoring `enabledPlugins`. If either existed originally, preserve it; do not uninstall to reset its scope. Never enable a scope originally false; remove a key originally absent rather than writing false.
+**Common return (both paths).**
+
+**Historical record. Do not execute this section.**
+
+Restore edits/absence at each scoped key, not blanket whole registry/settings. An unjournaled host install/marketplace change and ensure repairs can survive rollback; use the saved diffs to reconcile them including the agreed cache/backup policy, and verify no later edits would be discarded. Never use the extracted symlink as the source of the target bytes. For a Go plugin and marketplace added only by this window, and only after clean rollback or independently verified restoration, undo them separately from restoring `enabledPlugins`. If either existed originally, preserve it; do not uninstall to reset its scope. Never enable a scope originally false; remove a key originally absent rather than writing false.
 
 ### Rehearsed undo of window-created state
+
+**Historical record. Do not execute this section.**
 
 **Do not run either command unless the version-matched disposable rehearsal established its full blast radius and the inventory confirms only window-created state will be removed. Otherwise leave the plugin disabled and reconcile offline.**
 
@@ -749,9 +780,13 @@ Confirm public models and a harmless real client turn with Node, then test start
 
 ## 8. Interrupted or failed migration: never re-run it
 
+**Historical record. Do not execute this section.**
+
 Never invoke **any** migrate mode on a failed, interrupted or ambiguous attempt, including rollback or a different end-state flag. Re-entry can alter a torn journal before refusal or obscure the cause of a failed start. The first invocation may already have reversed some changes. Keep consumers closed and compare, read-only, the history directory inventory, `.preparing-*`, manifest, `events.jsonl` intent/result pairs, before/after/restore images, stable binary, publishers, every settings target, marker, live PID records and actual listeners. An intent can have taken effect without a durable result. A start intent can leave a detached tree; lost CLI or absent public listener does not prove it exited. Even a reported automatic rollback does not start Node. Use §7's **emergency** path and verify each postcondition. Normal rollback is only for a known successful completed forward command with an intact committed journal, never to find out what happened.
 
 ## 9. After a good switch
+
+**Historical record. Do not execute this section.**
 
 | Condition | GO: how observed | NO-GO: stop action |
 |---|---|---|
@@ -763,6 +798,8 @@ Keep the private baseline, verified checkout/binary hashes, scope inventory and 
 
 ## 10. Known limits
 
+**Historical record. Do not execute this section.**
+
 - No pre-switch shadow serving, real-account fixture, or full macOS cycle establishes this machine's readiness.
 - A trusted config-directory link needs a newer verified build; linked invoking/user settings and unknown hard-link aliases need separate assessment.
 - Two registries can select a stale CLI, other projects can still dispatch the old writer, and a missing project is not tested end to end.
@@ -773,3 +810,5 @@ Keep the private baseline, verified checkout/binary hashes, scope inventory and 
 - Picker spelling/catalog labels, unwired cache refresh, native Mythos discovery, Vertex window/tier details and slow-catalog recovery have distinct matrix gaps; successful inference does not close them.
 - A listed model is not an entitlement; accepted tiers prove neither faster service nor the provider's reasoning budget.
 - External switch/Sidequest behavior, effective defaults, account routing, multiproject hooks and real updater effects require separate observation; one fixture or one provider cannot stand in for the others.
+
+</details>

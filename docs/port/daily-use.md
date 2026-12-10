@@ -2,7 +2,8 @@
 
 Baseline: Go `main` at `1788a845` compared with the Node plugin source at `e18fc7fbd`, the revision in use when this
 matrix was written. The linked-configuration rows use Go `main` through `40e97700`, with follow-up assertions
-through `01aad938`. **COVERED** means the
+through `01aad938`. Later expectations are named with their own revisions and do not change the baseline.
+**COVERED** means the
 applicable tree contains the named assertions, not that a run passed. **GAP**
 means a deterministic behavior, regression check or operator instruction is missing. **AFTER THE SWITCH** means
 provable only with real accounts, right after the switch, using the configured client. Rows count independently checkable
@@ -29,7 +30,7 @@ See [scope and observation limits](#scope-and-observation-limits) for the linked
 | Unversioned Codex / Sidequest Daybreak label | Base and fast Daybreak select the Codex proxy, keep their upstream tier IDs and have `[1m]` picker IDs and the same default window. Sidequest labels and slugs are exact, including `GPT Daybreak Blue Latest Fast` and `codex-gpt-daybreak-blue-l-750cd5`. `internal/worker/route/native_codex_identity_test.go` `TestNativeAndCodexIdentities` [U]; `internal/policy/policy_test.go` `TestUnversionedCodex` [U]; `internal/catalog/catalog_regression_test.go` `TestCodexCatalogLabels` [U] |
 | Listed Codex model unavailable to the serving account: operator guidance | The shipped skill distinguishes the Codex CLI listing cache from the proxy's serving account and says a model-specific 400 with `model_not_in_accessible_catalog` is not a sign-in failure: do not retry, rewrite or sign the user in. The content check asserts the error identifier, not the full wording or actual account access. `plugin/skills/model-gateway/SKILL.md` (Supported providers); `internal/cli/hook/provider_facts_test.go` `TestProviderFacts` [U] |
 | Vertex Gemini 3.8 Flash Cyber base and fast window | Bare and `vertex/` base names resolve to 1,048,576 backend and 1,000,000 advertised tokens. The two fast spellings preserve their upstream suffix and use their respective base window key and the same sentry threshold. Ordinary Flash fast names are not folded in. `internal/policy/policy_test.go` `TestVertexFlashCyber` [U] |
-| Refresh an existing gateway-owned picker cache when the shim is unwired | Refresh replaces stale owned rows, retains the canonical URL and leaves absent or foreign caches alone. Doctor distinguishes `matches live list`, stale rows, and matching rows whose stored `baseUrl` differs from expected. The doctor test checks the cache diagnostics and when a refresh or migration remedy appears, not whether a refresh changes the cache. `internal/worker/modelcache/discovery_ownership_test.go` `TestDiscoveryOwnership` [U]; `internal/cli/catalog/discovery_ownership_rows_process_test.go` `TestCatalogDiscoveryOwnership` [P]; `internal/cli/doctor/discovery_ownership_process_test.go` `TestDiscoveryFromUnwiredDirectory` [P] |
+| Refresh an existing gateway-owned picker cache when the shim is unwired | Refresh replaces stale owned rows, retains the canonical URL and leaves absent or foreign caches alone. Doctor distinguishes `matches live list`, stale rows, and matching rows whose stored `baseUrl` differs from expected. The doctor test checks the cache diagnostics and when a refresh or Node-specific remedy appears, not whether a refresh changes the cache. The fixture at `01aad938` expected an offline-runbook reference; the later `aaa498c0` fixture expects a notice that migration is unavailable. The old reference is historical, not advice. `internal/worker/modelcache/discovery_ownership_test.go` `TestDiscoveryOwnership` [U]; `internal/cli/catalog/discovery_ownership_rows_process_test.go` `TestCatalogDiscoveryOwnership` [P]; `internal/cli/doctor/discovery_ownership_process_test.go` `TestDiscoveryFromUnwiredDirectory` [P] |
 | `count_tokens` for a Codex model with a continuation | Codex request preparation preserves the non-null continuation while resolving tools. `internal/worker/proxyreq/count_tokens_continuation_test.go` `TestCountTokensContinuation` [U] |
 | Direct client `output_config.effort: xhigh` | Without a dispatch marker, preparation forwards `xhigh` on the direct proxy route and records it in route metadata and audit. `internal/worker/proxyreq/direct_effort_test.go` `TestDirectProxyEffort` [U] |
 | Slow catalog must not trigger a proxy restart | A stalled listing with healthy `/healthz` does not stop or restart the proxy; an active message survives in the process fixture. Liveness uses fresh connections and rejects non-JSON or `ok:false` health answers; listing readiness remains separate. `internal/supervisor/proxyrecovery/catalog_independent_test.go` `TestCatalogIndependentRecovery` [U]; `internal/supervisor/proxyrecovery/liveness_test.go` `TestProxyLiveness` [U]; `internal/cli/serveshim/production_proxy_liveness_process_test.go` `TestProductionProxyLiveness` [P] |
@@ -59,9 +60,13 @@ See [scope and observation limits](#scope-and-observation-limits) for the linked
 | Managed `[1m]` pins, `detected-pins.json` (`pins`, `catalogPins`) | The env block checks discovery, URL and family values; catalog refresh preserves saved detection data while updating catalog pins. Haiku is not a gateway-managed alias: the pin command rejects it, and the catalog follower explicitly excludes it. `internal/pins/pins_test.go:369` `TestEnvBlock` / `success: default` (L371) [U]; `internal/pins/probe_inputs_test.go:535` `TestRefreshCatalogPins` / `success: an existing record keeps an empty saved CLI version and its timestamp` (L586) [U]; `internal/pins/pins_test.go:203` `TestFollowCatalog` / `success: filter candidates keep first tie retire previous` (L218) [U]; `internal/cli/pin/run_test.go:86` `TestPinOrderedPairs` / `error: an option that names no alias is rejected` (L117) [U] |
 | Full Claude/Codex/Grok windows in `context-window.json` | All three accept full; Codex saves the literal string (not a number or an absent key), and setting Claude back to full removes an earlier project cap. `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Claude full` (L135) [U]; `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Grok full` (L136) [U]; `internal/policy/settings_test.go:124` `TestWindowFlags` / `success: Codex full` (L137) [U]; `internal/cli/contextwindow/batch_validation_test.go:31` `TestWindowBatchValidation` / `success: full is saved as a string` (L206) [U]; `internal/cli/contextwindow/requires_project_process_test.go:27` `TestClaudeWindowRequiresProject` / `success: full removes the previously saved cap` (L149) [P] |
 | Project wiring, `wired-projects.json`, discovery switch | Repair registers a wired project once; registry reading selects valid project/file entries without rewriting the source; setup preserves authored values while adding local wiring. `env --write-project` wires the current project and prunes missing or non-directory entries or replaces a truncated or list-less registry; the refusal cases cover an oversized registry and an attempted write to settings registered after observation. Both leave the current settings and registry bytes unchanged; the late registration and its settings are preserved. `internal/cli/env/project_registry_process_test.go` `TestEnvWriteProjectRegistry` [P]; `internal/wiring/repair_context_test.go:501` `TestRepairContextParity` / `success: Repair registers a wired project once` (L515) [U]; `internal/wiring/registry_test.go:25` `TestProjectRegistry` / `success: mixed registrations` (L27) [U]; `internal/cli/setup/setup_process_test.go:350` `TestSetupAutomaticWiring` / `success: absent wiring preserves personal socket, pins, and cap while wiring local settings` (L445) [P]; `internal/pins/pins_test.go:369` `TestEnvBlock` / `success: default` (L371) [U] |
-| Linked home: daily maintenance | On both layouts, the session-start hook publishes launchers and publishes the breadcrumb when a plugin manifest is present; `env` covers user and project writes, reconcile and removal; Node passes the updater’s fixed arguments and a separate setup invocation preserves wiring; ensure with injected lifecycle callbacks repairs the launcher. `internal/cli/linked_config_commands_process_test.go` `TestConfigLinkHookPublication`, `TestConfigLinkEnvWiring`, `TestConfigLinkUpdater`, `TestConfigLinkEnsureRepairsLauncher` [P] |
-| Linked home: migration without starting | `migrate --keep-stopped --sessions-closed` commits and replays without starting the gateway on either layout. `internal/cli/linked_config_guards_process_test.go` `TestConfigLinkKeepStopped` [P] |
-| Linked home: migration with a real start | `migrate --start --sessions-closed` exits successfully with a committed start journal and a real supervisor and worker on both layouts, with the proxy listener disabled in the fixture. Public `/healthz` matches the recorded supervisor PID and journal generation; the linked case checks the supervisor's physical project working directory. Teardown invokes `stop` and checks that the gateway processes and listeners are gone. `internal/cli/linked_config_migrate_start_process_test.go` `TestConfigLinkMigrationStart` [P] |
+| Linked home: historical daily maintenance | The pre-split fixtures covered launcher and breadcrumb publication, `env` wiring, reconcile and removal, updater argument forwarding, preservation of wiring, and launcher repair. Repairing a conflicting launcher is not part of the split layout: it refuses instead. `internal/cli/linked_config_commands_process_test.go` `TestConfigLinkHookPublication`, `TestConfigLinkEnvWiring`, `TestConfigLinkUpdater`, `TestConfigLinkEnsureRepairsLauncher` [P] |
+| Linked home: historical in-place migration without starting | The pre-split fixture observed a committed operation and replay without starting Go on either layout. `internal/cli/linked_config_guards_process_test.go` `TestConfigLinkKeepStopped` [P] |
+| Linked home: historical in-place migration with a real start | The pre-split fixture observed a committed start journal and a real supervisor and worker on both layouts, with the proxy listener disabled. Public `/healthz` matched the recorded supervisor PID and journal generation; the linked case checked the supervisor's physical project working directory. Teardown invoked `stop` and checked for remaining processes and listeners. `internal/cli/linked_config_migrate_start_process_test.go` `TestConfigLinkMigrationStart` [P] |
+
+The three linked-home rows cite the pre-split tests at `01aad938`, not the tests at the current checkout.
+The two in-place migration rows record historical fixture behavior. Public migration refuses every mode;
+these rows do not cover or authorize transferring, starting or rolling back a Node installation.
 
 ## AFTER THE SWITCH
 
@@ -79,9 +84,9 @@ These four outcomes are provable only with real accounts, right after the switch
 `docs/port/model-gateway-go-port.md` §3.10 is the detailed register. The following matter when interpreting a daily run;
 they are not additional parity failures.
 
-- **Hooks and settings:** Go uses the stable binary/trampoline and native readiness hook, bounds its waits, preserves
-  authored settings, and does not silently take over a legacy URL or install. Do not compare script text or expect
-  automatic endpoint changes.
+- **Hooks and settings:** Go emits the native readiness hook using `~/.claude/claude-model-gateway/bin/model-gateway`.
+  The two compatibility launchers stay at `~/.claude/model-gateway` and call that Go binary on eligible Go homes.
+  Go bounds its waits, preserves authored settings, and does not take over a Node installation or change its endpoint.
 - **Restart and recovery:** recovery requires ownership evidence, rapid crashes back off, an observed exit retires
   the worker birth, the controller stops the supervisor before the residual worker, and a restart targets an
   identified generation/image. The historical missing lost-request journal was closed, not waived.
@@ -116,13 +121,14 @@ separately authorized switch.
   no test row exercises it.
 - The linked layout accepts one caller-owned symlink at `$HOME/.claude` under the ownership and mode rules in
   [the port plan](model-gateway-go-port.md#34-identity-and-ownership-of-go-processes). ACLs are not inspected.
-  The catalog store, discovery cache, status sampler's record store and orphan sweep's birth store stay path-based.
-  Standalone `start`, `recover` and `stop` use the normal state pathname without checking the linked home’s ownership and modes; a successful command is not a substitute for the cutover guard.
-  The `readiness-gate` hook can repair settings or register a wired project before recovery, and neither its repair nor its recovery checks the linked home’s ownership and modes.
-  Setup, ensure and nested start refuse a `worker-births` symlink on the linked layout before reaching the orphan
-  sweep. Detached start hands off paths and assumes stable ancestry.
-- `TestConfigLinkMigrationStart` observes a real start and invokes `stop` for teardown. No row observes a fresh
-  `status` after that start or Node invoking `ensure --quiet` on either layout.
-  No linked-home row observes standalone `start`, `recover`, invocation of `readiness-gate`, or refresh of an existing gateway-owned picker cache.
-- No switch procedure is signed. The [cutover runbook](cutover-runbook.md) on `main` tells operators with a linked home to stay on Node.
-  See the [open points of the migration command](model-gateway-go-port.md#open-points-of-the-migration-command).
+  In the pre-split baseline, the catalog store, discovery cache, status sampler's record store and orphan sweep's
+  birth store were path-based. Standalone `start`, `recover`, `stop` and readiness repair did not apply the linked
+  home's ownership and mode checks. Setup, ensure and nested start refused a `worker-births` symlink before the
+  orphan sweep; detached start handed off paths and assumed stable ancestry. Those observations do not verify the
+  split layout.
+- In the pre-split fixture, `TestConfigLinkMigrationStart` observed a real start and invoked `stop` for teardown.
+  No historical linked-home row observed a fresh `status` after that start, Node invoking `ensure --quiet`,
+  standalone `start` or `recover`, invocation of `readiness-gate`, or refresh of an existing gateway-owned picker cache.
+- Keep using Node on a working installation. The [cutover runbook](cutover-runbook.md) is a historical record,
+  not an executable switch or rollback procedure. See the
+  [historical migration notes](model-gateway-go-port.md#open-points-of-the-migration-command).

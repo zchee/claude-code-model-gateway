@@ -10,30 +10,39 @@
 
 ## Installation and Quick Start
 
-Install the CLI and plugin launcher binary:
+If you already use the Node plugin, keep using it; [migration is unavailable](#migrating-from-the-node-plugin).
+
+For a fresh Go installation, build at the root of a local checkout of `github.com/zchee/claude-model-gateway`. Set the build version to the plugin manifest's version (`0.57.0`); setup refuses a plain development build.
 
 ```sh
-go install github.com/zchee/claude-model-gateway@v0.57.0
+go build -ldflags='-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=0.57.0' -o ./claude-model-gateway . &&
+  GATEWAY_BIN="$PWD/claude-model-gateway"
 ```
 
-Or build from a local checkout:
+After the build succeeds, change to the project you want to wire in the same shell and run:
 
 ```sh
-make build
+"$GATEWAY_BIN" setup
 ```
 
-If you already use the Node plugin, keep using it. Do not run Go setup on that installation; [migration is unavailable](#migrating-from-the-node-plugin). For a fresh installation, run setup from your project directory:
+`setup` installs the stable binary at `~/.claude/claude-model-gateway/bin/model-gateway`, downloads and checksum-verifies `claude-code-proxy`, starts the detached supervisor and worker, and wires `.claude/settings.local.json` when Codex sign-in is ready. Go state and the installed proxy (`bin/claude-code-proxy`) live under `~/.claude/claude-model-gateway` by default. `MODEL_GATEWAY_STATE_DIR` moves both, but not the stable binary or Claude settings. Use a clean absolute path for the override; see the [environment variable reference](docs/env.md). If it names the Node directory by spelling or filesystem identity, state-consuming commands refuse it.
+
+If ChatGPT sign-in is missing, choose one sign-in flow. For browser sign-in, run:
 
 ```sh
-claude-model-gateway setup
+"$HOME/.claude/claude-model-gateway/bin/model-gateway" login
 ```
 
-`setup` installs the stable binary at `~/.claude/model-gateway/bin/model-gateway`, independently of `MODEL_GATEWAY_STATE_DIR`, downloads and checksum-verifies the `claude-code-proxy` release binary, starts the detached supervisor and worker, and wires `.claude/settings.local.json` when Codex sign-in is ready. If ChatGPT sign-in is missing, run:
+For headless device-code sign-in instead, run:
 
 ```sh
-"$HOME/.claude/model-gateway/bin/model-gateway" login          # browser sign-in
-"$HOME/.claude/model-gateway/bin/model-gateway" login --device # headless device-code flow
-"$HOME/.claude/model-gateway/bin/model-gateway" setup
+"$HOME/.claude/claude-model-gateway/bin/model-gateway" login --device
+```
+
+After signing in, run setup again:
+
+```sh
+"$HOME/.claude/claude-model-gateway/bin/model-gateway" setup
 ```
 
 Restart Claude Code after wiring so `/model` refreshes with the advertised gateway model rows.
@@ -42,10 +51,12 @@ Restart Claude Code after wiring so `/model` refreshes with the advertised gatew
 
 The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`) exporting `model-gateway` (`model-gateway@claude-model-gateway`, version `0.57.0`, under `plugin/`):
 
-- `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when the stable binary is installed, or prints setup instructions when missing.
+- `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when `HOME` is a clean absolute path and the wrapper finds a regular executable at the expected path. Otherwise its JSON notice says `Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup.`
 - `plugin/skills/model-gateway/SKILL.md`: operator guidance for setup, sign-in, model routing, and troubleshooting.
 
-On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `update.js`; it also publishes `~/.claude/toolshed/registry/model-gateway.json` when it has a valid plugin manifest. On Linux and macOS these operations support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
+Node state stays in `~/.claude/model-gateway`. On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `~/.claude/model-gateway/update.js`, both of which call the Go binary in the separate install directory. With a valid `model-gateway` manifest matching the running version, the hook also publishes `~/.claude/toolshed/registry/model-gateway.json` with the effective Go catalog path. Consumers that hard-code the old catalog path will not follow it. Old Go binaries and hooks pointing to `~/.claude/model-gateway/bin/model-gateway` are not owned by the current installation.
+
+On macOS these operations support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
 
 ## CLI Commands
 
@@ -53,8 +64,8 @@ On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js
 | --- | --- |
 | `setup [--preserve-wiring]` | Install or upgrade `model-gateway` and `claude-code-proxy`, hand off or restart the supervisor, and wire project settings. |
 | `login [--device]` | Run `claude-code-proxy` OAuth login (browser or `--device` flow) and verify serving readiness. |
-| `start` / `stop` | Start the detached supervisor and worker (clearing any intentional stop marker) or stop all owned processes. |
-| `ensure [--quiet]` | Maintain installed wiring, sync pins, and start the gateway unless disabled or intentionally stopped (`--quiet` emits a single JSON hook object). |
+| `start` / `stop` | Start the detached supervisor and worker (clearing any intentional stop marker) or stop owned processes. `stop` does not read `CODEX_GATEWAY_PROXY_PORT`. |
+| `ensure [--quiet]` | Maintain owned wiring and sync pins. Start the gateway only for an eligible, enabled, wired installation that is not intentionally stopped. `--quiet` emits at most one JSON hook object. If a launch or replacement cannot confirm that the managed proxy port is vacant or owned by this installation, exit 1 with a diagnostic, even in quiet mode. |
 | `recover` | Restore supervisor/worker readiness without modifying settings, pins, or caches. |
 | `status` | Report supervisor, worker, proxy, and Codex readiness state. |
 | `models` | Print the model list advertised on the worker `/v1/models` endpoint. |
@@ -72,9 +83,11 @@ On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js
 
 `remote-control` is intentionally omitted in the Go port. `doctor` reports legacy `/etc/hosts` blocks without rewriting them. Passing `--json` on commands that support it routes ordinary log lines to `stderr`.
 
+Usage shows paths under `~/.claude/claude-model-gateway` by default. When resolving the home on macOS, usage and the commands require a nonempty `HOME`; they do not look up the account home.
+
 ## Supported Providers and Models
 
-- **Codex**: routed through `claude-code-proxy` using the ChatGPT subscription signed in via `"$HOME/.claude/model-gateway/bin/model-gateway" login`; tier ids and their windows are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
+- **Codex**: routed through `claude-code-proxy` using the ChatGPT subscription signed in via `"$HOME/.claude/claude-model-gateway/bin/model-gateway" login`; tier ids and their windows are in [Supported providers](plugin/skills/model-gateway/SKILL.md#supported-providers).
 - **Vertex AI (`vertex`)**: uses Google Application Default Credentials and a Google Cloud project (`vertex.project` or `CCP_VERTEX_PROJECT` / `GOOGLE_CLOUD_PROJECT`). Bare Gemini ids route here; [Priority PayGo and model access](plugin/skills/model-gateway/SKILL.md#supported-providers) are separate from authentication.
 - **Gemini API (`gemini/`)**: uses an API key and Google's Interactions API; paid usage is billed to the key's Google Cloud project.
 - **Google AI Ultra plan (`antigravity/`)**: uses Cloud Code PA and the user's subscription quota, not Google Cloud project billing. Read the [access warning before signing in](plugin/skills/model-gateway/SKILL.md#sign-in-versus-restart).
@@ -83,11 +96,11 @@ On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js
 - **Other proxy providers**: Kimi (`kimi`), Cursor (`cursor`), Muse (`muse`), OpenCode Go (`opencode`), local `llama-server` (`local`), and LM Studio (`lmstudio`).
 - **Anthropic**: byte-preserving passthrough to `api.anthropic.com`.
 
-For a provider that needs a dev build of `claude-code-proxy`, `setup` can replace that build with a release that lacks the provider and remove its rows. The supervisor uses the proxy's `/healthz` to decide whether a restart is needed; a slow `/v1/models` can delay readiness or preserve the previous listing without restarting a healthy proxy. For stale picker rows, run `catalog --refresh` from a wired project and restart the Claude Code session. See [model listing and cache behavior](plugin/skills/model-gateway/SKILL.md#models-and-the-http-listing).
+For a provider that needs a dev build of `claude-code-proxy`, `setup` can replace that build with a release that lacks the provider and remove its rows. The supervisor uses the proxy's `/healthz` to decide whether a restart is needed; a slow `/v1/models` can delay readiness or preserve the previous listing without restarting a healthy proxy. For stale picker rows, run `"$HOME/.claude/claude-model-gateway/bin/model-gateway" catalog --refresh` from a wired project and restart the Claude Code session. See [model listing and cache behavior](plugin/skills/model-gateway/SKILL.md#models-and-the-http-listing).
 
 ## Migrating from the Node Plugin
 
-Migration from the Node plugin is unavailable. Keep the Node plugin enabled and its gateway running. `migrate` refuses every mode, including `--rollback`, without reading or changing the installation. If `doctor` reports unfinished, conflicting, or unreadable migration history, leave the files unchanged and inspect the history. The [historical implementation notes](docs/port/model-gateway-go-port.md#open-points-of-the-migration-command) do not describe a supported switch.
+Migration from the Node plugin is unavailable. Keep the Node plugin enabled and its gateway running. `migrate` refuses every mode, including `--rollback`, without reading or changing the installation. Go does not transfer Node files or use a previous Go installation from the shared directory. Setup and launch checks can refuse on Node installation evidence even if no Node process is running. Separate directories do not make concurrent Node and Go operation safe. If `doctor` reports unfinished, conflicting, or unreadable migration history, leave the files unchanged and inspect the history. The [historical implementation notes](docs/port/model-gateway-go-port.md#open-points-of-the-migration-command) do not describe a supported switch.
 
 ## Shadow Mode
 

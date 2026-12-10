@@ -130,7 +130,7 @@ func TestProviderFactParsers(t *testing.T) {
 	commits := func(text string) error { return hookaTLedgerCommits(text, upstream, hookaTPortCode, hookaTPortText) }
 	notCarried := func(text string) error { return hookaTNotCarried(text, skill, "google-ai-plan") }
 	entries := "- `" + skill + "`: the reason.\n- `google-ai-plan`: the reason.\n"
-	skillText := "Run `antigravity auth login`, then `\"$HOME/.claude/model-gateway/bin/claude-code-proxy\" antigravity auth status`.\n" +
+	skillText := "Run `antigravity auth login`, then `\"$HOME/.claude/claude-model-gateway/bin/claude-code-proxy\" antigravity auth status`.\n" +
 		"Set `CCP_ANTIGRAVITY_CLIENT_ID` and `CCP_ANTIGRAVITY_CLIENT_SECRET`.\n" +
 		"Models: `gemini-4-hydrogen`, `antigravity/gemini-4-carbon`, `gemini-pro-orchestrator-carbon`, `gemini-4-neon`, `gemini-pro-orchestrator-neon`.\n" +
 		"```text\nclaude-gemini-4-carbon-fast[1m] claude-vertex/gemini-4-carbon-fast[1m]\n```\n" +
@@ -142,10 +142,12 @@ func TestProviderFactParsers(t *testing.T) {
 		return nil
 	}
 
+	const missingStatus = `no code span or fenced line is the command "antigravity auth status", optionally after a recognised claude-code-proxy executable`
 	tests := map[string]struct {
-		text    string
-		check   func(string) error
-		wantErr string // a substring of the error, or "" when the text must pass
+		text         string
+		check        func(string) error
+		wantErr      string // a substring unless wantErrExact is set; empty when the text must pass
+		wantErrExact bool
 	}{
 		"success: the row is selected by the short upstream id": {
 			text: "# Upstream sync ledger\n\n" + ledger, check: commits,
@@ -244,11 +246,19 @@ func TestProviderFactParsers(t *testing.T) {
 		"success: the skill literals as whole spans and fenced tokens": {
 			text: skillText, check: skillLiterals,
 		},
-		"success: a command after upstream's quoted executable path": {
+		"success: a command after the Go proxy's quoted tilde path": {
 			text: strings.Replace(skillText, `"$HOME/`, `"~/`, 1), check: skillLiterals,
 		},
 		"success: a command on a fenced line after the bare executable": {
 			text: strings.Replace(skillText, "`antigravity auth login`", "the proxy's login", 1) + "```sh\nclaude-code-proxy antigravity auth login\n```\n", check: skillLiterals,
+		},
+		"error: a command after the legacy proxy's quoted HOME path": {
+			text:  strings.Replace(skillText, `"$HOME/.claude/claude-model-gateway/bin/`, `"$HOME/.claude/model-gateway/bin/`, 1),
+			check: skillLiterals, wantErr: missingStatus, wantErrExact: true,
+		},
+		"error: a command after the legacy proxy's quoted tilde path": {
+			text:  strings.Replace(skillText, `"$HOME/.claude/claude-model-gateway/bin/`, `"~/.claude/model-gateway/bin/`, 1),
+			check: skillLiterals, wantErr: missingStatus, wantErrExact: true,
 		},
 		"error: a variable only as plain text behind an escaped code mark": {
 			text:  strings.Replace(skillText, "`CCP_ANTIGRAVITY_CLIENT_SECRET`", "the secret", 1) + "Use \\`CCP_ANTIGRAVITY_CLIENT_SECRET` as literal text.\n",
@@ -275,6 +285,10 @@ func TestProviderFactParsers(t *testing.T) {
 				t.Errorf("the check refused a valid ledger: %v\nledger:\n%s", err, tt.text)
 			case tt.wantErr != "" && err == nil:
 				t.Errorf("the check accepted a ledger it must refuse (want an error containing %q)\nledger:\n%s", tt.wantErr, tt.text)
+			case tt.wantErr != "" && tt.wantErrExact:
+				if diff := gocmp.Diff(tt.wantErr, err.Error()); diff != "" {
+					t.Errorf("unexpected skill literal problems (-want +got):\n%s", diff)
+				}
 			case tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr):
 				t.Errorf("the check refused the ledger for another reason: %v (want an error containing %q)", err, tt.wantErr)
 			}
@@ -471,9 +485,9 @@ func hookaTSplitFenced(text string) (prose, blocks []string) {
 // hookaTCodeSpan is a Markdown code span on one line.
 var hookaTCodeSpan = regexp.MustCompile("`([^`]+)`")
 
-// hookaTProxyExecutables are the spellings of the claude-code-proxy executable that a command example
-// may start with: the bare name, upstream's quoted path and the Go launcher's quoted $HOME path.
-var hookaTProxyExecutables = []string{"claude-code-proxy", `"~/.claude/model-gateway/bin/claude-code-proxy"`, `"$HOME/.claude/model-gateway/bin/claude-code-proxy"`}
+// hookaTProxyExecutables lists the bare proxy name and the Go gateway's default
+// proxy path quoted with either $HOME or a tilde.
+var hookaTProxyExecutables = []string{"claude-code-proxy", `"$HOME/.claude/claude-model-gateway/bin/claude-code-proxy"`, `"~/.claude/claude-model-gateway/bin/claude-code-proxy"`}
 
 // hookaTSkillLiteralProblems reports the Google AI literals a skill does not hold in its code. A
 // variable name or a model id counts only as the whole content of a code span or a whole

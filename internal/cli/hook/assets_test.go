@@ -39,7 +39,7 @@ import (
 const hookaTRoot = "../../.."
 
 // hookaTStable is the quoted stable binary path, one shell word, that the skill's commands run.
-const hookaTStable = `"$HOME/.claude/model-gateway/bin/model-gateway"`
+const hookaTStable = `"$HOME/.claude/claude-model-gateway/bin/model-gateway"`
 
 func TestPluginAssets(t *testing.T) {
 	tests := map[string]struct {
@@ -261,33 +261,11 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		"success: frontmatter reader accepts a quoted hexadecimal description": {
 			check: hookaTReaderRow("---\nname: model-gateway\ndescription: \"0xffffffffffffffff\"\n---\n", "model-gateway", "0xffffffffffffffff", ""),
 		},
-		// Catches a skill that teaches a Node or npm install, a longer or other version, an
-		// extra module path segment, setup before the go install that provides the command,
-		// or setup only as further arguments of go install.
-		"success: skill gives the two install commands as complete words in order": {
-			check: func(t *testing.T, root string) {
-				if err := hookaTInstallCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))); err != nil {
-					t.Errorf("SKILL.md: %v; %s", err, hookaTWordSubset)
-				}
-			},
+		"success: README gives a versioned checkout build, separate setup, and both launcher paths": {
+			check: hookaTInstallDoc("README.md"),
 		},
-		// The word check itself: catches a check that credits setup written as further
-		// arguments of the go install command, with no second command.
-		"error: install check refuses setup as arguments of go install": {
-			check: func(t *testing.T, _ string) {
-				if err := hookaTInstallCommands(hookaTTokens("go install github.com/zchee/claude-model-gateway@v0.57.0 claude-model-gateway setup\n")); err == nil {
-					t.Errorf("setup as arguments of go install was accepted; %s", hookaTWordSubset)
-				}
-			},
-		},
-		// The word check itself: catches a check that takes a closing code span backtick
-		// for a command position and so credits setup written after the span.
-		"error: install check refuses setup after a closing code span": {
-			check: func(t *testing.T, _ string) {
-				if err := hookaTInstallCommands(hookaTTokens("`go install github.com/zchee/claude-model-gateway@v0.57.0` claude-model-gateway setup\n")); err == nil {
-					t.Errorf("setup after a closing code span was accepted; %s", hookaTWordSubset)
-				}
-			},
+		"success: skill gives a versioned checkout build, separate setup, and both launcher paths": {
+			check: hookaTInstallDoc(hookaTSkillPath),
 		},
 		// Catches a skill whose subsequent commands run through the Node launcher, PATH or an
 		// unquoted home path instead of the quoted stable binary, or that leaves out a command
@@ -340,6 +318,14 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 			check: func(t *testing.T, _ string) {
 				got := hookaTCommands(hookaTTokens(hookaTStable + " env --write-project # --write-user --remove\n"))
 				if diff := gocmp.Diff([][]string{{"env", "--write-project"}}, got); diff != "" {
+					t.Errorf("commands; %s (-want +got):\n%s", hookaTWordSubset, diff)
+				}
+			},
+		},
+		"error: command check gives the old stable binary path no credit": {
+			check: func(t *testing.T, _ string) {
+				got := hookaTCommands(hookaTTokens(`"$HOME/.claude/model-gateway/bin/model-gateway" env --write-project`))
+				if diff := gocmp.Diff([][]string(nil), got); diff != "" {
 					t.Errorf("commands; %s (-want +got):\n%s", hookaTWordSubset, diff)
 				}
 			},
@@ -403,18 +389,9 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		// Catches drift between the plugin manifest and catalog.WrittenBy.
 		"success: plugin manifest version matches catalog writer": {
 			check: func(t *testing.T, root string) {
-				rawManifest := hookaTAsset(t, root, "plugin/.claude-plugin/plugin.json")
-				var manifest struct {
-					Version string `json:"version"`
-				}
-				if err := json.Unmarshal([]byte(rawManifest), &manifest); err != nil {
-					t.Fatalf("parse plugin manifest: %v", err)
-				}
-				if manifest.Version == "" {
-					t.Fatalf("plugin manifest version is empty")
-				}
-				built := catalog.Build(t.Context(), []string{"claude-gpt-5.6-sol"}, catalog.Inputs{Version: manifest.Version})
-				if diff := gocmp.Diff(manifest.Version, built.WrittenBy); diff != "" {
+				version := hookaTManifestVersion(t, root)
+				built := catalog.Build(t.Context(), []string{"claude-gpt-5.6-sol"}, catalog.Inputs{Version: version})
+				if diff := gocmp.Diff(version, built.WrittenBy); diff != "" {
 					t.Errorf("catalog.Build WrittenBy mismatch (-want +got):\n%s", diff)
 				}
 			},
@@ -433,6 +410,78 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			tt.check(t, hookaTRoot)
+		})
+	}
+}
+
+func TestCheckoutInstallExamples(t *testing.T) {
+	const version = "9.8.7"
+	build := hookaTBuildCommand(version)
+	capture := "\n  " + hookaTCapture
+	recipe := build + " &&" + capture
+	setup := hookaTSetup + " setup"
+	sh := func(body string) string { return "```sh\n" + body + "\n```\n\n" }
+	wantBuildError := fmt.Sprintf("no versioned checkout build %q followed by && and %q on the next line in a closed sh fence", build, hookaTCapture)
+	wantSetupError := fmt.Sprintf("no separate command %s after the path capture in a closed sh fence", setup)
+	tests := map[string]struct {
+		text, wantError string
+	}{
+		"success: setup in a later shell block": {
+			text: sh(recipe) + "From the project:\n\n" + sh(setup),
+		},
+		"success: list-indented shell blocks with CRLF": {
+			text: "1. Build from the checkout:\r\n\r\n   ```sh\r\n   " + build + " &&\r\n     " + hookaTCapture +
+				"\r\n   ```\r\n\r\n   From the project:\r\n\r\n   ```sh\r\n   " + setup + "\r\n   ```\r\n",
+		},
+		"error: setup as arguments of go build": {
+			text: sh(build+" "+setup+" &&"+capture) + sh(setup), wantError: wantBuildError,
+		},
+		"error: setup after a closing code span": {
+			text: sh(recipe) + "From the `project` " + setup + "\n", wantError: wantSetupError,
+		},
+		"error: setup before the path capture": {
+			text: sh(setup) + sh(recipe), wantError: wantSetupError,
+		},
+		"error: path capture not conditional on a successful build": {
+			text: sh(build+capture) + sh(setup), wantError: wantBuildError,
+		},
+		"error: build version differs from the manifest": {
+			text: sh(strings.Replace(recipe, version, version+"0", 1)) + sh(setup), wantError: wantBuildError,
+		},
+		"error: tagged install instead of a checkout build": {
+			text: sh("go install github.com/zchee/claude-model-gateway@v"+version) + sh(setup), wantError: wantBuildError,
+		},
+		"error: build in a non-shell block": {
+			text: "```text\n" + recipe + "\n```\n\n" + sh(setup), wantError: wantBuildError,
+		},
+		"error: setup on its own line in prose": {
+			text: sh(recipe) + "From the project:\n" + setup + "\n", wantError: wantSetupError,
+		},
+		"error: setup continued from another command": {
+			text: sh(recipe) + sh(`printf '%s\n' \`+"\n"+setup), wantError: wantSetupError,
+		},
+		"error: setup invokes a bare executable": {
+			text: sh(recipe) + sh("claude-model-gateway setup"), wantError: wantSetupError,
+		},
+		"error: setup fence is not closed": {
+			text: sh(recipe) + "```sh\n" + setup + "\n", wantError: wantSetupError,
+		},
+		"error: setup fence is commented out": {
+			text: sh(recipe) + "<!--\n" + sh(setup) + "-->\n", wantError: wantSetupError,
+		},
+		"error: setup fence is literal text in another fence": {
+			text: sh(recipe) + "````text\n" + sh(setup) + "````\n", wantError: wantSetupError,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var gotError string
+			if err := hookaTInstallCommands(tt.text, version); err != nil {
+				gotError = err.Error()
+			}
+			if diff := gocmp.Diff(tt.wantError, gotError); diff != "" {
+				t.Errorf("install check error (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
@@ -538,6 +587,22 @@ func hookaTAsset(t *testing.T, root, name string) string {
 		t.Fatalf("read asset %s: %v", name, err)
 	}
 	return string(data)
+}
+
+// hookaTManifestVersion reads the nonempty release version from the plugin manifest.
+func hookaTManifestVersion(t *testing.T, root string) string {
+	t.Helper()
+	rawManifest := hookaTAsset(t, root, "plugin/.claude-plugin/plugin.json")
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(rawManifest), &manifest); err != nil {
+		t.Fatalf("parse plugin manifest: %v", err)
+	}
+	if manifest.Version == "" {
+		t.Fatalf("plugin manifest version is empty")
+	}
+	return manifest.Version
 }
 
 // hookaTExact returns a check that the asset at the slash-separated path holds exactly want.
@@ -680,45 +745,83 @@ func hookaTTokens(text string) []hookaTToken {
 // hookaTWordSubset is the word reader's subset, named in every failure of its checks.
 const hookaTWordSubset = "the word reader is a presence check: a # at the start of a word begins a shell comment, discarded to the line end; a command starts the text or a line, follows && or ;, or opens a Markdown code span, and the closing backtick of a span is not a command position (backticks open and close spans alternately within a line); the endpoint is compared after removing shell quotes"
 
-// hookaTCommandStart reports whether token i stands at a command position: the start
-// of the text or of a line, after && or ;, or after the opening backtick of a code span.
-func hookaTCommandStart(tokens []hookaTToken, i int) bool {
-	return i == 0 || slices.Contains([]string{"\n", "code-open", "&&", ";"}, tokens[i-1].boundary)
+const (
+	hookaTCapture = `GATEWAY_BIN="$PWD/claude-model-gateway"`
+	hookaTSetup   = `"$GATEWAY_BIN"`
+)
+
+// hookaTBuildCommand returns the checkout build with the release version set for setup.
+func hookaTBuildCommand(version string) string {
+	return `go build -ldflags='-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=` + version + `' -o ./claude-model-gateway .`
 }
 
-// hookaTFind returns the index of the first token at or after from where want begins
-// as consecutive words, at a command position when atCommand is set, or -1.
-func hookaTFind(tokens []hookaTToken, want []string, from int, atCommand bool) int {
-	for i := max(from, 0); i+len(want) <= len(tokens); i++ {
-		if atCommand && !hookaTCommandStart(tokens, i) {
+// hookaTInstallCommands matches two whole, closed sh blocks: the exact build with
+// its success-guarded capture, and a later standalone setup through that path.
+// This checks the documents' fence style (three backticks, zero to three spaces
+// of indentation, LF or CRLF), not general Markdown or shell syntax.
+func hookaTInstallCommands(text, version string) error {
+	build := hookaTBuildCommand(version)
+	recipe := []string{build + " &&", hookaTCapture}
+	setup := hookaTSetup + " setup"
+	fenceLine := regexp.MustCompile("^( {0,3})(`{3,}|~{3,})(.*)$")
+	var fence, indent string
+	var block []string
+	var shell, inComment, haveBuild bool
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if fence == "" {
+			if inComment {
+				inComment = !strings.Contains(line, "-->")
+				continue
+			}
+			if _, after, ok := strings.Cut(line, "<!--"); ok {
+				inComment = !strings.Contains(after, "-->")
+				continue
+			}
+			if m := fenceLine.FindStringSubmatch(line); m != nil && (m[2][0] != '`' || !strings.Contains(m[3], "`")) {
+				indent, fence = m[1], m[2]
+				shell = fence == "```" && strings.TrimRight(m[3], " \t") == "sh"
+				block = block[:0]
+			}
 			continue
 		}
-		matched := true
-		for j, word := range want {
-			if tokens[i+j].boundary != "" || tokens[i+j].word != word {
-				matched = false
-				break
+		if m := fenceLine.FindStringSubmatch(line); m != nil && strings.HasPrefix(m[2], fence) && strings.Trim(m[3], " \t") == "" {
+			if shell && m[1] == indent {
+				if haveBuild && slices.Equal(block, []string{setup}) {
+					return nil
+				}
+				haveBuild = haveBuild || slices.Equal(block, recipe)
 			}
+			fence = ""
+			continue
 		}
-		if matched {
-			return i
+		if shell {
+			body, ok := strings.CutPrefix(line, indent)
+			if !ok {
+				shell = false
+			}
+			block = append(block, strings.Trim(body, " \t"))
 		}
 	}
-	return -1
+	if !haveBuild {
+		return fmt.Errorf("no versioned checkout build %q followed by && and %q on the next line in a closed sh fence", build, hookaTCapture)
+	}
+	return fmt.Errorf("no separate command %s after the path capture in a closed sh fence", setup)
 }
 
-// hookaTInstallCommands checks that the words of go install for the release appear,
-// and that the command claude-model-gateway setup starts at a command position
-// after them.
-func hookaTInstallCommands(tokens []hookaTToken) error {
-	install := hookaTFind(tokens, []string{"go", "install", "github.com/zchee/claude-model-gateway@v0.57.0"}, 0, false)
-	if install < 0 {
-		return errors.New("no words: go install github.com/zchee/claude-model-gateway@v0.57.0")
+// hookaTInstallDoc checks that an operator document gives the checkout recipe and both Node-root launcher paths.
+func hookaTInstallDoc(name string) func(*testing.T, string) {
+	return func(t *testing.T, root string) {
+		text := hookaTAsset(t, root, name)
+		if err := hookaTInstallCommands(text, hookaTManifestVersion(t, root)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		for _, path := range []string{"~/.claude/model-gateway/model-gateway.js", "~/.claude/model-gateway/update.js"} {
+			if !strings.Contains(text, "`"+path+"`") {
+				t.Errorf("%s: missing compatibility launcher path %s", name, path)
+			}
+		}
 	}
-	if hookaTFind(tokens, []string{"claude-model-gateway", "setup"}, install+3, true) < 0 {
-		return errors.New("no command claude-model-gateway setup after the go install command")
-	}
-	return nil
 }
 
 // hookaTCommands returns each command run through the quoted stable binary: its command
