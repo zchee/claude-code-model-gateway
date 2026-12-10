@@ -33,9 +33,11 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/pins"
@@ -106,11 +108,23 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 
 	inheritedCwd := resolveInheritedCwd(call)
 	event, projectCwd := parseHookPayload(raw, inheritedCwd)
-	effPaths := paths.New(call.Lookup, homeLookup(call.Paths), func() (string, error) { return projectCwd, nil })
-
+	cwd := func() (string, error) { return projectCwd, nil }
 	postCtx, cancelPost := context.WithDeadline(ctx, nowFn().Add(gateLimit))
 	defer cancelPost()
 
+	// Bind the state directory against the hook's working directory before reading settings.
+	call.Cwd = cwd
+	call.Paths = paths.New(call.Lookup, homeLookup(call.Paths), cwd)
+	if err := call.BindStateDir(cwd, filepath.Clean); err != nil {
+		_, _ = fmt.Fprintf(errOut, "model-gateway: %v\n", err)
+		return eventExitCode(event)
+	}
+	stateDir, err := call.Paths.StateDir()
+	if err != nil {
+		writeGuidance(errOut, "model-gateway", err.Error())
+		return eventExitCode(event)
+	}
+	effPaths := call.Paths.WithStateDir(stateDir).WithContext(postCtx)
 	stableCmd, err := selfinstall.StableCommandPath(effPaths)
 	if err != nil || stableCmd == "" {
 		stableCmd = "model-gateway"
@@ -132,17 +146,24 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		return eventExitCode(event)
 	}
 
-	stateDir, stateErr := effPaths.StateDir()
-	if stateErr != nil {
-		writeGuidance(errOut, stableCmd, stateErr.Error())
+	// The admission retains the observed home: the stop marker, the health authority, the wiring repair and the
+	// recovery all address the directory it holds, and every later check compares against it.
+	postCtx, release, err := selfinstall.AdmitLifecycleHome(postCtx, effPaths)
+	if err != nil {
+		writeReadinessError(errOut, stableCmd, err)
 		return eventExitCode(event)
 	}
-	stateDir = filepath.Clean(stateDir)
+	defer release()
+	anchor := configanchor.From(postCtx, stateDir)
 
 	if pol != "unwired" {
-		stopped, stopErr := lifecycle.Files{StateDir: stateDir}.StopMarkerPresent()
+		stopped, stopErr := (lifecycle.Files{StateDir: stateDir}).WithConfigAnchor(anchor).StopMarkerPresent()
 		if stopErr == nil && !stopped {
 			if fastPathHealthy(postCtx, lc, call, effPaths, stateDir) {
+				if err := selfinstall.CheckAdmittedEvidence(postCtx); err != nil {
+					writeReadinessError(errOut, stableCmd, err)
+					return eventExitCode(event)
+				}
 				return 0
 			}
 		}
@@ -156,16 +177,33 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	if pIn, pErr := pins.ReadInputs(stateDir); pErr == nil {
 		pinData = pIn
 	}
-	store := wiring.Store{
+	goHome, err := effPaths.GatewayHome()
+	if err != nil {
+		writeReadinessError(errOut, stableCmd, err)
+		return eventExitCode(event)
+	}
+	store := (wiring.Store{
 		Paths:   effPaths,
 		Project: projectCwd,
 		Lookup:  call.Lookup,
 		Pins:    toWiringPins(pinData),
-	}
+	}).WithConfigAnchor(configanchor.From(postCtx, goHome))
 	reportFn := func(line string) {
 		_, _ = io.WriteString(errOut, line+"\n")
 	}
 
+	if err := selfinstall.CheckLegacy(postCtx, effPaths); err != nil {
+		writeReadinessError(errOut, stableCmd, err)
+		return eventExitCode(event)
+	}
+	if pol != "unwired" {
+		// Repair records the project and recovery takes the lifecycle lock in the default state directory; an
+		// absent one is created through the admitted observation under a short home lock before either.
+		if err := selfinstall.InitializeAdmittedState(postCtx, effPaths); err != nil {
+			writeReadinessError(errOut, stableCmd, err)
+			return eventExitCode(event)
+		}
+	}
 	var repairErr error
 	if lc.Repair != nil {
 		repairErr = lc.Repair(postCtx, store, reportFn)
@@ -180,18 +218,26 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		if postCtx.Err() != nil {
 			writeGuidance(errOut, stableCmd, "readiness deadline exceeded during repair")
 		} else {
-			writeGuidance(errOut, stableCmd, repairErr.Error())
+			writeReadinessError(errOut, stableCmd, repairErr)
 		}
 		return eventExitCode(event)
 	}
 	if pol == "unwired" {
+		if err := selfinstall.CheckAdmittedEvidence(postCtx); err != nil {
+			writeReadinessError(errOut, stableCmd, err)
+			return eventExitCode(event)
+		}
 		return 0
 	}
 
 	effCall := call
 	effCall.Paths = effPaths
-	effCall.Cwd = func() (string, error) { return projectCwd, nil }
+	effCall.Cwd = cwd
 
+	if err := selfinstall.CheckLegacy(postCtx, effPaths); err != nil {
+		writeReadinessError(errOut, stableCmd, err)
+		return eventExitCode(event)
+	}
 	var outcome launch.Outcome
 	var recErr error
 	if lc.Recover != nil {
@@ -204,11 +250,15 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		return eventExitCode(event)
 	}
 	if recErr != nil {
-		writeGuidance(errOut, stableCmd, recErr.Error())
+		writeReadinessError(errOut, stableCmd, recErr)
 		return eventExitCode(event)
 	}
 	if !outcome.OK {
 		writeGuidance(errOut, stableCmd, cmp.Or(outcome.Reason, "gateway unavailable"))
+		return eventExitCode(event)
+	}
+	if err := selfinstall.CheckAdmittedEvidence(postCtx); err != nil {
+		writeReadinessError(errOut, stableCmd, err)
 		return eventExitCode(event)
 	}
 	return 0
@@ -369,11 +419,11 @@ func fastPathHealthy(postCtx context.Context, lc Lifecycle, call cmdctx.Call, ef
 		return false
 	}
 	authority := ownership.Authority{
-		Records: ownership.Store{Root: stateDir},
+		Records: (ownership.Store{Root: stateDir}).WithConfigAnchor(configanchor.From(postCtx, stateDir)),
 		Probe:   new(procinfo.New(call.Lookup)),
 		Legacy:  legacyPred,
 	}
-	owner, err := authority.Resolve(healthCtx, "guardian", publicPort)
+	owner, err := authority.ResolveReadOnly(healthCtx, "guardian", publicPort)
 	if err != nil || owner.Class != ownership.Ours || owner.Record.PID <= 0 {
 		return false
 	}
@@ -389,7 +439,7 @@ func fastPathHealthy(postCtx context.Context, lc Lifecycle, call cmdctx.Call, ef
 }
 
 func legacyPredicate(resolver paths.Resolver) (func(argv []string) (root, current string, ours bool), error) {
-	home, err := resolver.GatewayHome()
+	home, err := resolver.LegacyGatewayHome()
 	if err != nil {
 		return nil, err
 	}
@@ -421,6 +471,17 @@ func toWiringPins(in pins.Inputs) wiring.Pins {
 		ownedLists[key] = slices.Sorted(maps.Keys(values))
 	}
 	return wiring.Pins{Current: current, Owned: ownedLists}
+}
+
+// writeReadinessError prints the bare legacy installation refusal alone, without start, recover or unwiring advice
+// that the refusal rules out. Any other failure, including a refusal joined with another cause such as a failed
+// release of the home lock, gets the ordinary readiness guidance, which keeps every cause.
+func writeReadinessError(w io.Writer, stableCmd string, err error) {
+	if errors.Is(err, migrate.ErrLegacy) && err.Error() == migrate.LegacyInstallationMessage {
+		_, _ = fmt.Fprintln(w, migrate.LegacyInstallationMessage)
+		return
+	}
+	writeGuidance(w, stableCmd, err.Error())
 }
 
 func writeGuidance(w io.Writer, stableCmd, reason string) {

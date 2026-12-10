@@ -28,7 +28,7 @@ const (
 func runModelcacheDiscoveryFIFO(t *testing.T, home string, force bool) (modelcache.DiscoverySyncResult, error) {
 	t.Helper()
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	env["MODEL_GATEWAY_STATE_DIR"] = filepath.Join(home, ".claude", "model-gateway")
+	// Use the default state, as the parent does when it seeds the watched inputs.
 	env["CCP_CONFIG_DIR"] = filepath.Join(home, "proxy-config")
 	seen := map[string]bool{}
 	for _, key := range []string{"CODEX_GATEWAY_PORT", "CODEX_GATEWAY_WORKER_PORT", "CODEX_GATEWAY_PROXY_PORT"} {

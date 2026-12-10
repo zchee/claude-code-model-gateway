@@ -16,6 +16,7 @@ package launch
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
@@ -30,6 +31,8 @@ type Gateway struct {
 	StateDir string
 	// PublicPort is the supervisor's public port; the reading, the readiness probe and the status line all use it.
 	PublicPort uint16
+	// ProxyPort is the managed proxy listener; zero means no proxy ownership check.
+	ProxyPort uint16
 	// ProxyBinary is the proxy executable whose presence a start requires.
 	ProxyBinary string
 	// Executable is the absolute path a launch starts with the single argument serve-shim.
@@ -44,6 +47,8 @@ type Gateway struct {
 	Environ []string
 	// DrainTimeoutMS is CODEX_GATEWAY_DRAIN_TIMEOUT_MS as config reads it.
 	DrainTimeoutMS float64
+	// CheckLegacy checks for a conflicting legacy installation before lifecycle effects; nil means no check.
+	CheckLegacy func(context.Context) error
 	// Authority classifies holders and stops recorded processes of StateDir.
 	Authority ownership.Authority
 	// Lock is StateDir's lifecycle lock.
@@ -63,10 +68,66 @@ type Gateway struct {
 	// Log, Output and Error are the command's streams, as argscan routes them.
 	Log, Output, Error io.Writer
 	anchor             *configanchor.Anchor
+	// beforeSpawn is the admission check a native anchored launch repeats after its working directory and executable
+	// are prepared and again after the log is opened, immediately before the process starts.
+	beforeSpawn func() error
+}
+
+type spawnPreparationKey struct{}
+
+// WithSpawnPreparation returns a context under which a start that launches through an injected Spawn calls prepare
+// after the recovery journal, the startup-failure clearing, the generation and (for a resumed start) the start fence,
+// immediately before its final admission check and the Spawn call. A non-nil error from prepare ends the start
+// without a launch. A nil prepare does nothing.
+func WithSpawnPreparation(ctx context.Context, prepare func() error) context.Context {
+	return context.WithValue(ctx, spawnPreparationKey{}, prepare)
 }
 
 func (g Gateway) files() lifecycle.Files {
 	return (lifecycle.Files{StateDir: g.StateDir}).WithConfigAnchor(g.anchor)
+}
+
+func (g Gateway) checkLegacy(ctx context.Context) error {
+	if err := ctx.Err(); err != nil || g.CheckLegacy == nil {
+		return err
+	}
+	return g.CheckLegacy(ctx)
+}
+
+// CheckProxyOwner refuses a managed proxy listener unless it is vacant or proven to belong to the active state.
+func CheckProxyOwner(ctx context.Context, authority ownership.Authority, port uint16) error {
+	if port == 0 {
+		return ctx.Err()
+	}
+	owner, err := authority.ResolveReadOnly(ctx, "proxy", port)
+	if err != nil {
+		return fmt.Errorf("could not confirm the owner of :%d: %w", port, err)
+	}
+	if owner.Class != ownership.Unowned && owner.Class != ownership.Ours {
+		return fmt.Errorf("could not confirm the owner of :%d: %s", port, owner.Reason)
+	}
+	return ctx.Err()
+}
+
+// checkLaunch rechecks both endpoints after retirement and asynchronous waits. A public
+// listener, even our own, rules out spawning a second supervisor on that port.
+func (g Gateway) checkLaunch(ctx context.Context) error {
+	if g.CheckLegacy != nil && g.PublicPort != 0 {
+		owner, err := g.Authority.ResolveReadOnly(ctx, guardianRecord, g.PublicPort)
+		if err != nil {
+			return fmt.Errorf("could not confirm the owner of :%d: %w", g.PublicPort, err)
+		}
+		if owner.Class != ownership.Unowned {
+			return fmt.Errorf("refusing to launch on occupied port :%d: %s", g.PublicPort, owner.Reason)
+		}
+	}
+	if err := CheckProxyOwner(ctx, g.Authority, g.ProxyPort); err != nil {
+		return err
+	}
+	if err := g.checkLegacy(ctx); err != nil {
+		return err
+	}
+	return g.checkScope()
 }
 
 func (g Gateway) checkScope() error {
@@ -83,6 +144,9 @@ func (g Gateway) Start(ctx context.Context, req StartRequest) (Outcome, error) {
 	if g.anchor != nil {
 		g.Authority.Records = g.Authority.Records.WithConfigAnchor(g.anchor)
 		g.Shim.Authority = g.Authority
+	}
+	if err := g.checkLegacy(ctx); err != nil {
+		return Outcome{}, err
 	}
 	var outcome Outcome
 	err := g.Lock.With(ctx, func(ctx context.Context) error {
@@ -117,10 +181,22 @@ func (g Gateway) resumeStart(
 func (g Gateway) Stop(ctx context.Context) (string, error) {
 	// The lock is held from before the marker's publication until the result is known, and With releases it on every
 	// return, a panic included, before the caller sees the result.
+	if err := g.checkLegacy(ctx); err != nil {
+		return "", err
+	}
+	g.anchor = configanchor.From(ctx, g.StateDir)
+	g.Authority.Records = g.Authority.Records.WithConfigAnchor(g.anchor)
 	var result string
 	err := g.Lock.With(ctx, func(ctx context.Context) error {
+		if err := g.checkLegacy(ctx); err != nil {
+			return err
+		}
 		var err error
 		result, err = g.stop(ctx)
+		if checkErr := g.checkScope(); checkErr != nil {
+			result = ""
+			return checkErr
+		}
 		return err
 	})
 	return result, err

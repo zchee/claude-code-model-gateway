@@ -45,7 +45,7 @@ func TestLaunchGatewayWithSeparateWorkerHealthPort(t *testing.T) {
 	}
 	home := filepath.Join(base, "home")
 	project := filepath.Join(base, "project")
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	emptyBin := filepath.Join(base, "empty-bin")
 	for _, dir := range []string{home, project, filepath.Join(stateDir, "bin"), emptyBin} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

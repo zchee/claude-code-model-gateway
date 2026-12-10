@@ -26,7 +26,7 @@ func TestGatewayDirectoriesHaveSeparateRoles(t *testing.T) {
 	tests := map[string]struct {
 		goDir, legacyDir      bool
 		envHome, claudeConfig bool
-		stateOverride         bool
+		stateOverride         string
 	}{
 		"success: no installation is needed to resolve either role": {},
 		"success: only the Go directory exists and HOME takes precedence": {
@@ -35,8 +35,11 @@ func TestGatewayDirectoriesHaveSeparateRoles(t *testing.T) {
 		"success: only the legacy directory exists despite a config override": {
 			legacyDir: true, claudeConfig: true,
 		},
-		"success: both directories exist and state is elsewhere": {
-			goDir: true, legacyDir: true, envHome: true, claudeConfig: true, stateOverride: true,
+		"success: both directories exist and empty state uses Go home": {
+			goDir: true, legacyDir: true, envHome: true, claudeConfig: true,
+		},
+		"success: both directories exist and an independent override wins": {
+			goDir: true, legacyDir: true, envHome: true, claudeConfig: true, stateOverride: "state-override",
 		},
 	}
 	for name, tt := range tests {
@@ -55,9 +58,9 @@ func TestGatewayDirectoriesHaveSeparateRoles(t *testing.T) {
 			}
 			goHome := filepath.Join(home, ".claude", "claude-model-gateway")
 			legacyHome := filepath.Join(home, ".claude", "model-gateway")
-			state := legacyHome
-			if tt.stateOverride {
-				state = filepath.Join(root, "state-override")
+			state := goHome
+			if tt.stateOverride != "" {
+				state = filepath.Join(root, tt.stateOverride)
 				env["MODEL_GATEWAY_STATE_DIR"] = state
 			}
 			for path, makeDir := range map[string]bool{goHome: tt.goDir, legacyHome: tt.legacyDir} {
@@ -82,7 +85,7 @@ func TestGatewayDirectoriesHaveSeparateRoles(t *testing.T) {
 			}{
 				{"explicit Go home", goHome, r.GoGatewayHome},
 				{"explicit legacy home", legacyHome, r.LegacyGatewayHome},
-				{"current default install home", legacyHome, r.GatewayHome},
+				{"current default install home", goHome, r.GatewayHome},
 				{"effective state directory", state, r.StateDir},
 			}
 			for _, check := range checks {

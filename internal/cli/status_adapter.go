@@ -26,7 +26,6 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // readinessGateName is the one command that is given the interruptible read of the process input.
@@ -64,14 +63,15 @@ func adaptStatus(run func(context.Context, cmdctx.Call, *commandScan) int) func(
 			executable = func() (string, error) { return "", errNoExecutable }
 		}
 		call := cmdctx.Call{
-			Paths:      paths.New(inv.lookup, inv.home, inv.cwd),
-			Lookup:     inv.lookup,
-			Environ:    environ,
-			Executable: executable,
-			Version:    version.String,
-			Cwd:        inv.cwd,
-			Stdin:      inv.stdin,
-			Streams:    inv.streams,
+			Paths:         inv.paths,
+			AdmitStateDir: inv.admit,
+			Lookup:        inv.lookup,
+			Environ:       environ,
+			Executable:    executable,
+			Version:       version.String,
+			Cwd:           inv.cwd,
+			Stdin:         inv.stdin,
+			Streams:       inv.streams,
 		}
 		if inv.name == readinessGateName {
 			call.ReadInput = func(ctx context.Context) ([]byte, error) { return readFinite(ctx, inv.stdin) }

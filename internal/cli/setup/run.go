@@ -32,11 +32,11 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/cli/catalog"
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveshim"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/pins"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
@@ -69,6 +69,7 @@ type setupConfig struct {
 	home       string
 	stateDir   string
 	publicPort uint16
+	proxyPort  uint16
 	drainMS    float64
 	project    string
 	legacyPred func([]string) (string, string, bool)
@@ -86,29 +87,18 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 		return 1
 	}
 
-	anchor, err := configanchor.Observe(cfg.home)
+	call.Paths = call.Paths.WithStateDir(cfg.stateDir)
+	// The observation kept across the lifecycle wait is established, and the directories this command publishes
+	// into or keeps its default state in are created, under the short home lock before the wait.
+	// setup installs the stable binary into the Go gateway directory whatever the state directory is, so the
+	// bootstrap creates that directory too.
+	ctx, releaseHome, err := selfinstall.BootstrapInstallHome(ctx, call.Paths)
 	if err != nil {
-		gatewayHome, _ := call.Paths.GatewayHome()
-		writePrefixedText(errOut, formatInstallError(&fs.PathError{Op: "verify", Path: gatewayHome, Err: err}))
+		// A failed release of the short home lock leads a joined error; print it with its other cause on one line.
+		writePrefixedText(errOut, strings.ReplaceAll(formatInstallError(err), "\n", "; "))
 		return 1
 	}
-	defer func() { _ = anchor.Close() }()
-	ctx = configanchor.With(ctx, anchor)
-	eligible, err := selfinstall.EligibleIn(ctx, call.Paths)
-	if err != nil {
-		writePrefixedText(errOut, formatInstallError(err))
-		return 1
-	}
-	if !eligible {
-		writePrefixedText(errOut, migrate.LegacyInstallationMessage)
-		return 1
-	}
-	if cfg.stateDir == anchor.GatewayPath() && anchor.Gateway() == nil {
-		if err := selfinstall.InitializeHome(ctx, anchor); err != nil {
-			writePrefixedError(errOut, err)
-			return 1
-		}
-	}
+	defer releaseHome()
 
 	lock := lifecycle.Lock{StateDir: cfg.stateDir, PID: os.Getpid()}
 	if err := lock.With(ctx, func(lockCtx context.Context) error {
@@ -129,6 +119,12 @@ func runLocked(
 	logOut io.Writer,
 	errOut io.Writer,
 ) error {
+	// The evidence admitted here, under the lifecycle lock, is what the staging, handoff and installation checks
+	// compare against.
+	ctx, err := selfinstall.AdmitEvidence(ctx, call.Paths)
+	if err != nil {
+		return err
+	}
 	environ := callEnviron(call)
 	version := callVersion(call)
 
@@ -161,11 +157,14 @@ func runLocked(
 		}
 	}
 
-	stopped, err := lifecycle.Files{StateDir: cfg.stateDir}.StopMarkerPresent()
+	stopped, err := (lifecycle.Files{StateDir: cfg.stateDir}).WithConfigAnchor(configanchor.From(ctx, cfg.stateDir)).StopMarkerPresent()
 	if err != nil {
 		return err
 	}
 
+	if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+		return err
+	}
 	swap, err := stageAndInstallProxy(ctx, lc, cfg.stateDir, environ, stopped, logOut)
 	if err != nil {
 		return err
@@ -173,7 +172,12 @@ func runLocked(
 	if swap.close != nil {
 		defer swap.close()
 	}
+	// The admitted evidence is checked again before old proxy backups are removed and before a preserved stop
+	// reports success: staging and its version probes can outlast the admission.
 	sweep := func() error {
+		if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+			return err
+		}
 		if swap.sweep != nil {
 			return swap.sweep()
 		}
@@ -183,6 +187,9 @@ func runLocked(
 
 	if preserveWiring && stopped {
 		if err := sweep(); err != nil {
+			return err
+		}
+		if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
 			return err
 		}
 		_, _ = fmt.Fprintln(logOut, "Model Gateway updated; intentional stop preserved. Run start to resume.")
@@ -200,6 +207,12 @@ func runLocked(
 
 	var preserveRunning bool
 	if swap.needHandoff {
+		if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+			return err
+		}
+		if err := launch.CheckProxyOwner(ctx, authority, cfg.proxyPort); err != nil {
+			return err
+		}
 		preserveRunning, err = handoffGuardianRestart(ctx, lc, authority, cfg.stateDir, stableCmd, cfg.publicPort, cfg.drainMS, logOut)
 		if err != nil {
 			return err
@@ -236,6 +249,9 @@ func runLocked(
 		}
 	}
 	if err := configanchor.From(ctx, cfg.stateDir).CheckWorkerBirths(); err != nil {
+		return err
+	}
+	if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
 		return err
 	}
 	outcome, startErr := lc.Start(ctx, call, req, func(msg string) {
@@ -325,6 +341,10 @@ func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
 	if err != nil {
 		return setupConfig{}, err
 	}
+	proxyPort, err := serveshim.ProxyPort(call.Lookup)
+	if err != nil {
+		return setupConfig{}, err
+	}
 	drainMS := config.DrainTimeout.Get(call.Lookup)
 	if math.IsNaN(drainMS) || drainMS <= 0 {
 		drainMS = 30000
@@ -346,6 +366,7 @@ func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
 		home:       home,
 		stateDir:   stateDir,
 		publicPort: publicPort,
+		proxyPort:  proxyPort,
 		drainMS:    drainMS,
 		project:    project,
 		legacyPred: legacyPred,
@@ -357,6 +378,9 @@ func installAndPublish(ctx context.Context, call cmdctx.Call, home, version stri
 		if call.Executable != nil {
 			execPath, err := call.Executable()
 			if err != nil {
+				return err
+			}
+			if err := selfinstall.CheckAdmittedEvidence(pubCtx); err != nil {
 				return err
 			}
 			if execPath != "" {
@@ -547,7 +571,7 @@ func toWiringPins(in pins.Inputs) wiring.Pins {
 }
 
 func legacyPredicate(call cmdctx.Call) (func([]string) (string, string, bool), error) {
-	home, err := call.Paths.GatewayHome()
+	home, err := call.Paths.LegacyGatewayHome()
 	if err != nil {
 		return nil, err
 	}

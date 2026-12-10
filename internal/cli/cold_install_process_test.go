@@ -337,7 +337,7 @@ func TestColdInstallPath(t *testing.T) {
 		}
 		return stdout
 	}()
-	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}`
+	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup."}}`
 	if diff := gocmp.Diff(wantSessionStartJSON, strings.TrimSuffix(hookOut, "\n")); diff != "" {
 		t.Fatalf("cold session-start.sh output mismatch (-want +got):\n%s", diff)
 	}
@@ -361,7 +361,7 @@ func TestColdInstallPath(t *testing.T) {
 
 	publicPort := coldInstallTFreePort(t)
 	proxyPort := coldInstallTFreePort(t)
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	stableBin := filepath.Join(stateDir, "bin", "model-gateway")
 
 	envMap := map[string]string{
@@ -429,7 +429,7 @@ func TestColdInstallPath(t *testing.T) {
 				Records:   ownership.Store{Root: stateDir},
 				Processes: probe,
 				Probe:     &probe,
-				Legacy:    ownership.NodeGateway(stateDir, install.RegistryDirectories(regPaths)),
+				Legacy:    ownership.NodeGateway(filepath.Join(home, ".claude", "model-gateway"), install.RegistryDirectories(regPaths)),
 			},
 			Lock: lifecycle.Lock{StateDir: stateDir, PID: os.Getpid()},
 			Readiness: launch.Readiness{

@@ -361,6 +361,7 @@ func runChild(t *testing.T, mode string) {
 			t.Errorf("isolated helper HOME=%q, want %q", got, home)
 		}
 		wantAbsent(t, filepath.Join(home, ".claude", "model-gateway"))
+		wantAbsent(t, filepath.Join(home, ".claude", "claude-model-gateway"))
 		writeReport(t, true)
 		return
 	}

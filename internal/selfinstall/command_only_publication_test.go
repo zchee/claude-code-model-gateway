@@ -186,6 +186,7 @@ func TestCommandOnlyPublication(t *testing.T) {
 			if tt.pluginRoot {
 				p.PluginRoot = filepath.Join(h.root, "plugin")
 				p.Manifest = []byte(`{"name":"model-gateway","version":"` + cpeTVersion + `"}`)
+				p.CatalogPath = filepath.Join(h.stateOverride, "catalog.json")
 				if images, err := PublisherFiles(p); err != nil || len(images) != 3 || images[2].Path != h.breadcrumb {
 					t.Fatalf("fixture precondition: PublisherFiles() with a plugin root = %d images, %v; want three ending in %s", len(images), err, h.breadcrumb)
 				}

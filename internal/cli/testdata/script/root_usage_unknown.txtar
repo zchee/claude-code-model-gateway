@@ -46,6 +46,7 @@ stdout '^usage: model-gateway <command>\n'
 # Home lookup failure when default state dir is needed prints a single stderr diagnostic and exits 1.
 set-home-fail true
 env-unset MODEL_GATEWAY_STATE_DIR
+env-unset HOME
 ! model-gateway
 want-exit 1
 ! stdout .

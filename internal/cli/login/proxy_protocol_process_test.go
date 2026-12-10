@@ -408,10 +408,12 @@ func TestLoginProxyProtocol(t *testing.T) {
 					}
 					return entries
 				},
-				Executable: func() (string, error) { return filepath.Join(home, ".claude", "model-gateway", "model-gateway"), nil },
-				Version:    func() string { return loginTInstalled },
-				Cwd:        func() (string, error) { return project, nil },
-				Stdin:      stdinR,
+				Executable: func() (string, error) {
+					return filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway"), nil
+				},
+				Version: func() string { return loginTInstalled },
+				Cwd:     func() (string, error) { return project, nil },
+				Stdin:   stdinR,
 				ReadInput: func(context.Context) ([]byte, error) {
 					t.Errorf("ReadInput must not be called by login")
 					return nil, errors.New("login reads no gate input")

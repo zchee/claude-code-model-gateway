@@ -31,6 +31,8 @@ type homeLock struct {
 	registries []registryObservation
 }
 
+func inspectLegacyRuntime(*configanchor.Anchor) (bool, error) { return false, errors.ErrUnsupported }
+
 // readBoundedRegular returns errors.ErrUnsupported on non-Unix platforms.
 func readBoundedRegular(string, int64) ([]byte, bool, error) {
 	return nil, false, errors.ErrUnsupported
@@ -48,6 +50,9 @@ func acquireHomeLock(home, _ string, _ ...*configanchor.Anchor) (*homeLock, erro
 		err:    &fs.PathError{Op: "lock", Path: home, Err: errors.ErrUnsupported},
 	}
 }
+
+// homeLockBusy reports false on non-Unix platforms, where the home lock is unsupported.
+func homeLockBusy(error) bool { return false }
 
 // releaseHomeLock is a no-op on non-Unix platforms.
 func releaseHomeLock(*homeLock) error { return nil }

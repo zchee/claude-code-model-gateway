@@ -156,8 +156,10 @@ func TestHomeLockReleasedDespiteInheritedDescriptor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := cpeTNewHome(t)
 			sandbox := hlrTSandbox(t, h)
-			if tt.exit == hlrTWithdrawnUnderLock {
-				// Only the legacy launcher, not the configuration directories, should appear under lock.
+			if tt.exit == hlrTWithdrawnUnderLock || tt.exit == hlrTCheckErrorUnderLock {
+				// Only the legacy launcher or the migration history, not the directories that hold them, should
+				// appear under lock: a legacy gateway home that appears after the anchor observed the home is a
+				// topology change, which the anchor refuses before the check the row is about can run.
 				sinsTMkdir(t, filepath.Dir(h.gatewayHome), 0o700)
 				sinsTMkdir(t, h.gatewayHome, 0o700)
 			}
@@ -792,7 +794,7 @@ func hlrTTakerChild(t testing.TB, args []string) {
 	home := env["HOME"]
 	// Before any call, every path the child is given, and the gateway home it publishes into, must lie inside its
 	// sandbox.
-	gatewayHome, err := resolver.GatewayHome()
+	gatewayHome, err := resolver.LegacyGatewayHome()
 	if err != nil {
 		t.Fatal(err)
 	}

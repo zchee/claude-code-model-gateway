@@ -21,6 +21,7 @@ import (
 	json "encoding/json/v2"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -41,7 +42,12 @@ func TestToolSchemaEngineQuirkHTTPRefusal(t *testing.T) {
 			t.Errorf("local status %d, HTTP %d %v, forwardable body %q, refusal (-want +got): %s", out.LocalStatus, w.Code, w.Header(), out.Body, diff)
 		}
 	})
-	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, nil)
+	// The worker refuses a home below a symbolic link, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := gatewaytest.NewEnv(home, nil, nil, nil)
 	var contacts atomic.Int32
 	upstream := env.StartUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		contacts.Add(1)
@@ -80,7 +86,12 @@ func TestToolSchemaEngineQuirkHTTPRefusal(t *testing.T) {
 // The client reply and matching trace need response usage and telemetry wired into the running worker.
 func TestSentryOriginalBytesOverHTTP(t *testing.T) {
 	const body = `{ "model": "claude-gpt-5.6-sol", "max_tokens":1, "messages":[{"role":"assistant","content":"prior"},{"role":"user","content":"next"}] }`
-	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, map[string]string{"CODEX_GATEWAY_COMPACT_TRIGGER": "100", "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1"})
+	// The worker refuses a home below a symbolic link, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := gatewaytest.NewEnv(home, nil, nil, map[string]string{"CODEX_GATEWAY_COMPACT_TRIGGER": "100", "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1"})
 	spans := make(chan map[string]string, 1)
 	env["CODEX_GATEWAY_TELEMETRY_ENDPOINT"] = env.StartUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var batch struct {

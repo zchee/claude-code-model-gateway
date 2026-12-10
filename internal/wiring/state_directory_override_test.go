@@ -294,7 +294,7 @@ func stateDirTNewFixture(t *testing.T, window stateDirTWindowCase) *stateDirTFix
 	stateDirTWriteNew(t, filepath.Join(project, ".claude", "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"`+stateDirTSharedURL+`"}}`+"\n")
 	stateDirTWriteNew(t, filepath.Join(home, ".claude", "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"`+stateDirTUserURL+`"}}`+"\n")
 
-	defaultPath := filepath.Join(home, ".claude", "model-gateway")
+	defaultPath := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.Mkdir(defaultPath, 0o700); err != nil {
 		t.Fatalf("create the default state directory: %v", err)
 	}
@@ -383,7 +383,7 @@ func stateDirTOverride(t *testing.T, fx *stateDirTFixture) *os.Root {
 // mode, to hold the same names, and to hold each file with the same identity, mode and bytes as before the call.
 func stateDirTAssertDefaultUnchanged(t *testing.T, fx *stateDirTFixture) {
 	t.Helper()
-	dir, err := os.Lstat(filepath.Join(fx.home, ".claude", "model-gateway"))
+	dir, err := os.Lstat(filepath.Join(fx.home, ".claude", "claude-model-gateway"))
 	if err != nil {
 		t.Errorf("lstat the default state directory: %v", err)
 		return
@@ -615,7 +615,7 @@ func TestStateDirectoryOverride(t *testing.T) {
 						}
 					}
 				}
-				launcher := filepath.Join(fx.home, ".claude", "model-gateway", "bin", "model-gateway")
+				launcher := filepath.Join(fx.home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 				want := map[string][]string{"SessionStart": {launcher}, "UserPromptSubmit": {launcher}}
 				if diff := gocmp.Diff(want, got); diff != "" {
 					t.Errorf("readiness hook commands (-want +got):\n%s", diff)

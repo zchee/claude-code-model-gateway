@@ -69,6 +69,7 @@ func legacyTestPluginPublication(h *cpeTHome) Publication {
 	p := h.publication()
 	p.PluginRoot = filepath.Join(h.root, "plugin")
 	p.Manifest = []byte(`{"name":"model-gateway","version":"` + cpeTVersion + `"}`)
+	p.CatalogPath = filepath.Join(h.stateOverride, "catalog.json")
 	return p
 }
 
@@ -82,6 +83,8 @@ func TestPublisherRefusesNodeEvidenceWithHistory(t *testing.T) {
 		"success: both exact Go images leave the home eligible": {launcher: cpeTGoCommand, updater: cpeTGoUpdater},
 		"error: pinned Node command alone":                      {launcher: cpeTNodeCommand, wantLegacy: true},
 		"error: pinned Node updater alone":                      {updater: cpeTNodeUpdater, wantLegacy: true},
+		"error: former Go command alone":                        {launcher: cpeTFormerGoCommand, wantInput: cpeTInputLauncher},
+		"error: former Go updater alone":                        {updater: cpeTFormerGoUpdater, wantInput: cpeTInputUpdater},
 		"error: unknown command alone":                          {launcher: cpeTUnknown, wantInput: cpeTInputLauncher},
 		"error: unknown updater alone":                          {updater: cpeTUnknown, wantInput: cpeTInputUpdater},
 		"error: command cannot be read as a regular file":       {launcher: cpeTDirectory, wantInput: cpeTInputLauncher},

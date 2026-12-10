@@ -236,13 +236,17 @@ func TestStatusRegressionInstallRoot(t *testing.T) {
 		wantConflict bool
 	}{
 		// Rejects a sample with no install root when the call has no plugin root (every Node gateway is then left
-		// unidentified) and one that falls back to the working directory: the standalone install is the validated
-		// gateway home, and this holder runs from it.
-		"success: without a plugin root, the Node gateway of the gateway home is this install's": {
+		// unidentified) and one that falls back to the working directory or Go state instead of the legacy home.
+		"success: without a plugin root, the Node gateway of the legacy home is this install's": {
 			setup: func(_ *testing.T, f *statCoreTFixture) string {
 				return filepath.Join(f.home, ".claude", "model-gateway")
 			},
 			want: ownership.LegacyNode,
+		},
+		"success: the Go sibling is not an implicit Node install root": {
+			setup:        func(_ *testing.T, f *statCoreTFixture) string { return f.state },
+			want:         ownership.Foreign,
+			wantConflict: true,
 		},
 		// Rejects a sample with no install root when the call has no plugin root: the holder then stays unidentified,
 		// and the report has no conflict line to print, whatever it does with the snapshot.
@@ -253,7 +257,7 @@ func TestStatusRegressionInstallRoot(t *testing.T) {
 			want:         ownership.Foreign,
 			wantConflict: true,
 		},
-		// Rejects a sample that ignores the plugin root in the call's environment and keeps the gateway home.
+		// Rejects a sample that ignores the plugin root in the call's environment and keeps the legacy home.
 		"success: a plugin root in the environment decides that its own Node gateway is this install's": {
 			setup: func(_ *testing.T, f *statCoreTFixture) string {
 				root := filepath.Join(f.root, "plugin", "model-gateway")
@@ -262,8 +266,8 @@ func TestStatusRegressionInstallRoot(t *testing.T) {
 			},
 			want: ownership.LegacyNode,
 		},
-		// Rejects a sample that counts the gateway home as this install's beside a plugin root in the environment.
-		"success: with a plugin root in the environment, the Node gateway of the gateway home is foreign": {
+		// Rejects a sample that counts the legacy home as this install's beside a plugin root in the environment.
+		"success: with a plugin root in the environment, the Node gateway of the legacy home is foreign": {
 			setup: func(_ *testing.T, f *statCoreTFixture) string {
 				f.env["CLAUDE_PLUGIN_ROOT"] = filepath.Join(f.root, "plugin", "model-gateway")
 				return filepath.Join(f.home, ".claude", "model-gateway")

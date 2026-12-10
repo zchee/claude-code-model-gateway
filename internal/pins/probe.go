@@ -45,6 +45,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // File names below the state directory, as the source names them (lib/runtime.js:544-545,
@@ -83,6 +84,10 @@ type ProbeOptions struct {
 	Timeout    time.Duration
 	TTL        time.Duration
 }
+
+// OverridesPath names the saved pin overrides below stateDir with the components of stateDir as
+// supplied, so the path a caller reports is the file the readers and the publisher of this package use.
+func OverridesPath(stateDir string) string { return paths.StateChildPath(stateDir, overridesFile) }
 
 // ReadInputs loads complete normalized CLI pin state, including retirement history and native catalog candidates.
 func ReadInputs(stateDir string) (Inputs, error) {
@@ -312,7 +317,7 @@ func readStateFile(path string) (data []byte, found bool, err error) {
 // readOverrides returns the valid saved overrides in alias order. A missing, malformed, null or
 // non-object document has none.
 func readOverrides(stateDir string) (ordered[string], error) {
-	data, found, err := readStateFile(filepath.Join(stateDir, overridesFile))
+	data, found, err := readStateFile(OverridesPath(stateDir))
 	if err != nil || !found {
 		return nil, err
 	}
@@ -332,7 +337,7 @@ func readOverrides(stateDir string) (ordered[string], error) {
 // readCandidates returns the native catalog rows the shared reader keeps, in row order, with their
 // lifecycle when it is a string.
 func readCandidates(stateDir string) ([]Candidate, error) {
-	raw, _, err := modeldata.Read(filepath.Join(stateDir, catalogFile))
+	raw, _, err := modeldata.Read(paths.StateChildPath(stateDir, catalogFile))
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +422,7 @@ func publish(ctx context.Context, stateDir, name string, data []byte) error {
 		if err != nil {
 			return err
 		}
-		stagePath := filepath.Join(stateDir, atomicfile.StagingDirName)
+		stagePath := paths.StateChildPath(stateDir, atomicfile.StagingDirName)
 		guard := func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -508,7 +513,7 @@ type detectionRecord struct {
 // whose timestamp JavaScript's Number cannot convert, reads as no record.
 func readDetected(stateDir string) (detectionRecord, error) {
 	var rec detectionRecord
-	data, found, err := readStateFile(filepath.Join(stateDir, detectedFile))
+	data, found, err := readStateFile(paths.StateChildPath(stateDir, detectedFile))
 	if err != nil || !found {
 		return rec, err
 	}

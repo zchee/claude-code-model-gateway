@@ -48,7 +48,6 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/pickerguard"
@@ -214,26 +213,20 @@ func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
 		return 1
 	}
 	stateDir = filepath.Clean(stateDir)
+	call.Paths = call.Paths.WithStateDir(stateDir)
 
-	home, err := call.Paths.HomeDir()
-	if err != nil {
+	if _, err := call.Paths.HomeDir(); err != nil {
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
 		return 1
 	}
-	anchor, err := configanchor.Observe(home)
+	// The observation kept across the lifecycle wait is established, and the directories this command publishes
+	// into or keeps its default state in are created, under the short home lock before the wait.
+	ctx, releaseHome, err := selfinstall.BootstrapHome(ctx, call.Paths)
 	if err != nil {
-		gatewayHome, _ := call.Paths.GatewayHome()
-		_, _ = fmt.Fprintf(errStream, "model-gateway: %s\n", formatInstallError(&fs.PathError{Op: "verify", Path: gatewayHome, Err: err}))
+		writeSingleError(errStream, formatInstallError(err))
 		return 1
 	}
-	defer func() { _ = anchor.Close() }()
-	ctx = configanchor.With(ctx, anchor)
-	if stateDir == anchor.GatewayPath() && anchor.Gateway() == nil {
-		if err := selfinstall.InitializeHome(ctx, anchor); err != nil {
-			_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
-			return 1
-		}
-	}
+	defer releaseHome()
 
 	lock := lifecycle.Lock{StateDir: stateDir, PID: os.Getpid(), Timeout: lc.LockTimeout}
 	exitCode := 0
@@ -258,7 +251,11 @@ func runLocked(
 	outStream io.Writer,
 	errStream io.Writer,
 ) int {
-	stopped, stopErr := lifecycle.Files{StateDir: stateDir}.StopMarkerPresent()
+	if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+		writeSingleError(errStream, formatInstallError(err))
+		return 1
+	}
+	stopped, stopErr := (lifecycle.Files{StateDir: stateDir}).WithConfigAnchor(configanchor.From(ctx, stateDir)).StopMarkerPresent()
 	if stopErr != nil {
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", stopErr)
 		return 1
@@ -266,16 +263,6 @@ func runLocked(
 	if stopped {
 		_, _ = io.WriteString(errStream, stoppedMsg)
 		return 0
-	}
-
-	allowed, eligErr := selfinstall.EligibleIn(ctx, call.Paths)
-	if eligErr != nil {
-		_, _ = fmt.Fprintf(errStream, "model-gateway: %s\n", formatInstallError(eligErr))
-		return 1
-	}
-	if !allowed {
-		_, _ = io.WriteString(errStream, migrate.LegacyInstallationMessage+"\n")
-		return 1
 	}
 
 	pinData, _ := pins.ReadInputs(stateDir)
@@ -519,6 +506,9 @@ func runLocked(
 			restarted  bool
 			restartErr error
 		)
+		if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+			return abortAfterBuffer(err)
+		}
 		if lc.RestartProxy != nil {
 			restarted, restartErr = lc.RestartProxy(ctx, effCall, servingVer)
 		} else {
@@ -551,6 +541,9 @@ func runLocked(
 	var startErr error
 	if lc.Start != nil {
 		if err := stateAnchor.CheckWorkerBirths(); err != nil {
+			return abortAfterBuffer(err)
+		}
+		if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
 			return abortAfterBuffer(err)
 		}
 		outcome, startErr = lc.Start(ctx, effCall, req, staleNoticeFn)
@@ -890,6 +883,15 @@ func readServingMarker(stateDir string) (string, bool) {
 	return extractSemverTriple(trimmed), extractSemverTriple(trimmed) != ""
 }
 
+// restartProxyAuthorityKey carries a func(ownership.Authority) ownership.Authority that the version-change handoff
+// applies once to the authority it builds, before it classifies either endpoint.
+type restartProxyAuthorityKey struct{}
+
+// restartProxyForVersionChange retires an outdated managed proxy so the running supervisor restarts it. Both endpoints
+// are classified read-only before the first effect: an occupied public or proxy port whose holder is not proven to
+// belong to this state root, or an observation that fails, refuses without signalling anything. The legacy evidence
+// is checked again immediately before the proxy is signalled, and the stop acts only on the record the
+// classification approved.
 func restartProxyForVersionChange(ctx context.Context, call cmdctx.Call, stateDir string) (bool, error) {
 	// Do not overwrite proxy-serving-version.txt here; concurrent supervisor writes own that marker.
 	proxyPort, ok := parseValidPort(config.ProxyPort.Get(call.Lookup))
@@ -901,28 +903,43 @@ func restartProxyForVersionChange(ctx context.Context, call cmdctx.Call, stateDi
 		Probe:   new(procinfo.New(call.Lookup)),
 		Legacy:  legacyPredicateFromPaths(call.Paths),
 	}
-	if tcpPortListening(ctx, proxyPort) {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		owner, err := authority.Resolve(ctx, "proxy", proxyPort)
-		if ctx.Err() != nil {
-			return false, ctx.Err()
+	if adjust, _ := ctx.Value(restartProxyAuthorityKey{}).(func(ownership.Authority) ownership.Authority); adjust != nil {
+		authority = adjust(authority)
+	}
+	classify := func(name string, port uint16) (ownership.Owner, error) {
+		owner, err := authority.ResolveReadOnly(ctx, name, port)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return owner, ctxErr
 		}
 		if err != nil {
-			return false, nil
+			return owner, fmt.Errorf("could not confirm the owner of :%d: %w", port, err)
 		}
-		switch owner.Class {
-		case ownership.Ours:
+		if owner.Class != ownership.Ours && owner.Class != ownership.Unowned {
+			return owner, fmt.Errorf("could not confirm the owner of :%d: %s", port, owner.Reason)
+		}
+		return owner, nil
+	}
+	publicPort, publicValid := parseValidPort(config.PublicPort.Get(call.Lookup))
+	if publicValid {
+		if _, err := classify("guardian", publicPort); err != nil {
+			return false, err
+		}
+	}
+	if tcpPortListening(ctx, proxyPort) {
+		owner, err := classify("proxy", proxyPort)
+		if err != nil {
+			return false, err
+		}
+		if owner.Class == ownership.Ours {
+			if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+				return false, err
+			}
 			if stopErr := authority.Stop(ctx, "proxy", owner.Record); stopErr != nil {
 				if ctx.Err() != nil {
 					return false, ctx.Err()
 				}
 				return false, nil
 			}
-		case ownership.Unowned:
-		default:
-			return false, nil
 		}
 	} else if ctx.Err() != nil {
 		return false, ctx.Err()
@@ -931,8 +948,7 @@ func restartProxyForVersionChange(ctx context.Context, call cmdctx.Call, stateDi
 	if err != nil || !exited {
 		return false, err
 	}
-	publicPort, ok := parseValidPort(config.PublicPort.Get(call.Lookup))
-	if !ok {
+	if !publicValid {
 		return false, nil
 	}
 	supOwner, err := authority.Resolve(ctx, "guardian", publicPort)
@@ -990,7 +1006,7 @@ func parseValidPort(value float64) (uint16, bool) {
 }
 
 func legacyPredicateFromPaths(resolver paths.Resolver) func([]string) (string, string, bool) {
-	home, err := resolver.GatewayHome()
+	home, err := resolver.LegacyGatewayHome()
 	if err != nil || !filepath.IsAbs(home) {
 		return nil
 	}

@@ -54,7 +54,12 @@ func (g Gateway) stop(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := publishUnderFence(ctx, fence.Acquire, lifecycle.Files{StateDir: g.StateDir}.Stop); err != nil {
+	if err := publishUnderFence(ctx, fence.Acquire, func() error {
+		if err := g.checkLegacy(ctx); err != nil {
+			return err
+		}
+		return g.files().Stop()
+	}); err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
@@ -73,6 +78,9 @@ func (g Gateway) stop(ctx context.Context) (string, error) {
 		if resolveErr != nil {
 			owner = unidentifiedOwner(g.PublicPort, owner.PID)
 		}
+	}
+	if err := g.checkLegacy(ctx); err != nil {
+		return "", err
 	}
 	switch owner.Class {
 	case ownership.Foreign, ownership.LegacyNode:
@@ -113,6 +121,10 @@ func (g Gateway) refuse(reason string) string {
 // error is returned as it is. The caller is checked again after the refusal is written and after it is journaled.
 func (g Gateway) stopSelf(ctx context.Context, reason string) (string, error) {
 	token, err := controlauth.ReadToken(filepath.Join(g.StateDir, "control-token"))
+	// The token was read by pathname: the bound state directory is checked before the token is used.
+	if scopeErr := g.checkScope(); scopeErr != nil {
+		return "", scopeErr
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", ctxErr
 	}
@@ -150,7 +162,7 @@ func (g Gateway) stopSelf(ctx context.Context, reason string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	lifecycle.Files{StateDir: g.StateDir}.Record("stop-owner-unknown", map[string]any{"component": "stop", "pid": os.Getpid(), "outcome": "owner-unknown"})
+	g.files().Record("stop-owner-unknown", map[string]any{"component": "stop", "pid": os.Getpid(), "outcome": "owner-unknown"})
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -350,7 +362,7 @@ func (g Gateway) requestedFor(op, name string, exp procinfo.Record) {
 	if name == guardianRecord {
 		component = "supervisor"
 	}
-	lifecycle.Files{StateDir: g.StateDir}.Record(op+"-"+component+"-stop-requested", map[string]any{
+	g.files().Record(op+"-"+component+"-stop-requested", map[string]any{
 		"component": "controller",
 		"pid":       os.Getpid(),
 		"child":     map[string]any{"component": component, "pid": exp.PID},

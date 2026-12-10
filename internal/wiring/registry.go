@@ -452,7 +452,13 @@ func (s Store) registered(ctx context.Context) (bool, error) {
 // Concurrent updates to the project registry are last-writer-wins, matching the source
 // (lib/settings-wiring.js:201-253,317-331).
 func (s Store) RecordProject() error {
-	_, err := s.recordProject(context.Background())
+	return s.RecordProjectContext(context.Background())
+}
+
+// RecordProjectContext is [Store.RecordProject] under the caller's ctx: an ended ctx stops it before each read and
+// immediately before the registry replacement, and a replacement already invoked decides the result on its own.
+func (s Store) RecordProjectContext(ctx context.Context) error {
+	_, err := s.recordProject(ctx)
 	return err
 }
 

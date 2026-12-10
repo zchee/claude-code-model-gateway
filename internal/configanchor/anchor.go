@@ -53,8 +53,8 @@ func (a *Anchor) Home() *os.File { return a.current.home }
 // Config returns the borrowed configuration directory, or nil when it was absent.
 func (a *Anchor) Config() *os.File { return a.current.config }
 
-// Gateway returns the borrowed active-state directory, still in the shared layout.
-func (a *Anchor) Gateway() *os.File { return a.LegacyGateway() }
+// Gateway returns the borrowed default Go state directory, or nil when it was absent.
+func (a *Anchor) Gateway() *os.File { return a.GoGateway() }
 
 // GoGateway returns the borrowed Go-only directory, or nil when it was absent.
 func (a *Anchor) GoGateway() *os.File { return a.current.goGateway.file }
@@ -66,7 +66,7 @@ func (a *Anchor) LegacyGateway() *os.File { return a.current.legacyGateway.file 
 func (a *Anchor) Linked() bool { return a.current.link != nil }
 
 // GatewayPath returns the public normal state path supplied by the home resolver.
-func (a *Anchor) GatewayPath() string { return a.LegacyGatewayPath() }
+func (a *Anchor) GatewayPath() string { return a.GoGatewayPath() }
 
 // GoGatewayPath returns the public Go-only directory path.
 func (a *Anchor) GoGatewayPath() string {
@@ -80,7 +80,7 @@ func (a *Anchor) LegacyGatewayPath() string {
 
 // PhysicalGateway returns the name for pathname handoff, not for parent-owned writes.
 // Callers must revalidate immediately before handoff and after synchronous return.
-func (a *Anchor) PhysicalGateway() string { return a.PhysicalLegacyGateway() }
+func (a *Anchor) PhysicalGateway() string { return a.PhysicalGoGateway() }
 
 // PhysicalGoGateway returns the Go-only path through the observed physical configuration route.
 func (a *Anchor) PhysicalGoGateway() string { return a.physicalChild(paths.GoGatewayDirName) }

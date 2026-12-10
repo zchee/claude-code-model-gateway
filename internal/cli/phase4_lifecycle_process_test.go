@@ -66,6 +66,7 @@ func cliPhase4RunShimChild() int {
 	wantPort := os.Getenv("PHASE4_SHIM_PORT")
 	upstreamURL := os.Getenv("PHASE4_SHIM_UPSTREAM")
 	ver := os.Getenv("PHASE4_SHIM_VERSION")
+	healthTrace := os.Getenv("PHASE4_SHIM_HEALTH_TRACE")
 	if stateDir == "" || wantPort == "" || ver == "" {
 		_, _ = io.WriteString(os.Stderr, "phase4 shim child requires stateDir, port, and version\n")
 		return 1
@@ -131,6 +132,18 @@ func cliPhase4RunShimChild() int {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/healthz":
+				if healthTrace != "" {
+					trace, err := os.OpenFile(healthTrace, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					_, writeErr := io.WriteString(trace, "health\n")
+					if err := errors.Join(writeErr, trace.Close()); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q,"supervisorVersion":%q,"models":1,"proxyRecovery":true,"supervisorPid":%d}`, ver, ver, os.Getpid())
 			case "/v1/models":
@@ -227,7 +240,7 @@ type cliPhase4ShimProc struct {
 	join   func() error
 }
 
-func cliPhase4StartShimProc(t *testing.T, root, stateDir, wantPort, upstreamURL, ver string) (*cliPhase4ShimProc, func()) {
+func cliPhase4StartShimProc(t *testing.T, root, stateDir, wantPort, upstreamURL, ver string, healthTrace ...string) (*cliPhase4ShimProc, func()) {
 	t.Helper()
 	binDir, err := os.MkdirTemp(root, "phase4-shim-*")
 	if err != nil {
@@ -242,6 +255,9 @@ func cliPhase4StartShimProc(t *testing.T, root, stateDir, wantPort, upstreamURL,
 		"PHASE4_SHIM_UPSTREAM":  upstreamURL,
 		"PHASE4_SHIM_VERSION":   ver,
 	})
+	if len(healthTrace) != 0 {
+		env["PHASE4_SHIM_HEALTH_TRACE"] = healthTrace[0]
+	}
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -381,7 +397,7 @@ func TestPhase4ShimStateConsistentAcrossCommands(t *testing.T) {
 	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	exe := filepath.Join(stateDir, "bin", "model-gateway")
 	cliPhase4WriteFile(t, exe, "#!/bin/sh\necho "+testVer+"\n", 0o700)
 	if err := os.MkdirAll(project, 0o700); err != nil {
@@ -458,7 +474,7 @@ func TestPhase4InstalledRecoveryAndSetupLifecycle(t *testing.T) {
 	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	exe := filepath.Join(stateDir, "bin", "model-gateway")
 	cliPhase4WriteFile(t, exe, "#!/bin/sh\necho "+testVer+"\n", 0o700)
 	if err := os.MkdirAll(project, 0o700); err != nil {
@@ -747,6 +763,10 @@ func TestPhase4InstalledRecoveryAndSetupLifecycle(t *testing.T) {
 		t.Fatalf("resumed stream missing body: %q", body)
 	}
 
+	// The proxy swap makes setup hand off, and a handoff refuses a proxy port held by a listener it cannot prove its
+	// own, such as this in-process upstream. The shim reaches the upstream through PHASE4_SHIM_UPSTREAM, so the
+	// configured proxy port moves to a reserved vacant one for the upgrade.
+	gtEnv["CODEX_GATEWAY_PROXY_PORT"] = strconv.Itoa(gatewaytest.ReservePort(t, os.TempDir()))
 	var upgLog, upgOut, upgErr bytes.Buffer
 	upgCode := cliSetup.Run(cliSetup.WithLifecycle(t.Context(), makeSetupLC(proxyV2)), cliPhase4BuildCall(gtEnv, home, project, exe, testVer, nil, &upgLog, &upgOut, &upgErr), false)
 	if diff := gocmp.Diff(0, upgCode); diff != "" {

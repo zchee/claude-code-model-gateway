@@ -106,7 +106,7 @@ func TestEnsureNoticeAggregation(t *testing.T) {
 	}{
 		"success: multiple notices aggregate into single JSON document without trailing LF": {
 			setup: func(t *testing.T, root string, _ cmdctx.Call) {
-				stateDir := filepath.Join(root, "home", ".claude", "model-gateway")
+				stateDir := filepath.Join(root, "home", ".claude", "claude-model-gateway")
 				proxyBin := filepath.Join(stateDir, "bin", "claude-code-proxy")
 				if err := os.MkdirAll(filepath.Dir(proxyBin), 0o700); err != nil {
 					t.Fatal(err)
@@ -129,7 +129,7 @@ func TestEnsureNoticeAggregation(t *testing.T) {
 		},
 		"success: already wired healthy path with no notices emits lines without systemMessage": {
 			setup: func(t *testing.T, root string, _ cmdctx.Call) {
-				stateDir := filepath.Join(root, "home", ".claude", "model-gateway")
+				stateDir := filepath.Join(root, "home", ".claude", "claude-model-gateway")
 				proxyBin := filepath.Join(stateDir, "bin", "claude-code-proxy")
 				if err := os.MkdirAll(filepath.Dir(proxyBin), 0o700); err != nil {
 					t.Fatal(err)

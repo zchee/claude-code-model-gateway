@@ -35,7 +35,11 @@ const prefixInPath = "x: model-gateway: y"
 // read, so that no wiring of the command reads another one.
 func runServeWorker(t *testing.T, state string) (status int, stdout, stderr string) {
 	t.Helper()
-	home := t.TempDir()
+	// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("MODEL_GATEWAY_STATE_DIR", state)
 	env := map[string]string{"HOME": home, "MODEL_GATEWAY_STATE_DIR": state}
 	lookup := func(key string) (string, bool) {
@@ -97,7 +101,11 @@ func TestServeCommandsPrintPathsUnchanged(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for command, run := range commands {
 				t.Run(command, func(t *testing.T) {
-					state, want := tc.prepare(t, t.TempDir())
+					dir, err := filepath.EvalSymlinks(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					state, want := tc.prepare(t, dir)
 					status, stdout, stderr := run(t, state)
 					if diff := gocmp.Diff(1, status); diff != "" {
 						t.Errorf("exit status mismatch (-want +got):\n%s", diff)

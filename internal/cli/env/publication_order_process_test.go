@@ -60,11 +60,11 @@ func TestEnvPublicationOrder(t *testing.T) {
 
 		"error: launcher publication failure aborts before registry, pin refresh, or settings edits": func(t *testing.T) {
 			f := envCLITNewFixture(t)
-			f.mkdir(t, f.gatewayHome, 0o700)
-			if err := os.Chmod(f.gatewayHome, 0o500); err != nil {
+			f.mkdir(t, f.legacyHome, 0o700)
+			if err := os.Chmod(f.legacyHome, 0o500); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = os.Chmod(f.gatewayHome, 0o700) })
+			t.Cleanup(func() { _ = os.Chmod(f.legacyHome, 0o700) })
 			const initialLocal = `{"theme":"dark"}` + "\n"
 			f.writeFile(t, f.localSettings, initialLocal, 0o600)
 

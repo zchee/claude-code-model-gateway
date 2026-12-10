@@ -492,7 +492,7 @@ func assignEnv(doc *document, file string, block []Entry) error {
 }
 
 // ownedSocketValues returns every ANTHROPIC_UNIX_SOCKET value the gateway itself could have written:
-// the store's resolved socket path, the source's default gateway.sock under the gateway home and
+// the store's resolved socket path, the default gateway.sock under the Node and Go homes and
 // state directory (lib/runtime.js:16,47-49), any CODEX_GATEWAY_SOCKET_PATH override, and the Windows
 // named pipe.
 func (s Store) ownedSocketValues() []string {
@@ -505,7 +505,10 @@ func (s Store) ownedSocketValues() []string {
 	if v, err := s.Paths.SocketPath(); err == nil {
 		add(v)
 	}
-	if home, err := s.Paths.GatewayHome(); err == nil {
+	if home, err := s.Paths.LegacyGatewayHome(); err == nil {
+		add(filepath.Join(home, "gateway.sock"))
+	}
+	if home, err := s.Paths.GoGatewayHome(); err == nil {
 		add(filepath.Join(home, "gateway.sock"))
 	}
 	if dir, err := s.Paths.StateDir(); err == nil {
@@ -568,7 +571,7 @@ func (s Store) recordIfProject(scope string) error {
 // verified direct assignment only, never the preparatory migration of the shared file.
 func (s Store) writeEnv(scope string, removeAll bool) ([]EditResult, error) {
 	if removeAll {
-		return s.removeEnv(scope)
+		return s.removeEnv(context.Background(), scope)
 	}
 	// A committed project settings.json with gateway keys outranks the user file, so migrate it even for a
 	// user-scope write. This write is explicit, so a migrated compatibility URL becomes the gateway URL.
@@ -651,11 +654,21 @@ func (s Store) writeProjectSettings(file string, change func(*document) error) (
 	}, veto)
 }
 
+// RemoveEnvContext is the removal of [Store.EditEnv] under the caller's ctx: an ended ctx stops it before the direct
+// target is resolved, immediately before each settings replacement starts and at every run of the replacement's edit.
+// A target already verified is returned with the error and is not rolled back.
+func (s Store) RemoveEnvContext(ctx context.Context, scope string) ([]EditResult, error) {
+	if scope != "project" && scope != "user" {
+		return nil, fmt.Errorf("wiring scope %q is neither project nor user", scope)
+	}
+	return s.removeEnv(ctx, scope)
+}
+
 // removeEnv removes the gateway's wiring from the scope's settings file and, for the project scope, then from the
 // shared project file. When the shared removal fails, the verified result of the direct target is returned with
 // the error and the direct target is not rolled back.
-func (s Store) removeEnv(scope string) ([]EditResult, error) {
-	file, err := s.settingsPath(scope)
+func (s Store) removeEnv(ctx context.Context, scope string) ([]EditResult, error) {
+	file, err := s.settingsPathContext(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -663,13 +676,13 @@ func (s Store) removeEnv(scope string) ([]EditResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	direct, err := s.removeFromTargetFile(scope, file, forms)
+	direct, err := s.removeFromTargetFile(ctx, scope, file, forms)
 	if err != nil {
 		return nil, err
 	}
 	results := []EditResult{direct}
 	if scope == "project" {
-		shared, listed, err := s.removeFromSharedProjectFile(forms)
+		shared, listed, err := s.removeFromSharedProjectFile(ctx, forms)
 		if err != nil {
 			return results, err
 		}
@@ -686,7 +699,7 @@ func (s Store) removeEnv(scope string) ([]EditResult, error) {
 // missing file is never created; it is still the target the removal inspected, so its result is unchanged. The
 // result's Changed and PreservedPins come from the attempt the settings writer committed, and it is returned only
 // after a changed file's readback verified.
-func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditResult, error) {
+func (s Store) removeFromTargetFile(ctx context.Context, scope, file string, forms hookForms) (EditResult, error) {
 	var userFile string
 	checkUser := isProjectScope(scope)
 	if checkUser {
@@ -713,7 +726,7 @@ func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditRe
 		final     document
 		preserved []string
 	)
-	changed, err := s.writeSettingsInfo(file, func(doc *document, openInfo fs.FileInfo) error {
+	changed, err := s.writeSettingsCheckedContext(ctx, file, func(doc *document, openInfo fs.FileInfo) error {
 		// The writer may run this edit again after another writer changed the file; only the attempt it
 		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
 		preserved = nil
@@ -742,7 +755,7 @@ func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditRe
 		}
 		final = *doc
 		return err
-	})
+	}, nil)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -771,7 +784,7 @@ func (s Store) removeFromTargetFile(scope, file string, forms hookForms) (EditRe
 // the user settings file, is skipped and not listed; a present shared file holding nothing the gateway owns is
 // listed unchanged and its bytes are not touched. The result's Changed and PreservedPins come from the attempt the
 // settings writer committed, and a changed file is listed only after its readback verified.
-func (s Store) removeFromSharedProjectFile(forms hookForms) (EditResult, bool, error) {
+func (s Store) removeFromSharedProjectFile(ctx context.Context, forms hookForms) (EditResult, bool, error) {
 	sharedFile, err := s.settingsPath("project-shared")
 	if err != nil {
 		return EditResult{}, false, err
@@ -798,7 +811,7 @@ func (s Store) removeFromSharedProjectFile(forms hookForms) (EditResult, bool, e
 		listed    bool
 		preserved []string
 	)
-	changed, err := s.writeSettingsInfo(sharedFile, func(doc *document, openInfo fs.FileInfo) error {
+	changed, err := s.writeSettingsCheckedContext(ctx, sharedFile, func(doc *document, openInfo fs.FileInfo) error {
 		// The writer may run this edit again after another writer changed the file; only the attempt it
 		// accepts may describe the result, so nothing an abandoned attempt saw survives into the next one.
 		listed, preserved = false, nil
@@ -845,7 +858,7 @@ func (s Store) removeFromSharedProjectFile(forms hookForms) (EditResult, bool, e
 		}
 		final = *doc
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return EditResult{}, false, err
 	}

@@ -462,7 +462,7 @@ static const char *parse_u64_decimal(const char *p, uint64_t *out) {
 }
 
 static int parse_login_locator(struct fixture *f) {
-  static const char suffix[] = "/.claude/model-gateway/bin/claude-code-proxy";
+  static const char suffix[] = "/.claude/claude-model-gateway/bin/claude-code-proxy";
   size_t exe_len = strlen(f->exe);
   size_t suf_len = sizeof suffix - 1;
   char home_base[256];

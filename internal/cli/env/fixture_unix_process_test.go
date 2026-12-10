@@ -54,6 +54,7 @@ type envCLITFixture struct {
 	root           string
 	home           string
 	gatewayHome    string
+	legacyHome     string
 	proj           string
 	userSettings   string
 	localSettings  string
@@ -73,7 +74,8 @@ func envCLITNewFixture(t *testing.T) *envCLITFixture {
 	f := &envCLITFixture{
 		root:           root,
 		home:           filepath.Join(root, "home"),
-		gatewayHome:    filepath.Join(root, "home", ".claude", "model-gateway"),
+		gatewayHome:    filepath.Join(root, "home", ".claude", "claude-model-gateway"),
+		legacyHome:     filepath.Join(root, "home", ".claude", "model-gateway"),
 		proj:           filepath.Join(root, "proj"),
 		userSettings:   filepath.Join(root, "home", ".claude", "settings.json"),
 		localSettings:  filepath.Join(root, "proj", ".claude", "settings.local.json"),
@@ -82,8 +84,8 @@ func envCLITNewFixture(t *testing.T) *envCLITFixture {
 		configRegistry: filepath.Join(root, "home", ".claude", "plugins", "installed_plugins.json"),
 		launcher:       filepath.Join(root, "home", ".claude", "model-gateway", "model-gateway.js"),
 		hosts:          filepath.Join(root, "hosts"),
-		registry:       filepath.Join(root, "home", ".claude", "model-gateway", "wired-projects.json"),
-		modeConfig:     filepath.Join(root, "home", ".claude", "model-gateway", "wiring.json"),
+		registry:       filepath.Join(root, "home", ".claude", "claude-model-gateway", "wired-projects.json"),
+		modeConfig:     filepath.Join(root, "home", ".claude", "claude-model-gateway", "wiring.json"),
 		extraEnv:       map[string]string{},
 	}
 	f.mkdir(t, f.home, 0o700)
@@ -234,7 +236,7 @@ func (f *envCLITFixture) checkLauncherPublished(t *testing.T) {
 	if diff := gocmp.Diff(string(images[0].Data), string(got)); diff != "" {
 		t.Errorf("launcher bytes (-want +got):\n%s", diff)
 	}
-	if _, err := os.Lstat(filepath.Join(f.gatewayHome, "update.js")); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.legacyHome, "update.js")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("update.js stat = %v, want absent", err)
 	}
 }
@@ -294,7 +296,7 @@ func (f *envCLITFixture) placeJournal(t *testing.T, rolledBack, invalid bool) {
 		`{"seq":26,"action":"done","op":"rolled-back","item":0,"pre":null,"post":null,"generation":null}`,
 	}
 	writeJournal := func(name, m, ev string) {
-		dir := filepath.Join(f.gatewayHome, "migration", name)
+		dir := filepath.Join(f.legacyHome, "migration", name)
 		f.mkdir(t, dir, 0o700)
 		f.writeFile(t, filepath.Join(dir, "manifest.json"), m, 0o600)
 		f.writeFile(t, filepath.Join(dir, "events.jsonl"), ev, 0o600)

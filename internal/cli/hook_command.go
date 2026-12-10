@@ -18,16 +18,19 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/zchee/claude-model-gateway/internal/cli/hook"
 	"github.com/zchee/claude-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
@@ -47,9 +50,28 @@ func newHookCommand(p Process) *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
+			stderr := cmd.ErrOrStderr()
+			if len(args) != 1 || args[0] != "session-start" {
+				return statusError(hook.Run(ctx, args, nil, stderr))
+			}
+			proc := p
+			if proc.Cwd != nil {
+				proc.Cwd = sync.OnceValues(proc.Cwd)
+			}
+			resolver := paths.New(proc.Lookup, proc.Home, proc.Cwd)
+			// filepath.Join cleans the directory part of the catalog path, so admission also checks that cleaned spelling.
+			state, explicit, err := proc.admitStateDir(proc.Cwd, filepath.Clean)
+			if err != nil {
+				if explicit {
+					_, _ = fmt.Fprintf(stderr, "model-gateway: %v\n", err)
+				} else {
+					_, _ = io.WriteString(stderr, "model-gateway: cannot publish.\n")
+				}
+				return statusError(1)
+			}
 			status := hook.Run(ctx, args, func(pubCtx context.Context) (string, error) {
-				return publishSessionStart(pubCtx, p)
-			}, cmd.ErrOrStderr())
+				return publishSessionStart(pubCtx, p, resolver.WithStateDir(state), filepath.Join(state, "catalog.json"))
+			}, stderr)
 			if status != 0 {
 				return statusError(status)
 			}
@@ -58,17 +80,22 @@ func newHookCommand(p Process) *cobra.Command {
 	}
 }
 
-func publishSessionStart(ctx context.Context, p Process) (string, error) {
-	resolver := paths.New(p.Lookup, p.Home, p.Cwd)
+func publishSessionStart(ctx context.Context, p Process, resolver paths.Resolver, catalogPath string) (string, error) {
 	home, err := resolver.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	gatewayHome, err := resolver.GatewayHome()
+	gatewayHome := filepath.Join(home, ".claude", paths.LegacyGatewayDirName)
+	anchor, err := configanchor.Observe(home)
 	if err != nil {
-		return "", err
+		return gatewayHome, err
 	}
-	pub := sessionStartPublication(p.Lookup, home, cmp.Or(version.String(), "0.0.0-dev"))
+	defer func() { _ = anchor.Close() }()
+	ctx = configanchor.With(ctx, anchor)
+	pub := sessionStartPublication(p.Lookup, home, cmp.Or(version.String(), "0.0.0-dev"), catalogPath)
+	if err := anchor.Check(); err != nil {
+		return gatewayHome, err
+	}
 	err = selfinstall.WithEligibleHome(ctx, resolver, func(lockCtx context.Context) error {
 		_, pubErr := selfinstall.PublishSessionStart(lockCtx, resolver, pub)
 		return pubErr
@@ -82,7 +109,7 @@ func publishSessionStart(ctx context.Context, p Process) (string, error) {
 	return "", nil
 }
 
-func sessionStartPublication(lookup func(string) (string, bool), home, ver string) selfinstall.Publication {
+func sessionStartPublication(lookup func(string) (string, bool), home, ver, catalogPath string) selfinstall.Publication {
 	base := selfinstall.Publication{Home: home, Version: ver}
 	pluginRoot := config.PluginRoot.Get(lookup)
 	if pluginRoot == "" || !filepath.IsAbs(pluginRoot) || filepath.Clean(pluginRoot) != pluginRoot {
@@ -93,10 +120,11 @@ func sessionStartPublication(lookup func(string) (string, bool), home, ver strin
 		return base
 	}
 	candidate := selfinstall.Publication{
-		Home:       home,
-		PluginRoot: pluginRoot,
-		Version:    ver,
-		Manifest:   manifest,
+		Home:        home,
+		PluginRoot:  pluginRoot,
+		Version:     ver,
+		Manifest:    manifest,
+		CatalogPath: catalogPath,
 	}
 	if _, err := selfinstall.PublisherFiles(candidate); err != nil {
 		return base

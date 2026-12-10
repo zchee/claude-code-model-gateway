@@ -28,9 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -99,6 +97,7 @@ if (mode === 'record') {
 
 // slTSandbox holds one row's isolated home, generated launchers, fixture script, and PATH trap.
 type slTSandbox struct {
+	root         string
 	home         string
 	launcher     string
 	updater      string
@@ -109,6 +108,7 @@ type slTSandbox struct {
 	maliciousDir string
 	maliciousLog string
 	cwd          string
+	state        string
 }
 
 type slTRecord struct {
@@ -131,12 +131,26 @@ func slTPrepare(t *testing.T, withStable bool) slTSandbox {
 	if err != nil {
 		t.Fatalf("node must be on PATH in process tier: %v", err)
 	}
-	nodePath, err = filepath.Abs(nodePath)
-	if err != nil {
-		t.Fatalf("resolve node path: %v", err)
+	nodePath, err = filepath.EvalSymlinks(nodePath)
+	if err != nil || !filepath.IsAbs(nodePath) {
+		t.Fatalf("resolve Node executable: %q, %v", nodePath, err)
 	}
-
 	root := filepath.Join(t.TempDir(), slTSandboxDir)
+	node := filepath.Join(root, "node-fixture")
+	input, err := os.Open(nodePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close() }()
+	sinsTMkdir(t, root, 0o700)
+	output, err := os.OpenFile(node, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(output, input)
+	if err := errors.Join(copyErr, output.Chmod(0o700), output.Close()); err != nil {
+		t.Fatal(err)
+	}
 	home := filepath.Join(root, "home")
 	work := filepath.Join(root, "work")
 	cwd := filepath.Join(root, "cwd")
@@ -165,18 +179,19 @@ func slTPrepare(t *testing.T, withStable bool) slTSandbox {
 	maliciousScript := "#!/bin/sh\nprintf 'ran\\n' > \"$SL_MALICIOUS_LOG\"\nexit 99\n"
 	sinsTWrite(t, maliciousBin, []byte(maliciousScript), 0o700)
 
-	stable := filepath.Join(home, ".claude", "model-gateway", "bin", "model-gateway")
+	stable := filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 	if withStable {
 		wrapper := "#!/bin/sh\nexec \"$SL_NODE\" \"$SL_FIXTURE_JS\" \"$@\"\n"
 		sinsTWrite(t, stable, []byte(wrapper), 0o700)
 	}
 
 	return slTSandbox{
+		root:         root,
 		home:         home,
 		launcher:     images[0].Path,
 		updater:      images[1].Path,
 		stable:       stable,
-		node:         nodePath,
+		node:         node,
 		fixtureJS:    fixtureJS,
 		log:          filepath.Join(work, "fixture.log"),
 		maliciousDir: maliciousDir,
@@ -185,76 +200,36 @@ func slTPrepare(t *testing.T, withStable bool) slTSandbox {
 	}
 }
 
-func slTChildEnv(sb slTSandbox, extra map[string]string) []string {
+func slTChildEnv(sb slTSandbox, extra map[string]string) gatewaytest.Environment {
 	path := sb.maliciousDir + string(os.PathListSeparator) + filepath.Dir(sb.node)
 	overrides := map[string]string{
-		"PATH":             path,
-		"SL_NODE":          sb.node,
-		"SL_FIXTURE_JS":    sb.fixtureJS,
-		"SL_LOG":           sb.log,
-		"SL_MALICIOUS_LOG": sb.maliciousLog,
+		"HOME":              sb.home,
+		"CLAUDE_CONFIG_DIR": filepath.Join(sb.home, ".claude"),
+		"PATH":              path,
+		"SL_NODE":           sb.node,
+		"SL_FIXTURE_JS":     sb.fixtureJS,
+		"SL_LOG":            sb.log,
+		"SL_MALICIOUS_LOG":  sb.maliciousLog,
+	}
+	if sb.state != "" {
+		overrides["MODEL_GATEWAY_STATE_DIR"] = sb.state
 	}
 	maps.Copy(overrides, extra)
-	env := gatewaytest.NewEnv(sb.home, nil, overrides, nil)
-	entries := make([]string, 0, len(env))
-	for k, v := range env {
-		entries = append(entries, k+"="+v)
-	}
-	slices.Sort(entries)
-	return entries
+	return gatewaytest.NewEnv(sb.root, nil, nil, overrides)
 }
 
-// slTRunRecord runs script under node with stdin and extra environment variables, and reads the JSON record written by
-// the fixture if present. gatewaytest.RunFixtureWithin cannot launch node because node resolves outside the sandbox
-// root, so this local helper isolates env via gatewaytest.NewEnv and bounds the process group.
+// slTRunRecord runs the sandbox copy of Node and reads the fixture's JSON record, if present.
 func slTRunRecord(t *testing.T, sb slTSandbox, script string, args []string, stdin []byte, extra map[string]string) slTOutcome {
 	t.Helper()
-	cmdArgs := append([]string{script}, args...)
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), sb.node, cmdArgs...)
-	cmd.Dir = sb.cwd
-	cmd.Env = slTChildEnv(sb, extra)
-	cmd.Stdin = bytes.NewReader(stdin)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.WaitDelay = time.Second
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start node %s: %v", script, err)
+	cmd := &exec.Cmd{
+		Path: sb.node, Args: append([]string{sb.node, script}, args...), Dir: sb.cwd,
+		Stdin: bytes.NewReader(stdin), Stdout: &stdout, Stderr: &stderr,
 	}
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
-	var waitErr error
-	var waited bool
-	stop := sync.OnceFunc(func() {
-		if waited {
-			return
-		}
-		group := cmd.Process.Pid
-		if err := syscall.Kill(-group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			t.Errorf("kill process group %d: %v", group, err)
-		}
-		waitErr = <-waitCh
-		waited = true
-	})
-	defer stop()
-
-	timer := time.NewTimer(slTWaitBound)
-	select {
-	case waitErr = <-waitCh:
-		waited = true
-	case <-timer.C:
-		select {
-		case waitErr = <-waitCh:
-			waited = true
-		default:
-			stop()
-			t.Fatalf("node launcher %s timed out after %v", script, slTWaitBound)
-		}
+	waitErr := slTChildEnv(sb, extra).RunFixtureWithin(cmd, slTWaitBound)
+	if cmd.ProcessState == nil || errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("managed Node launcher %s did not complete: %v", script, waitErr)
 	}
-	timer.Stop()
 
 	var exitErr *exec.ExitError
 	if waitErr != nil && !errors.As(waitErr, &exitErr) {
@@ -321,34 +296,36 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 		mode = "forward"
 	}
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), sb.node, script)
-	cmd.Dir = sb.cwd
-	cmd.Env = slTChildEnv(sb, map[string]string{
-		"SL_MODE":   mode,
-		"SL_SIGNAL": sigName,
-	})
-	cmd.Stdin = stdinR
-	cmd.Stdout = stdoutW
-	cmd.Stderr = &stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.WaitDelay = time.Second
-
-	if err := cmd.Start(); err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		t.Fatalf("start node %s: %v", script, err)
+	cmd := &exec.Cmd{
+		Path: sb.node, Args: []string{sb.node, script}, Dir: sb.cwd,
+		Stdin: stdinR, Stdout: stdoutW, Stderr: &stderr,
 	}
-	_ = stdinR.Close()
-	_ = stdoutW.Close()
-
-	var stdinOnce sync.Once
-	closeStdin := func() { stdinOnce.Do(func() { _ = stdinW.Close() }) }
-	t.Cleanup(func() {
-		closeStdin()
+	env := slTChildEnv(sb, map[string]string{"SL_MODE": mode, "SL_SIGNAL": sigName})
+	started := make(chan *os.Process, 1)
+	waitCh := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		waitCh <- env.RunFixtureWithinStarted(cmd, slTWaitBound, func() {
+			_ = stdinR.Close()
+			_ = stdoutW.Close()
+			started <- cmd.Process
+		})
+	}()
+	defer func() {
+		_ = stdinW.Close()
+		<-finished
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
 		_ = stdoutR.Close()
-	})
+	}()
+
+	var proc *os.Process
+	select {
+	case proc = <-started:
+	case err := <-waitCh:
+		t.Fatalf("managed Node launcher %s did not start: %v", script, err)
+	}
 
 	type readyMsg struct {
 		line string
@@ -364,61 +341,29 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 		restStdout <- string(tail)
 	}()
 
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
-	var waitErr error
-	var waited bool
-	stop := sync.OnceFunc(func() {
-		closeStdin()
-		if waited {
-			return
-		}
-		group := cmd.Process.Pid
-		if err := syscall.Kill(-group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			t.Errorf("kill process group %d: %v", group, err)
-		}
-		waitErr = <-waitCh
-		waited = true
-	})
-	defer stop()
-
-	readyTimer := time.NewTimer(slTWaitBound)
+	// The child reports ready only after it can handle the signal. The managed runner bounds
+	// a broken fixture; only the protocol, not elapsed time, permits sending the signal.
 	select {
 	case msg := <-readyCh:
-		readyTimer.Stop()
 		if msg.err != nil || msg.line != "ready\n" {
-			stop()
-			t.Fatalf("child readiness = (%q, %v), want %q; stderr: %q", msg.line, msg.err, "ready\n", stderr.String())
+			t.Fatalf("child readiness = (%q, %v), want %q", msg.line, msg.err, "ready\n")
 		}
-	case <-readyTimer.C:
-		stop()
-		t.Fatalf("timed out waiting for child fixture readiness; stderr: %q", stderr.String())
+	case err := <-waitCh:
+		t.Fatalf("managed Node launcher exited before the child became ready: %v; stderr: %q", err, stderr.String())
 	}
 
 	if forward {
-		if err := cmd.Process.Signal(sig); err != nil {
+		if err := proc.Signal(sig); err != nil {
 			t.Fatalf("signal node %s with %s: %v", script, sigName, err)
 		}
 	} else {
-		closeStdin()
+		_ = stdinW.Close()
 	}
 
-	waitTimer := time.NewTimer(slTWaitBound)
-	select {
-	case waitErr = <-waitCh:
-		waited = true
-	case <-waitTimer.C:
-		select {
-		case waitErr = <-waitCh:
-			waited = true
-		default:
-			stop()
-			t.Fatalf("node launcher %s did not exit after %s within %v; stderr: %q", script, sigName, slTWaitBound, stderr.String())
-		}
+	waitErr := <-waitCh
+	if errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("managed Node launcher %s did not complete: %v; stderr: %q", script, waitErr, stderr.String())
 	}
-	waitTimer.Stop()
-	closeStdin()
 
 	var exitErr *exec.ExitError
 	if waitErr != nil && !errors.As(waitErr, &exitErr) {

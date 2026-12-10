@@ -102,15 +102,15 @@ func TestCatalogCacheArrivesWhole(t *testing.T) {
 		want string
 	}{
 		"success: a new Anthropic catalog cache arrives whole": {
-			final: "anthropic-models.json", dir: []string{".claude", "model-gateway"},
+			final: "anthropic-models.json", dir: []string{".claude", "claude-model-gateway"},
 			write: listWithCredentials, want: "claude-staged-1",
 		},
 		"success: a refreshed Anthropic catalog replaces a stale one whole": {
-			final: "anthropic-models.json", dir: []string{".claude", "model-gateway"}, seed: staleEmptyCatalog,
+			final: "anthropic-models.json", dir: []string{".claude", "claude-model-gateway"}, seed: staleEmptyCatalog,
 			write: listWithCredentials, want: "claude-staged-1",
 		},
 		"success: the failure record after HTTP 401 replaces a stale catalog whole": {
-			final: "anthropic-models.json", dir: []string{".claude", "model-gateway"}, seed: staleEmptyCatalog, unauthorized: true,
+			final: "anthropic-models.json", dir: []string{".claude", "claude-model-gateway"}, seed: staleEmptyCatalog, unauthorized: true,
 			write: listWithCredentials, want: `"error": "upstream HTTP 401"`,
 		},
 		"success: a new discovery cache arrives whole": {
@@ -130,7 +130,7 @@ func TestCatalogCacheArrivesWhole(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			home, lookup, resolver := newTestPaths(t, nil)
-			for _, dir := range []string{filepath.Join(home, ".claude", "model-gateway"), filepath.Join(home, ".claude", "cache")} {
+			for _, dir := range []string{filepath.Join(home, ".claude", "claude-model-gateway"), filepath.Join(home, ".claude", "cache")} {
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatalf("mkdir %s: %v", dir, err)
 				}

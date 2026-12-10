@@ -95,7 +95,7 @@ func TestLaunchGatewayWithHealthPortSelection(t *testing.T) {
 				resolver,
 				argscan.Streams{Log: &logBuf, Output: &outBuf, Error: &errBuf},
 				func() (string, error) {
-					return filepath.Join(home, ".claude", "model-gateway", "bin", "model-gateway"), nil
+					return filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway"), nil
 				},
 				func() []string { return nil },
 				"1.2.3",

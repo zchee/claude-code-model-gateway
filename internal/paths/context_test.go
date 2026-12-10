@@ -771,7 +771,7 @@ func TestWithContextLeavesResolverUnchanged(t *testing.T) {
 			lookups: []string{pathsCtxTEnvLookup("HOME"), pathsCtxTHomeLookup},
 		},
 		"success: state directory": {
-			read: pathsCtxTMethods["StateDir"], paths: []string{filepath.Join(pathsCtxTHome, ".claude", "model-gateway")},
+			read: pathsCtxTMethods["StateDir"], paths: []string{filepath.Join(pathsCtxTHome, ".claude", "claude-model-gateway")},
 			lookups: []string{pathsCtxTEnvLookup("MODEL_GATEWAY_STATE_DIR"), pathsCtxTEnvLookup("HOME"), pathsCtxTHomeLookup},
 		},
 		"success: plugin root from the working directory": {

@@ -33,7 +33,8 @@ func TestStableCommandPath(t *testing.T) {
 	decoys := []string{
 		"home/.claude/model-gateway/model-gateway.js",
 		"home/.claude/model-gateway/model-gateway",
-		"claude-config/model-gateway/bin/model-gateway",
+		"home/.claude/model-gateway/bin/model-gateway",
+		"claude-config/claude-model-gateway/bin/model-gateway",
 		"state/bin/model-gateway",
 		"state/model-gateway",
 	}
@@ -47,27 +48,27 @@ func TestStableCommandPath(t *testing.T) {
 		// Catches a resolver that stats the stable path and falls back to another command when it is missing.
 		"success: missing stable executable among decoys": {
 			env:  map[string]string{"HOME": "{root}/home"},
-			want: "{root}/home/.claude/model-gateway/bin/model-gateway",
+			want: "{root}/home/.claude/claude-model-gateway/bin/model-gateway",
 		},
 		// Catches a resolver that places the executable below the Claude configuration override.
 		"success: Claude configuration override does not move the stable parent": {
 			env:  map[string]string{"HOME": "{root}/home", "CLAUDE_CONFIG_DIR": "{root}/claude-config"},
-			want: "{root}/home/.claude/model-gateway/bin/model-gateway",
+			want: "{root}/home/.claude/claude-model-gateway/bin/model-gateway",
 		},
 		// Catches a resolver that places the executable below the state root.
 		"success: state override does not move the stable parent": {
 			env:  map[string]string{"HOME": "{root}/home", "MODEL_GATEWAY_STATE_DIR": "{root}/state"},
-			want: "{root}/home/.claude/model-gateway/bin/model-gateway",
+			want: "{root}/home/.claude/claude-model-gateway/bin/model-gateway",
 		},
 		// Catches a resolver that lets either override win when both are set.
 		"success: both overrides together": {
 			env:  map[string]string{"HOME": "{root}/home", "CLAUDE_CONFIG_DIR": "{root}/claude-config", "MODEL_GATEWAY_STATE_DIR": "{root}/state"},
-			want: "{root}/home/.claude/model-gateway/bin/model-gateway",
+			want: "{root}/home/.claude/claude-model-gateway/bin/model-gateway",
 		},
 		// Catches a resolver that requires the home, or any ancestor of the stable path, to exist.
 		"success: home that does not exist": {
 			env:  map[string]string{"HOME": "{root}/absent-home"},
-			want: "{root}/absent-home/.claude/model-gateway/bin/model-gateway",
+			want: "{root}/absent-home/.claude/claude-model-gateway/bin/model-gateway",
 		},
 		// Catches a resolver that ignores an explicitly empty HOME and resolves something else.
 		"error: empty HOME": {

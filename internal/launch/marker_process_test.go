@@ -293,7 +293,7 @@ type markTRig struct {
 func markTNewRig(t *testing.T, mode string) *markTRig {
 	t.Helper()
 	home := t.TempDir()
-	state := filepath.Join(home, ".claude", "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}

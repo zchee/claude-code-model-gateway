@@ -105,7 +105,7 @@ func runDiscoveryUmaskChild(t testing.TB, args []string) {
 	values := map[string]string{
 		"HOME":                    home,
 		"CLAUDE_CONFIG_DIR":       filepath.Join(home, ".claude"),
-		"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, ".claude", "model-gateway"),
+		"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, "state"),
 		"CODEX_GATEWAY_GROK_HOME": filepath.Join(home, ".grok"),
 		"CCP_CONFIG_DIR":          filepath.Join(home, "proxy-config"),
 	}

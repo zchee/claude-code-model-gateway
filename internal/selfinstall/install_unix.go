@@ -323,6 +323,15 @@ func acquireLock(ctx context.Context, bin *os.File, checks ...func() error) (*os
 	return lock, id, nil
 }
 
+type versionTimeoutKey struct{}
+
+type versionTimeoutFactory = func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+
+// withVersionTimeout sets the deadline factory for version children verified under ctx.
+func withVersionTimeout(ctx context.Context, start func(context.Context, time.Duration) (context.Context, context.CancelFunc)) context.Context {
+	return context.WithValue(ctx, versionTimeoutKey{}, start)
+}
+
 // runVersion executes the opened image through its inherited read-only descriptor 3 with the single argument
 // version, exactly environ as given (nil is the empty environment), the null device as stdin and stderr, and a pipe
 // as stdout, and returns the release it answers. Every failure is errUnverified, and so is a child whose deadline or
@@ -350,7 +359,9 @@ func runVersion(ctx context.Context, bin *os.File, entryName string, img *image,
 	if env == nil {
 		env = []string{}
 	}
-	childCtx, cancel := context.WithTimeout(ctx, versionDeadline)
+	// The transaction binds the default factory unless its caller supplied one.
+	start := ctx.Value(versionTimeoutKey{}).(versionTimeoutFactory)
+	childCtx, cancel := start(ctx, versionDeadline)
 	defer cancel()
 	stdin, err := os.Open(os.DevNull)
 	if err != nil {
@@ -525,12 +536,18 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 	if opts.Executable == "" || !filepath.IsAbs(opts.Executable) {
 		return false, fmt.Errorf("install: source executable %q is not an absolute path", opts.Executable)
 	}
-	gatewayHome, err := opts.Paths.GatewayHome()
+	gatewayHome, err := opts.Paths.GoGatewayHome()
 	if err != nil {
 		return false, err
 	}
 	if !filepath.IsAbs(gatewayHome) {
 		return false, fmt.Errorf("install: gateway home %q is not an absolute path", gatewayHome)
+	}
+	// A publication admits the legacy evidence under the home lock before its callers run; this is the first
+	// effect after them (the gateway directory may be created next), so the admitted evidence is checked again.
+	// A standalone install carries no admission and only observes cancellation here.
+	if err := CheckAdmittedEvidence(ctx); err != nil {
+		return false, err
 	}
 	anchor := configanchor.From(ctx, gatewayHome)
 	t := &transaction{opts: opts, anchor: anchor, binPath: filepath.Join(gatewayHome, binDirName), transition: transition, syncFile: syncFile}
@@ -543,10 +560,10 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 	if anchor == nil {
 		t.bin, err = openInstallDirs(gatewayHome)
 	} else {
-		if err := anchor.Initialize(); err != nil {
+		if err := anchor.InitializeGoGateway(); err != nil {
 			return false, err
 		}
-		for _, parent := range []*os.File{anchor.Config(), anchor.Gateway()} {
+		for _, parent := range []*os.File{anchor.Config(), anchor.GoGateway()} {
 			st, err := fstatFile(parent)
 			if err != nil {
 				return false, err
@@ -555,7 +572,7 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 				return false, err
 			}
 		}
-		t.bin, err = openInstallDir(anchor.Gateway(), binDirName, anchor.Linked())
+		t.bin, err = openInstallDir(anchor.GoGateway(), binDirName, anchor.Linked())
 	}
 	if err != nil {
 		return false, err
@@ -593,6 +610,9 @@ func transact(ctx context.Context, opts Options, transition func(point string) e
 		defer func() { err = errors.Join(err, t.prior.file.Close()) }()
 	}
 
+	if start, _ := ctx.Value(versionTimeoutKey{}).(versionTimeoutFactory); start == nil {
+		ctx = withVersionTimeout(ctx, context.WithTimeout)
+	}
 	if t.prior != nil {
 		same := t.prior.id == t.source.id
 		if !same {
@@ -660,7 +680,7 @@ func (t *transaction) replace(ctx context.Context) (replaced bool, err error) {
 	}
 	if t.prior != nil {
 		priorRelease, err := runVersion(ctx, t.bin, stableName, t.prior, t.opts.Environ)
-		if err != nil {
+		if err := errors.Join(err, t.checkParent()); err != nil {
 			return false, err
 		}
 		if err := t.linkBackup(ctx, priorRelease); err != nil {
@@ -671,7 +691,7 @@ func (t *transaction) replace(ctx context.Context) (replaced bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := t.publish(); err != nil {
+	if err := t.publish(ctx); err != nil {
 		return false, err
 	}
 	published = true
@@ -691,7 +711,13 @@ func (t *transaction) replace(ctx context.Context) (replaced bool, err error) {
 // The exclusion is cooperative: every writer of the gateway's bin directory takes the install lock, and a writer
 // that does not is outside this contract. Against such a writer the checks and the rename that replaces a prior are
 // separate calls, and only the publication over an absent name is a single conditional operation.
-func (t *transaction) publish() error {
+//
+// The version children can outlast the admission a publication made under the home lock, so the admitted evidence
+// is checked again before the live bindings and the rename.
+func (t *transaction) publish(ctx context.Context) error {
+	if err := CheckAdmittedEvidence(ctx); err != nil {
+		return err
+	}
 	if err := t.checkLive(); err != nil {
 		return err
 	}
@@ -828,11 +854,16 @@ func (t *transaction) linkBackup(ctx context.Context, priorRelease string) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := t.checkLive(); err != nil {
-		return err
-	}
 	for n := 1; ; n++ {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The admitted evidence is checked before the live bindings, which are then observed after any external
+		// code that check runs, on every attempt to link.
+		if err := CheckAdmittedEvidence(ctx); err != nil {
+			return err
+		}
+		if err := t.checkLive(); err != nil {
 			return err
 		}
 		name := backupName(priorRelease, n)
@@ -875,7 +906,7 @@ func (t *transaction) checkParent() error {
 			flags = unix.AT_SYMLINK_NOFOLLOW
 		}
 		_, err = retryEINTR(func() (int, error) {
-			return 0, unix.Fstatat(int(t.anchor.Gateway().Fd()), binDirName, &st, flags)
+			return 0, unix.Fstatat(int(t.anchor.GoGateway().Fd()), binDirName, &st, flags)
 		})
 	}
 	if err != nil {

@@ -4,7 +4,7 @@ write-template ${HOME}/.claude/plugins/installed_plugins.json legacy_registry.js
 write-template ${PROJECT}/.claude/settings.local.json initial_local.json
 write-template ${HOME}/.claude/settings.json initial_user.json
 
-snap pre ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${STATE}/wired-projects.json ${STATE}/model-gateway.js
+snap pre ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${STATE}/wired-projects.json ${HOME}/.claude/model-gateway/model-gateway.js
 
 ! model-gateway env --write-project
 want-exit 1

@@ -101,7 +101,7 @@ func TestCatalogBurstNoWriteWait(t *testing.T) {
 			vars := map[string]string{
 				"HOME":                    home,
 				"CLAUDE_CONFIG_DIR":       filepath.Join(home, ".claude"),
-				"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, ".claude", "model-gateway"),
+				"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, "state"),
 				"CCP_CONFIG_DIR":          filepath.Join(home, "proxy-config"),
 			}
 			lookup := func(k string) (string, bool) { v, ok := vars[k]; return v, ok }

@@ -65,7 +65,7 @@ func NewEnv(home string, parent, overrides, isolatedOverrides map[string]string)
 		"USERPROFILE":                       home,
 		"CLAUDE_CONFIG_DIR":                 filepath.Join(home, ".claude"),
 		"CODEX_HOME":                        filepath.Join(home, ".codex"),
-		"MODEL_GATEWAY_REQUEST_BODY_DIR":    filepath.Join(home, ".claude", "model-gateway", "request-body"),
+		"MODEL_GATEWAY_REQUEST_BODY_DIR":    filepath.Join(home, ".claude", paths.GoGatewayDirName, "request-body"),
 		"HTTP_PROXY":                        "",
 		"HTTPS_PROXY":                       "",
 		"ALL_PROXY":                         "",

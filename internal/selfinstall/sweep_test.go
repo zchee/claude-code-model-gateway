@@ -88,7 +88,7 @@ func sinsTBuild(t *testing.T, root string, spec []string) []string {
 }
 
 func TestSweepRetainsImages(t *testing.T) {
-	const bin = "home/.claude/model-gateway/bin/"
+	const bin = "home/.claude/claude-model-gateway/bin/"
 	// Entries that look like backups but are not eligible: a wrong grammar, a noncanonical counter, or an entry that
 	// is not a regular file. A FIFO among them blocks an implementation that opens entries instead of inspecting them.
 	ineligible := []string{
@@ -174,7 +174,7 @@ func TestSweepRetainsImages(t *testing.T) {
 		},
 		// Catches a sweep that treats a missing publication directory as an error.
 		"success: gateway home without a publication directory": {
-			spec: []string{"home/.claude/model-gateway/"},
+			spec: []string{"home/.claude/claude-model-gateway/"},
 			want: []string{},
 		},
 		// Catches a sweep that reports the stable executable, the lock, a staging leftover or a lookalike.
@@ -196,7 +196,7 @@ func TestSweepRetainsImages(t *testing.T) {
 		// Catches a sweep that lets stale or unknown process records, in the default or an overridden state root,
 		// justify a deletion, change the report, or get repaired.
 		"success: stale and unknown records in the default state root": {
-			spec: append(append(withRecords("home/.claude/model-gateway/"), ineligible...), backups...),
+			spec: append(append(withRecords("home/.claude/claude-model-gateway/"), ineligible...), backups...),
 			want: ordered,
 		},
 		// Catches a sweep that consults or repairs the records of an overridden state root.
@@ -207,7 +207,7 @@ func TestSweepRetainsImages(t *testing.T) {
 		},
 		// Catches a sweep that treats a publication directory it cannot list as empty.
 		"error: publication directory is not a directory": {
-			spec: []string{"home/.claude/model-gateway/bin"},
+			spec: []string{"home/.claude/claude-model-gateway/bin"},
 			fail: true,
 		},
 		// Catches a sweep that ignores cancellation, or returns a partial report with it.
@@ -227,7 +227,7 @@ func TestSweepRetainsImages(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			fifos := sinsTBuild(t, root, tt.spec)
-			for _, dir := range []string{"home/.claude/model-gateway/", "state/"} {
+			for _, dir := range []string{"home/.claude/claude-model-gateway/", "state/"} {
 				if _, err := os.Lstat(filepath.Join(root, dir, "supervisor.pid.json")); err == nil {
 					sinsTWrite(t, filepath.Join(root, dir, "supervisor.pid.json"), []byte(`{"pid":2147483646,"startedAt":"1970-01-01T00:00:00.000Z"}`+"\n"), 0o600)
 					sinsTWrite(t, filepath.Join(root, dir, "supervisor.pid"), []byte("2147483646"), 0o600)

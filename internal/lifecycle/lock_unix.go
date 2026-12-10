@@ -146,6 +146,10 @@ func (l Lock) Acquire(ctx context.Context) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	observe, _ := ctx.Value(lockObservationKey{}).(lockObservation)
+	if observe.beforeOpen != nil {
+		observe.beforeOpen()
+	}
 	anchor := configanchor.From(ctx, l.StateDir)
 	var parent *os.File
 	if anchor == nil {
@@ -231,6 +235,9 @@ func (l Lock) Acquire(ctx context.Context) (release func(), err error) {
 		// os.Rename and os.Root.Rename refuse even an empty directory on Unix.
 		err := unix.Renameat(fd, candidate, fd, lockName)
 		if err == nil {
+			if observe.afterAcquire != nil {
+				observe.afterAcquire(parent)
+			}
 			if anchor != nil {
 				if err := anchor.Check(); err != nil {
 					removeOwned(parent, dir, lockName, token, tokenFile)

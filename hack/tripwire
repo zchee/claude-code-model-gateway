@@ -39,14 +39,18 @@ use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK :mode);
 use Errno qw(ENOENT);
 my ($project) = @ARGV;
 my $home = (getpwuid($>))[7] // die "cannot determine account home\n";
-my $state = "$home/.claude/model-gateway";
 my @paths = map { ("$_/.claude/settings.json", "$_/.claude/settings.local.json") } ($home, $project);
-push @paths, map { "$state/$_" } qw(wired-projects.json pins.json detected-pins.json context-window.json intentionally-stopped.json model-gateway.js update.js wiring.json);
-if (opendir(my $dh, $state)) {
-    push @paths, map { "$state/$_" } sort grep { /pid/ && !/token|auth|credential|secret/i } readdir($dh);
-    closedir($dh) or die "cannot close state directory: $!\n";
-} elsif ($! != ENOENT) { die "cannot enumerate state directory: $!\n"; }
+my @records = map { ("$_.pid", "$_.pid.json") } qw(guardian shim worker proxy);
 print "path\tstate\tsha256\tbytes\n";
+for my $name (qw(model-gateway claude-model-gateway)) {
+    my $state = "$home/.claude/$name";
+    my @stat = lstat($state);
+    if (!@stat && $! == ENOENT) { print "$state\tabsent\t-\t-\n"; next; }
+    die "cannot inspect $state: $!\n" unless @stat;
+    die "not a directory: $state\n" unless S_ISDIR($stat[2]);
+    print "$state\tdirectory\t-\t-\n";
+    push @paths, map { "$state/$_" } (qw(wired-projects.json pins.json detected-pins.json context-window.json intentionally-stopped.json model-gateway.js update.js wiring.json), @records);
+}
 for my $path (@paths) {
     die "unrepresentable tripwire path\n" if $path =~ /[\t\r\n]/;
     my @stat = lstat($path);

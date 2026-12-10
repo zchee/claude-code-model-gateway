@@ -91,7 +91,7 @@ func TestDoctorBuildAndHookForm(t *testing.T) {
 		"success: legacy shell hook in shared settings reports legacy shell": {
 			opts: docCliTOptions{claudeVersion: "2.1.139 (Claude Code)"},
 			setup: func(t *testing.T, f *docCliTFixture) {
-				docCliTWriteFile(t, f.sharedSettingsPath(), docCliTLegacyHooksJSON(f.defaultURL(), f.gatewayHome), 0o600)
+				docCliTWriteFile(t, f.sharedSettingsPath(), docCliTLegacyHooksJSON(f.defaultURL(), f.legacyHome), 0o600)
 			},
 			wantHookForm: "legacy shell",
 			wantStateTag: "default",
@@ -101,7 +101,7 @@ func TestDoctorBuildAndHookForm(t *testing.T) {
 			setup: func(t *testing.T, f *docCliTFixture) {
 				docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(f.defaultURL()), 0o600)
 				docCliTWriteFile(t, f.sharedSettingsPath(), docCliTHookOnlyExec(f.gatewayHome), 0o600)
-				docCliTWriteFile(t, f.userSettingsPath(), docCliTHookOnlyLegacy(f.gatewayHome), 0o600)
+				docCliTWriteFile(t, f.userSettingsPath(), docCliTHookOnlyLegacy(f.legacyHome), 0o600)
 			},
 			wantHookForm: "mixed",
 			wantStateTag: "default",

@@ -71,7 +71,7 @@ func setupCliTNewEnsureFixture(t *testing.T) *setupCliTEnsureFixture {
 		t.Fatal(err)
 	}
 	home := filepath.Join(root, "home")
-	gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+	gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
 	project := filepath.Join(root, "project")
 	exe := filepath.Join(root, "source", "model-gateway")
 	setupCliTWriteFile(t, exe, "#!/bin/sh\necho 1.2.3\n", 0o700)

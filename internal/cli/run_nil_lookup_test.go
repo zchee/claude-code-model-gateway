@@ -18,6 +18,7 @@ package cli_test
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -47,7 +48,11 @@ func TestRunWithoutLookup(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
+			// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			var stdout, stderr bytes.Buffer
 			// The panic is recovered here so that it fails this case instead of ending the package's test binary.
 			status, panicked := func() (status int, panicked any) {

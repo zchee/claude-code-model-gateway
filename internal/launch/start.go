@@ -37,6 +37,9 @@ import (
 const replaceStopBudget = 3 * time.Second
 
 func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
+	if err := g.checkLegacy(ctx); err != nil {
+		return Outcome{}, err
+	}
 	files := g.files()
 	marked, err := files.StopMarkerPresent()
 	if err != nil {
@@ -51,6 +54,9 @@ func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
 		return Outcome{Reason: reason}, nil
 	}
 
+	if err := g.checkLegacy(ctx); err != nil {
+		return Outcome{}, err
+	}
 	if err := g.prepareState(); err != nil {
 		return Outcome{}, err
 	}
@@ -70,12 +76,18 @@ func (g Gateway) start(ctx context.Context, req StartRequest) (Outcome, error) {
 		if _, err := g.Readiness.Await(ctx, nil, StartupLimit(req.Quiet, g.DrainTimeoutMS)); err != nil {
 			return Outcome{}, err
 		}
+		if err := g.checkLegacy(ctx); err != nil {
+			return Outcome{}, err
+		}
 		s, expected = g.readShim(ctx)
 		if err := ctx.Err(); err != nil {
 			return Outcome{}, err
 		}
 	}
 
+	if err := g.checkLegacy(ctx); err != nil {
+		return Outcome{}, err
+	}
 	p := Choose(req, s, g.Version, int(g.PublicPort))
 	switch p.Action {
 	case Refuse:
@@ -228,6 +240,12 @@ func (g Gateway) replaceAndLaunch(
 		})
 	}
 
+	if err := CheckProxyOwner(ctx, g.Authority, g.ProxyPort); err != nil {
+		return Outcome{}, err
+	}
+	if err := g.checkLegacy(ctx); err != nil {
+		return Outcome{}, err
+	}
 	if p.StopFirst {
 		recordStarted()
 		failure, err := g.replaceStop(ctx, req, files, expected)
@@ -256,7 +274,7 @@ func (g Gateway) replaceAndLaunch(
 		return Outcome{}, errors.New("the startup generation is empty or not valid UTF-8")
 	}
 
-	if err := g.checkScope(); err != nil {
+	if err := g.checkLaunch(ctx); err != nil {
 		return Outcome{}, err
 	}
 	recordStarted()
@@ -278,7 +296,7 @@ func (g Gateway) replaceAndLaunch(
 		if err := ctx.Err(); err != nil {
 			return Outcome{}, err
 		}
-		pid, err = g.spawn(g.Executable, spawnEnv, logPath)
+		pid, err = g.spawn(ctx, g.Executable, spawnEnv, logPath)
 		if err != nil {
 			return Outcome{}, err
 		}
@@ -339,6 +357,9 @@ func (g Gateway) replaceStop(
 		return validation.Reason, nil
 	}
 
+	if err := g.checkLegacy(ctx); err != nil {
+		return "", err
+	}
 	rs := g.recordedStop()
 	rs.Requested = func(exp procinfo.Record) { g.requestedFor(op, guardianRecord, exp) }
 	failure, err := rs.replace(ctx, expected, validation, time.Now().Add(replaceStopBudget))
@@ -395,7 +416,10 @@ func (g Gateway) resumeStartWithFence(
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, joinReleaseErr(ctxErr, giveUp())
 	}
-	pid, err := g.spawn(exe, env, logPath)
+	if err := g.checkLaunch(ctx); err != nil {
+		return 0, joinReleaseErr(err, giveUp())
+	}
+	pid, err := g.spawn(ctx, exe, env, logPath)
 	if err != nil {
 		return 0, joinReleaseErr(err, giveUp())
 	}
@@ -422,16 +446,29 @@ func joinReleaseErr(primary, relErr error) error {
 	return primary
 }
 
-func (g Gateway) spawn(exe string, env []string, logPath string) (int, error) {
-	if err := g.checkScope(); err != nil {
-		return 0, err
-	}
+// spawn launches the supervisor after the last admission check: legacy evidence, both endpoints, cancellation and
+// the bound directory are checked after every collaborator that runs before the launch (the injected preparation, or
+// the linked working-directory and executable preparation) and before the log is created and the process started.
+// The endpoint vacancy check never runs after the launch, where the child's own listener may legitimately appear.
+func (g Gateway) spawn(ctx context.Context, exe string, env []string, logPath string) (int, error) {
+	g.beforeSpawn = func() error { return g.checkLaunch(ctx) }
 	if g.Spawn != nil {
+		if prepare, _ := ctx.Value(spawnPreparationKey{}).(func() error); prepare != nil {
+			if err := prepare(); err != nil {
+				return 0, err
+			}
+		}
+		if err := g.beforeSpawn(); err != nil {
+			return 0, err
+		}
 		pid, err := g.Spawn(exe, env, logPath)
 		return pid, errors.Join(err, g.checkScope())
 	}
 	if g.anchor != nil {
 		return g.spawnAnchored(exe, env, logPath)
+	}
+	if err := g.beforeSpawn(); err != nil {
+		return 0, err
 	}
 	return SpawnDetached(exe, env, logPath)
 }

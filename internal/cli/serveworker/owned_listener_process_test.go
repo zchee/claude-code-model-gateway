@@ -157,7 +157,7 @@ func newHandoffWithListener(t *testing.T, pairUDP bool) *handoff {
 		}
 	})
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	state := filepath.Join(env["CLAUDE_CONFIG_DIR"], "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		fail("create worker state directory", err)
 	}
@@ -498,7 +498,7 @@ func TestWorkerModes(t *testing.T) {
 			}
 			h := newHandoff(t)
 			token := ownedToken
-			tokenPath := filepath.Join(h.env["CLAUDE_CONFIG_DIR"], "model-gateway", "control-token")
+			tokenPath := filepath.Join(h.home, ".claude", "claude-model-gateway", "control-token")
 			mode := tt.mode
 			if supervisedFamily[tt.mode] {
 				// The supervised family gets the full valid handoff; each error case breaks one report or liveness

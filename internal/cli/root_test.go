@@ -547,7 +547,7 @@ func TestRunUsage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stateDir := tt.env["MODEL_GATEWAY_STATE_DIR"]
 			if stateDir == "" {
-				stateDir = filepath.Join(sandboxHome, ".claude", "model-gateway")
+				stateDir = filepath.Join(sandboxHome, ".claude", "claude-model-gateway")
 			}
 			requestLog := tt.env["CODEX_GATEWAY_REQUEST_LOG_PATH"]
 			if requestLog == "" {

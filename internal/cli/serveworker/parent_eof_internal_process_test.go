@@ -495,7 +495,7 @@ func newLossHandoff(t *testing.T) *lossHandoff {
 		}
 	})
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	state := filepath.Join(env["CLAUDE_CONFIG_DIR"], "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1068,7 +1068,7 @@ func lossStandaloneEnv(t *testing.T) (env gatewaytest.Environment, home string) 
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	env = gatewaytest.NewEnv(home, nil, nil, nil)
-	state := filepath.Join(env["CLAUDE_CONFIG_DIR"], "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}

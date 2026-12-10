@@ -1159,7 +1159,7 @@ function gateway(commandName, home, upstreams, runtime = 'node') {
   const status = once(child, 'exit');
   // A spawn error can arrive before the readiness poll enters its stop path.
   void status.catch(() => {});
-  const state = path.join(home, '.claude/model-gateway');
+  const state = path.join(home, '.claude', runtime === 'go' ? 'claude-model-gateway' : 'model-gateway');
   const topology = { child, env, home, state, runtime, port: null, workerPid: null, workerPort: null };
   const diagnostic = () => `${runtime}:${commandName}: ${stdout}${stderr}`;
   topology.ready = async () => {

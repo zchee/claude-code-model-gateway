@@ -1,11 +1,16 @@
 # pin and context-window retain option/value validation and reject unknown options with status 2 and no partial writes.
 
+# Exercise the real default, not the harness's explicit state override.
+env-unset MODEL_GATEWAY_STATE_DIR
+snap legacy-state ${HOME}/.claude/model-gateway/pins.json ${HOME}/.claude/model-gateway/context-window.json
+
 # Valid pin pairs write pins.json and reset with default.
 model-gateway pin --opus claude-opus-5-5[1m] --sonnet default
-exists $WORK/home/.claude/model-gateway/pins.json
-grep 'claude-opus-5-5\[1m\]' $WORK/home/.claude/model-gateway/pins.json
+exists ${STATE}/pins.json
+grep 'claude-opus-5-5\[1m\]' ${STATE}/pins.json
+snap-check legacy-state
 
-snap pre-pin $WORK/home/.claude/model-gateway/pins.json
+snap pre-pin ${STATE}/pins.json
 
 ! model-gateway pin --unknown value
 want-exit 2
@@ -22,9 +27,9 @@ snap-check pre-pin
 
 # Valid context-window pairs write context-window.json.
 model-gateway context-window --codex 272000 --grok-compact-at 180000
-exists $WORK/home/.claude/model-gateway/context-window.json
+exists ${STATE}/context-window.json
 
-snap pre-cw $WORK/home/.claude/model-gateway/context-window.json
+snap pre-cw ${STATE}/context-window.json
 
 ! model-gateway context-window --unknown 200000
 want-exit 2
@@ -38,3 +43,4 @@ want-exit 2
 want-exit 2
 
 snap-check pre-cw
+snap-check legacy-state

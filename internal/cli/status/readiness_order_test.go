@@ -69,7 +69,7 @@ func statusCliTNewFixture(t *testing.T) *statusCliTFixture {
 	t.Helper()
 	root := t.TempDir()
 	f := &statusCliTFixture{root: root, home: filepath.Join(root, "home"), project: filepath.Join(root, "project")}
-	f.stateDir = filepath.Join(f.home, ".claude", "model-gateway")
+	f.stateDir = filepath.Join(f.home, ".claude", "claude-model-gateway")
 	for _, dir := range []string{f.project, f.stateDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("create the fixture directory %s: %v", dir, err)

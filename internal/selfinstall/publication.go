@@ -31,6 +31,8 @@ import (
 type Publication struct {
 	Home, PluginRoot, Version string
 	Manifest                  []byte
+	// CatalogPath is the resolved catalog location advertised when a manifest is present.
+	CatalogPath string
 }
 
 // Image describes one destination's exact contents and permissions.
@@ -53,13 +55,13 @@ const (
 	catalogSchema    = 4
 )
 
-// launcherImage is model-gateway.js: it runs the stable binary beside it with the caller's own arguments, forwards
+// launcherImage is model-gateway.js: it runs the stable binary from the sibling Go installation with the caller's arguments, forwards
 // the four catchable signals and mirrors the child's exit status or signal.
 const launcherImage = `#!/usr/bin/env node
 'use strict';
 const { spawn } = require('node:child_process');
 const { join } = require('node:path');
-const file = join(__dirname, 'bin', 'model-gateway');
+const file = join(__dirname, '..', '` + paths.GoGatewayDirName + `', 'bin', 'model-gateway');
 const args = process.argv.slice(2);
 const child = spawn(file, args, { stdio: 'inherit', shell: false });
 const handlers = new Map();
@@ -89,7 +91,7 @@ const updaterImage = `#!/usr/bin/env node
 'use strict';
 const { spawn } = require('node:child_process');
 const { join } = require('node:path');
-const file = join(__dirname, 'bin', 'model-gateway');
+const file = join(__dirname, '..', '` + paths.GoGatewayDirName + `', 'bin', 'model-gateway');
 const args = ['setup', '--preserve-wiring'];
 const child = spawn(file, args, { stdio: 'inherit', shell: false });
 const handlers = new Map();
@@ -117,7 +119,7 @@ child.once('exit', (status, signal) => {
 //
 // It works on its argument alone: it never consults the environment or the working directory, resolves no path and
 // touches no file. Home, and PluginRoot when it is not empty, must be absolute and already clean. A nonempty
-// PluginRoot requires a nonempty Manifest and an empty one forbids it. The manifest is read as JSON.parse reads it:
+// PluginRoot requires a clean absolute CatalogPath and a nonempty Manifest; an empty PluginRoot forbids the manifest. The manifest is read as JSON.parse reads it:
 // the last of duplicated members is effective and strings compare as UTF-16 code units, so its effective name must
 // be exactly "model-gateway" and its effective version a string equal to the nonempty Version. Any invalid input
 // returns nil images and an error.
@@ -155,7 +157,10 @@ func PublisherFiles(p Publication) ([]Image, error) {
 	if p.PluginRoot == "" {
 		return images, nil
 	}
-	data, err := jsonx.EncodeState(breadcrumb(p.PluginRoot, version, filepath.Join(dir, "catalog.json")))
+	if err := checkCleanPath("catalog", p.CatalogPath); err != nil {
+		return nil, err
+	}
+	data, err := jsonx.EncodeState(breadcrumb(p.PluginRoot, version, p.CatalogPath))
 	if err != nil {
 		return nil, fmt.Errorf("publish: encode the breadcrumb: %w", err)
 	}

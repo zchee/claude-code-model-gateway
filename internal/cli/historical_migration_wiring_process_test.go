@@ -33,19 +33,17 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	climigrate "github.com/zchee/claude-model-gateway/internal/cli/migrate"
 	"github.com/zchee/claude-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	doctordomain "github.com/zchee/claude-model-gateway/internal/doctor"
 	"github.com/zchee/claude-model-gateway/internal/install"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-model-gateway/internal/launch"
 	engmigrate "github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 	"github.com/zchee/claude-model-gateway/internal/shimstate"
 	"github.com/zchee/claude-model-gateway/internal/wiring"
 )
@@ -65,8 +63,12 @@ func buildMigrateOptions(p Process) engmigrate.Options {
 		home = cleanAbsIfSet(h)
 	}
 	var stateDir string
-	if s, err := resolver.StateDir(); err == nil {
-		stateDir = cleanAbsIfSet(s)
+	state, stateErr := resolver.LegacyGatewayHome()
+	if config.StateDirectory.Get(p.Lookup) != "" {
+		state, stateErr = resolver.StateDir()
+	}
+	if stateErr == nil {
+		stateDir = cleanAbsIfSet(state)
 	}
 	var projectDir string
 	if p.Cwd != nil {
@@ -75,7 +77,7 @@ func buildMigrateOptions(p Process) engmigrate.Options {
 		}
 	}
 	var stableBinary string
-	if gatewayHome, err := resolver.GatewayHome(); err == nil && filepath.IsAbs(gatewayHome) {
+	if gatewayHome, err := resolver.LegacyGatewayHome(); err == nil && filepath.IsAbs(gatewayHome) {
 		stableBinary = filepath.Join(filepath.Clean(gatewayHome), "bin", installedName)
 	}
 	var sourceBinary string
@@ -104,7 +106,7 @@ func cleanAbsIfSet(path string) string {
 }
 
 func validatedPluginRoot(lookup func(string) (string, bool), home, ver string) string {
-	if lookup == nil || home == "" || !filepath.IsAbs(home) {
+	if lookup == nil || ver == "" || !filepath.IsAbs(home) || filepath.Clean(home) != home {
 		return ""
 	}
 	raw := config.PluginRoot.Get(lookup)
@@ -116,13 +118,15 @@ func validatedPluginRoot(lookup func(string) (string, bool), home, ver string) s
 	if err != nil {
 		return ""
 	}
-	if _, err := selfinstall.PublisherFiles(selfinstall.Publication{
-		Home:       home,
-		PluginRoot: raw,
-		Version:    ver,
-		Manifest:   data,
-	}); err != nil {
+	doc, err := jsonx.DecodeWire(data)
+	if err != nil || doc.Kind != '{' {
 		return ""
+	}
+	for field, want := range map[string]string{"name": installedName, "version": ver} {
+		value, ok := effectiveWireMember(doc, field)
+		if !ok || value.Kind != '"' || !slices.Equal(value.Text, utf16.Encode([]rune(want))) {
+			return ""
+		}
 	}
 	return raw
 }
@@ -149,8 +153,8 @@ func buildMigrateEffects(p Process, opts engmigrate.Options) engmigrate.Effects 
 			}
 			return installBinary(ctx, sourceBinary, stableBinary, journalDir, environ, opts.Version)
 		},
-		Start: func(ctx context.Context, generation, _ string) error {
-			return startMigratedGateway(ctx, p, opts, generation)
+		Start: func(context.Context, string, string) error {
+			return errors.New("historical start requires an isolated fixture")
 		},
 		Observe: func(ctx context.Context, generation, _ string) (string, procinfo.Record, error) {
 			return observeMigratedGateway(ctx, p, opts, generation)
@@ -562,39 +566,14 @@ func tcpPortAccepts(ctx context.Context, port uint16) bool {
 	return true
 }
 
-func startMigratedGateway(ctx context.Context, p Process, opts engmigrate.Options, generation string) error {
-	if opts.StableBinary == "" {
-		return errors.New("stable binary path is empty")
-	}
-	resolver := resolverForMigrateOptions(p.Lookup, opts)
-	gateway, err := launchGatewayWithCwd(
-		p.Lookup,
-		resolver,
-		argscan.Streams{Log: io.Discard, Output: io.Discard, Error: io.Discard},
-		func() (string, error) { return opts.StableBinary, nil },
-		p.Environ,
-		opts.Version,
-		nil,
-		true,
-		p.Cwd,
-	)
-	if err != nil {
-		return err
-	}
-	gateway.NewGeneration = func() string { return generation }
-	outcome, err := gateway.Start(ctx, launch.StartRequest{
-		Operation:    "migrate",
-		Quiet:        false,
-		ResumeIntent: false,
-		ForceRestart: true,
-	})
-	if err != nil {
-		return err
-	}
-	if !outcome.OK {
-		return errors.New(cmp.Or(outcome.Reason, "gateway failed to start"))
-	}
-	return nil
+// RunHistoricalMigrationWithEffectsForTest exercises historical start with isolated runtime effects.
+func RunHistoricalMigrationWithEffectsForTest(ctx context.Context, args []string, stdout, stderr io.Writer, p Process, runtime engmigrate.Effects) int {
+	opts := buildMigrateOptions(p)
+	effects := buildMigrateEffects(p, opts)
+	effects.Start = runtime.Start
+	effects.Observe = runtime.Observe
+	effects.Stop = runtime.Stop
+	return climigrate.Run(ctx, args, opts, effects, stdout, stderr)
 }
 
 func migrateAuthority(p Process, resolver paths.Resolver, stateDir string, contexts ...context.Context) (ownership.Authority, procinfo.Probe, error) {

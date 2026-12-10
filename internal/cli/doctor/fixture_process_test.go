@@ -166,6 +166,7 @@ type docCliTFixture struct {
 	home        string
 	project     string
 	gatewayHome string
+	legacyHome  string
 	stateDir    string
 	hostsFile   string
 	claudeBin   string
@@ -188,12 +189,13 @@ func docCliTNewFixture(t *testing.T, opts docCliTOptions) *docCliTFixture {
 	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
-	gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+	gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
+	legacyHome := filepath.Join(home, ".claude", "model-gateway")
 	stateDir := gatewayHome
 	if opts.stateDirOverride {
 		stateDir = filepath.Join(root, "state-override")
 	}
-	for _, dir := range []string{home, project, gatewayHome, stateDir, filepath.Join(home, "bin"), filepath.Join(stateDir, "bin")} {
+	for _, dir := range []string{home, project, gatewayHome, legacyHome, stateDir, filepath.Join(home, "bin"), filepath.Join(stateDir, "bin")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -308,6 +310,7 @@ esac
 		home:        home,
 		project:     project,
 		gatewayHome: gatewayHome,
+		legacyHome:  legacyHome,
 		stateDir:    stateDir,
 		hostsFile:   hostsFile,
 		claudeBin:   claudeBin,

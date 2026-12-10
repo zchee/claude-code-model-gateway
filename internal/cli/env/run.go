@@ -66,6 +66,10 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 		return code
 	}
 
+	// Bind the admitted state directory after flag validation, before preview or mutation can read it.
+	if err := call.BindStateDir(call.Cwd, nil); err != nil {
+		return fail(1, err)
+	}
 	writeProject := flags["--write-project"]
 	writeUser := flags["--write-user"]
 	remove := flags["--remove"]
@@ -100,22 +104,13 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 	defer func() { _ = anchor.Close() }()
 	ctx = configanchor.With(ctx, anchor)
 
-	hasTarget := true
-	if remove {
-		var err error
-		if hasTarget, err = hasRemovalTarget(call.Paths, scope, projDir); err != nil {
-			return fail(1, err)
-		}
-	}
-
-	// Verify installation eligibility and publish the stable launcher before any state, pin or settings mutation.
-	if err := ensureCommandPublished(ctx, call, remove && !hasTarget); err != nil {
-		return fail(1, formatInstallError(err))
-	}
-
 	stateDir, err := call.Paths.StateDir()
 	if err != nil {
 		return fail(1, err)
+	}
+	// Verify installation eligibility before inspecting settings, and publish before any wiring mutation.
+	if err := ensureCommandPublished(ctx, call, remove, scope, projDir, stateDir); err != nil {
+		return fail(1, formatInstallError(err))
 	}
 
 	if err := anchor.Check(); err != nil {
@@ -132,9 +127,9 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 	defer func() { _ = bindings.Close() }()
 	var code int
 	if remove {
-		code = runRemove(call, scope, projDir, stateDir, fail, anchor, bindings)
+		code = runRemove(ctx, call, scope, projDir, stateDir, fail, anchor, bindings)
 	} else {
-		code = runWrite(ctx, call, scope, projDir, stateDir, reconcile, fail, bindings)
+		code = runWrite(ctx, call, scope, projDir, stateDir, reconcile, fail, anchor, bindings)
 	}
 	if code == 0 {
 		if err := bindings.Check(); err != nil {
@@ -243,7 +238,7 @@ func observeSettings(call cmdctx.Call, project string, anchor *configanchor.Anch
 	return b, nil
 }
 
-func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int, any) int, anchor *configanchor.Anchor, bindings *atomicfile.SettingsBindings) int {
+func runRemove(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, fail func(int, any) int, anchor *configanchor.Anchor, bindings *atomicfile.SettingsBindings) int {
 	in, err := pins.ReadInputs(stateDir)
 	if err != nil {
 		return fail(1, err)
@@ -255,7 +250,7 @@ func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int,
 		Pins:    wiringPins(in.PinEnv(), in.Owned()),
 	}
 	store = store.WithConfigAnchor(anchor).WithSettingsBindings(bindings)
-	results, editErr := store.EditEnv(scope, true)
+	results, editErr := store.RemoveEnvContext(ctx, scope)
 	for _, r := range results {
 		reportPreservedPins(call.Streams.Log, r)
 		if r.Changed {
@@ -266,27 +261,26 @@ func runRemove(call cmdctx.Call, scope, projDir, stateDir string, fail func(int,
 		return fail(1, editErr)
 	}
 	if scope == "project" {
-		if err := store.RecordProject(); err != nil {
+		if err := store.RecordProjectContext(ctx); err != nil {
 			return fail(1, err)
 		}
+	}
+	// The obsolete mode file is a separate best-effort effect: an ended ctx does not start it.
+	if err := ctx.Err(); err != nil {
+		return fail(1, err)
 	}
 	_ = store.RetireModeConfig()
 	return 0
 }
 
-func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, reconcile bool, fail func(int, any) int, bindings *atomicfile.SettingsBindings) int {
-	gatewayHome, err := call.Paths.GatewayHome()
-	if err != nil {
-		return fail(1, err)
-	}
-	anchor := configanchor.From(ctx, gatewayHome)
+func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir string, reconcile bool, fail func(int, any) int, anchor *configanchor.Anchor, bindings *atomicfile.SettingsBindings) int {
 	if projDir != "" {
 		preStore := (wiring.Store{
 			Paths:   call.Paths,
 			Project: projDir,
 			Lookup:  call.Lookup,
 		}).WithConfigAnchor(anchor).WithSettingsBindings(bindings)
-		if err := preStore.RecordProject(); err != nil {
+		if err := preStore.RecordProjectContext(ctx); err != nil {
 			return fail(1, err)
 		}
 	}
@@ -364,7 +358,7 @@ func runWrite(ctx context.Context, call cmdctx.Call, scope, projDir, stateDir st
 	_, _ = fmt.Fprintln(call.Streams.Log, restartNotice)
 
 	if scope == "project" {
-		if err := store.RecordProject(); err != nil {
+		if err := store.RecordProjectContext(ctx); err != nil {
 			return fail(1, err)
 		}
 	}
@@ -443,10 +437,12 @@ func hasRemovalTarget(resolver paths.Resolver, scope, projDir string) (bool, err
 	return true, nil
 }
 
-func ensureCommandPublished(ctx context.Context, call cmdctx.Call, skipPublish bool) error {
+func ensureCommandPublished(ctx context.Context, call cmdctx.Call, remove bool, scope, projDir, stateDir string) error {
 	return selfinstall.WithEligibleHome(ctx, call.Paths, func(ctx context.Context) error {
-		if skipPublish {
-			return nil
+		if remove {
+			if hasTarget, err := hasRemovalTarget(call.Paths, scope, projDir); err != nil || !hasTarget {
+				return err
+			}
 		}
 		home, err := call.Paths.HomeDir()
 		if err != nil {
@@ -456,10 +452,26 @@ func ensureCommandPublished(ctx context.Context, call cmdctx.Call, skipPublish b
 		if call.Version != nil {
 			ver = call.Version()
 		}
-		return selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{
-			Home:    home,
-			Version: ver,
-		})
+		if err := selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{Home: home, Version: ver}); err != nil {
+			return err
+		}
+		if remove {
+			return nil
+		}
+		// A write records the project through the anchor's descriptor of the default state directory, and a pin
+		// refresh that created that directory by pathname would contradict the anchor's observation. So an absent
+		// default directory is created here, through the same anchor, while the home lock is held and after the
+		// legacy evidence is checked again. A removal rewrites only a registry that already exists, and an
+		// independent state directory is not the anchored default, so neither creates it. The lexically clean
+		// spelling only selects the anchor; the admitted spelling stays the state directory every consumer uses.
+		anchor := configanchor.From(ctx, filepath.Clean(stateDir))
+		if anchor == nil {
+			return nil
+		}
+		if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
+			return err
+		}
+		return anchor.InitializeGoGateway()
 	})
 }
 

@@ -186,6 +186,16 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 			if tt.command == "env" {
 				f.blockPinState(t)
 			}
+			if tt.command == "ensure" && tt.unlockFails {
+				// ensure's bootstrap creates an absent configuration, compatibility or default state directory under a
+				// short hold of the home lock, and the gate would fire there. With all three present it takes no home
+				// lock, so the gate fires at the publication's hold.
+				for _, dir := range []string{filepath.Join(f.home, ".claude"), f.gatewayHome, filepath.Join(f.home, ".claude", "claude-model-gateway")} {
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatalf("fixture: create %s: %v", dir, err)
+					}
+				}
+			}
 			migrationRoot := filepath.Join(f.gatewayHome, "migration")
 			if tt.exit == plmTCheckErrorUnderLock {
 				// Keep the configuration mapping fixed; only the malformed history may appear under lock.

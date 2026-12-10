@@ -17,6 +17,7 @@ package doctor
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,6 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	doctordomain "github.com/zchee/claude-model-gateway/internal/doctor"
 	"github.com/zchee/claude-model-gateway/internal/install"
@@ -46,7 +46,6 @@ const (
 	legacyBaseURL    = "http://api.anthropic.com"
 	baseURLKey       = "ANTHROPIC_BASE_URL"
 	pluginKey        = "model-gateway@eigenwise-toolshed"
-	readinessArg     = "readiness-gate"
 )
 
 // readRegularSnapshot reads a regular file of at most limit bytes without blocking on special files.
@@ -144,32 +143,8 @@ func loadSettingsDocs(cwd string, resolver paths.Resolver) []settingsDoc {
 	return docs
 }
 
-// resolveInstallRoot derives the gateway install root from call.Executable, falling back to gatewayHome.
-// It never uses MODEL_GATEWAY_STATE_DIR as the install root.
-func resolveInstallRoot(call cmdctx.Call, gatewayHome string) string {
-	if call.Executable != nil {
-		if exe, err := call.Executable(); err == nil && filepath.IsAbs(exe) {
-			clean := filepath.Clean(exe)
-			dir := filepath.Dir(clean)
-			if filepath.Base(dir) == "bin" {
-				return filepath.Dir(dir)
-			}
-			return dir
-		}
-	}
-	if gatewayHome != "" && filepath.IsAbs(gatewayHome) {
-		return filepath.Clean(gatewayHome)
-	}
-	return ""
-}
-
 // classifyHookForm classifies installed gateway-owned readiness hooks in local, shared, and user settings.
-func classifyHookForm(installRoot string, docs []settingsDoc) string {
-	if installRoot == "" {
-		return "absent"
-	}
-	execBin := filepath.Join(installRoot, "bin", "model-gateway")
-	legacyCmd := `node "` + filepath.Join(installRoot, "model-gateway.js") + `" ` + readinessArg
+func classifyHookForm(goHome, legacyHome string, docs []settingsDoc) string {
 	var sawExec, sawLegacy bool
 	for _, d := range docs {
 		if !d.valid {
@@ -190,33 +165,11 @@ func classifyHookForm(installRoot string, docs []settingsDoc) string {
 					continue
 				}
 				for _, hook := range innerHooks.Elements {
-					kind, ok := wireMember(hook, "type")
-					if !ok {
-						continue
-					}
-					if ks, ok := wireString(kind); !ok || ks != "command" {
-						continue
-					}
-					cmdVal, ok := wireMember(hook, "command")
-					if !ok {
-						continue
-					}
-					cmdStr, ok := wireString(cmdVal)
-					if !ok {
-						continue
-					}
-					argsVal, hasArgs := wireMember(hook, "args")
-					switch cmdStr {
-					case execBin:
-						if hasArgs && argsVal.Kind == '[' && len(argsVal.Elements) == 1 {
-							if a0, ok := wireString(argsVal.Elements[0]); ok && a0 == readinessArg {
-								sawExec = true
-							}
-						}
-					case legacyCmd:
-						if !hasArgs {
-							sawLegacy = true
-						}
+					switch wiring.ClassifyReadinessHook(hook, goHome, legacyHome) {
+					case "exec":
+						sawExec = true
+					case "legacy":
+						sawLegacy = true
 					}
 				}
 			}
@@ -746,13 +699,15 @@ func flattenErrors(err error) []error {
 // trampoline and an absent launcher are not reported. Every hook of the user settings, of the current
 // project's and of each registered project's two settings files whose shell command is this install's legacy
 // readiness gate is reported with its file and complete command, once per file; the scan cannot reach projects that
-// are not registered, which is said once beside any finding.
-func reportResidue(logf func(string, ...any), store wiring.Store, docs []settingsDoc, gatewayHome string) {
-	if gatewayHome == "" {
+// are not registered, which is said once beside any finding. A registry, active or legacy, that exists but cannot be
+// read is reported once by role and path as an incomplete scan, without its contents or cause, and the other registry
+// is still scanned; an absent registry is not reported, and neither registry is repaired.
+func reportResidue(ctx context.Context, logf func(string, ...any), store wiring.Store, docs []settingsDoc, goHome, legacyHome string) {
+	if legacyHome == "" {
 		return
 	}
 	for _, name := range [...]string{"model-gateway.js", "update.js"} {
-		launcher := filepath.Join(gatewayHome, name)
+		launcher := filepath.Join(legacyHome, name)
 		switch kind, err := selfinstall.RecognizeLauncher(launcher); {
 		case err != nil:
 			logf("unrecognized launcher %s: %s", strconv.Quote(launcher), strconv.Quote(cmp.Or(err.Error(), "unreadable")))
@@ -763,28 +718,42 @@ func reportResidue(logf func(string, ...any), store wiring.Store, docs []setting
 		}
 	}
 
-	legacyHook := `node "` + filepath.Join(gatewayHome, "model-gateway.js") + `" ` + readinessArg
 	var files []string
 	for _, d := range docs {
 		if d.file != "" {
 			files = append(files, d.file)
 		}
 	}
-	if registered, err := store.RecordedProjects(); err == nil {
-		for _, project := range registered {
-			files = append(files, filepath.Join(project, ".claude", "settings.local.json"), filepath.Join(project, ".claude", "settings.json"))
+	activeProjects, err := store.RecordedProjects()
+	if err != nil {
+		// Doctor continues with an unknown state directory; name the registry's path only when it is known.
+		registry := "active project registry"
+		if state, stateErr := store.Paths.StateDir(); stateErr == nil && state != "" {
+			registry += " " + strconv.Quote(filepath.Join(state, "wired-projects.json"))
 		}
+		logf("legacy hook scan incomplete: cannot read %s", registry)
+	}
+	legacyProjects, err := wiring.ReadLegacyProjects(ctx, legacyHome)
+	if err != nil {
+		logf("legacy hook scan incomplete: cannot read legacy project registry %q", filepath.Join(legacyHome, "wired-projects.json"))
+	}
+	for _, project := range append(activeProjects, legacyProjects...) {
+		files = append(files, filepath.Join(project, ".claude", "settings.local.json"), filepath.Join(project, ".claude", "settings.json"))
 	}
 	found := false
 	seen := map[string]bool{}
 	for _, file := range files {
-		if seen[file] {
+		key := canonicalProjectKey(file)
+		if seen[key] {
 			continue
 		}
-		seen[file] = true
+		seen[key] = true
 		_, root, ok := readWireJSON(file, maxSettingsBytes)
-		if ok && hasLegacyHook(root, legacyHook) {
-			logf("legacy hook string in %s: %s", strconv.Quote(file), strconv.Quote(legacyHook))
+		if !ok {
+			continue
+		}
+		if command := legacyHookCommand(root, goHome, legacyHome); command != "" {
+			logf("legacy hook string in %s: %s", strconv.Quote(file), strconv.Quote(command))
 			found = true
 		}
 	}
@@ -793,12 +762,11 @@ func reportResidue(logf func(string, ...any), store wiring.Store, docs []setting
 	}
 }
 
-// hasLegacyHook reports whether any hook event of a settings document has a command hook, without arguments, whose
-// shell command is exactly command.
-func hasLegacyHook(root jsonx.WireValue, command string) bool {
+// legacyHookCommand returns the legacy readiness command, if any event still references it.
+func legacyHookCommand(root jsonx.WireValue, goHome, legacyHome string) string {
 	hooks, ok := wireMember(root, "hooks")
 	if !ok || hooks.Kind != '{' {
-		return false
+		return ""
 	}
 	for _, event := range hooks.Members {
 		if event.Value.Kind != '[' {
@@ -810,17 +778,13 @@ func hasLegacyHook(root jsonx.WireValue, command string) bool {
 				continue
 			}
 			for _, hook := range inner.Elements {
-				kind, _ := wireMember(hook, "type")
-				cmdVal, _ := wireMember(hook, "command")
-				_, hasArgs := wireMember(hook, "args")
-				if ks, ok := wireString(kind); !ok || ks != "command" || hasArgs {
-					continue
-				}
-				if cs, ok := wireString(cmdVal); ok && cs == command {
-					return true
+				if wiring.ClassifyReadinessHook(hook, goHome, legacyHome) == "legacy" {
+					value, _ := wireMember(hook, "command")
+					command, _ := wireString(value)
+					return command
 				}
 			}
 		}
 	}
-	return false
+	return ""
 }

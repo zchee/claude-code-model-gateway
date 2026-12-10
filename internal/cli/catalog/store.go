@@ -24,7 +24,6 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +35,7 @@ import (
 	gwcatalog "github.com/zchee/claude-model-gateway/internal/catalog"
 	"github.com/zchee/claude-model-gateway/internal/jsdate"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 const (
@@ -107,7 +107,7 @@ func publishCatalog(ctx context.Context, stateDir string, built gwcatalog.Catalo
 		_ = dir.Close()
 	}()
 
-	catalogPath := filepath.Join(stateDir, catalogFileName)
+	catalogPath := paths.StateChildPath(stateDir, catalogFileName)
 	existing, hasExisting, err := readExistingLocked(dir, catalogPath)
 	if err != nil {
 		return nil, err

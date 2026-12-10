@@ -99,7 +99,7 @@ func setupCliTNewFixture(t *testing.T) *setupCliTFixture {
 		t.Fatal(err)
 	}
 	home := filepath.Join(root, "home")
-	gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+	gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
 	project := filepath.Join(root, "project")
 	executable := filepath.Join(root, "source", "model-gateway")
 	setupCliTWriteFile(t, executable, "#!/bin/sh\necho "+setupCliTVersion+"\n", 0o700)

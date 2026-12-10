@@ -75,6 +75,7 @@ type contractState struct {
 	shimProcID   procinfo.Identity
 	shimPort     string
 	shimServer   *httptest.Server
+	proxyServer  *httptest.Server
 	snaps        map[string][]contractSnap
 	// portOwner is the script's own test. Every port the fixture preselects is reserved under it, so the reservation
 	// lasts until the script's cleanup, the join of the mock shim included, has finished.
@@ -113,6 +114,7 @@ func TestCLIContract(t *testing.T) {
 			"mock-shim":            cmdMockShim,
 			"reset-shim":           cmdResetShim,
 			"mock-proxy":           cmdMockProxy,
+			"reset-proxy":          cmdResetProxy,
 			"write-proxy":          cmdWriteProxy,
 			"write-sleeper-exe":    cmdWriteSleeperExe,
 			"kill-pidfile":         cmdKillPidfile,
@@ -143,7 +145,7 @@ func setupContractEnv(env *testscript.Env) error {
 	claudeDir := filepath.Join(homeDir, ".claude")
 	codexDir := filepath.Join(homeDir, ".codex")
 	grokDir := filepath.Join(homeDir, ".grok")
-	stateDir := filepath.Join(claudeDir, "model-gateway")
+	stateDir := filepath.Join(claudeDir, "claude-model-gateway")
 	tmpDir := filepath.Join(workDir, "tmp")
 	emptyBin := filepath.Join(workDir, "empty-bin")
 	hostsFile := filepath.Join(workDir, "hosts")
@@ -914,8 +916,30 @@ func cmdMockProxy(ts *testscript.TestScript, neg bool, args []string) {
 		_, _ = io.WriteString(w, body)
 	}))
 	ts.Defer(srv.Close)
+	st.mu.Lock()
+	st.proxyServer = srv
+	st.mu.Unlock()
+	st.setProxyPort(ts, strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port))
+}
 
-	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
+// cmdResetProxy closes the mock proxy and points the configured proxy port at a reserved vacant port. A launch
+// refuses a proxy port held by a listener it cannot prove its own, and the mock proxy is such a listener.
+func cmdResetProxy(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("usage: reset-proxy")
+	}
+	st := getState(ts)
+	st.mu.Lock()
+	srv := st.proxyServer
+	st.proxyServer = nil
+	st.mu.Unlock()
+	if srv != nil {
+		srv.Close()
+	}
+	st.setProxyPort(ts, strconv.Itoa(reserveContractPort(st.portOwner)))
+}
+
+func (st *contractState) setProxyPort(ts *testscript.TestScript, port string) {
 	ts.Setenv("CODEX_GATEWAY_PROXY_PORT", port)
 	st.mu.Lock()
 	delete(st.unsetVars, "CODEX_GATEWAY_PROXY_PORT")

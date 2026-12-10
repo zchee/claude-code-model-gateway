@@ -23,7 +23,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,9 +39,6 @@ import (
 var aliases = [...]string{"opus", "sonnet", "fable"}
 
 const (
-	// overridesFile is the saved overrides below the state directory, which the saved line names (lib/runtime.js:545).
-	overridesFile = "pins.json"
-
 	// usage refuses an option that names no alias and an option without a value (lib/commands.js:1078).
 	usage = "pin expects --opus, --sonnet, or --fable followed by a model id or default"
 
@@ -95,6 +91,9 @@ func Run(ctx context.Context, call cmdctx.Call, pairs []argscan.Pair) int {
 		edits = append(edits, pins.Entry{Key: alias, Value: pair.Value})
 	}
 
+	if err := call.BindStateDir(call.Cwd, nil); err != nil {
+		return fail(1, err)
+	}
 	dir, err := call.Paths.StateDir()
 	if err != nil {
 		return fail(1, err)
@@ -155,7 +154,7 @@ func Run(ctx context.Context, call cmdctx.Call, pairs []argscan.Pair) int {
 	for _, pruned := range changes.Pruned {
 		_, _ = fmt.Fprintf(streams.Log, "pruned registered project %s: %s\n", pruned.Project, pruned.Reason)
 	}
-	_, _ = fmt.Fprintf(streams.Log, "saved Claude alias pins to %s\n", filepath.Join(dir, overridesFile))
+	_, _ = fmt.Fprintf(streams.Log, "saved Claude alias pins to %s\n", pins.OverridesPath(dir))
 	_, _ = fmt.Fprintln(streams.Log, appliedNotice)
 	return 0
 }

@@ -105,15 +105,15 @@ func TestPluginAssets(t *testing.T) {
 		"success: session start wrapper bytes": {
 			check: hookaTExact("plugin/hooks/session-start.sh", `#!/bin/sh
 case ${HOME:-} in
-  /) binary=/.claude/model-gateway/bin/model-gateway ;;
+  /) binary=/.claude/claude-model-gateway/bin/model-gateway ;;
   *//*|*/./*|*/../*|*/.|*/..|*/) binary= ;;
-  /*) binary=$HOME/.claude/model-gateway/bin/model-gateway ;;
+  /*) binary=$HOME/.claude/claude-model-gateway/bin/model-gateway ;;
   *) binary= ;;
 esac
 if [ -n "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ]; then
   exec "$binary" hook session-start
 fi
-printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}'
+printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup."}}'
 `),
 		},
 		// Catches a bundled Go binary, a Node bootstrap (ensure.js, package.json, a JS
@@ -400,8 +400,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 				}
 			},
 		},
-		// Catches drift between plugin/.claude-plugin/plugin.json, catalog.WrittenBy, and
-		// plugin/hooks/session-start.sh install instructions.
+		// Catches drift between the plugin manifest and catalog.WrittenBy.
 		"success: plugin manifest version matches catalog writer": {
 			check: func(t *testing.T, root string) {
 				rawManifest := hookaTAsset(t, root, "plugin/.claude-plugin/plugin.json")
@@ -417,11 +416,6 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 				built := catalog.Build(t.Context(), []string{"claude-gpt-5.6-sol"}, catalog.Inputs{Version: manifest.Version})
 				if diff := gocmp.Diff(manifest.Version, built.WrittenBy); diff != "" {
 					t.Errorf("catalog.Build WrittenBy mismatch (-want +got):\n%s", diff)
-				}
-				wrapper := hookaTAsset(t, root, "plugin/hooks/session-start.sh")
-				wantInstallRef := "@v" + manifest.Version
-				if !strings.Contains(wrapper, wantInstallRef) {
-					t.Errorf("plugin/hooks/session-start.sh missing %q:\n%s", wantInstallRef, wrapper)
 				}
 			},
 		},

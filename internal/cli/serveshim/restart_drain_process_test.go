@@ -1275,7 +1275,7 @@ func restartDrainTStart(t *testing.T, o restartDrainTOptions) *restartDrainTRun 
 	r.journal = filepath.Join(state, "logs", restartDrainTJournal)
 	r.configured = r.launcher(filepath.Join(home, "work"), "worker")
 	if o.stable {
-		r.stable = r.launcher(filepath.Join(home, ".claude", "model-gateway", "bin"), "model-gateway")
+		r.stable = r.launcher(filepath.Join(home, ".claude", "claude-model-gateway", "bin"), "model-gateway")
 	}
 
 	fixture := gatewaytest.NewEnv(home, nil, nil, map[string]string{"MODEL_GATEWAY_STATE_DIR": state, "CODEX_GATEWAY_DRAIN_TIMEOUT_MS": o.drain})

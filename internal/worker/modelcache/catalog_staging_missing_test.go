@@ -72,11 +72,11 @@ func TestCatalogCacheWriteWithoutStagingDir(t *testing.T) {
 		want string
 	}{
 		"success: the Anthropic catalog is written through the staging subdirectory the cache created": {
-			dir: []string{".claude", "model-gateway"}, final: "anthropic-models.json",
+			dir: []string{".claude", "claude-model-gateway"}, final: "anthropic-models.json",
 			write: modelsWithCredentials, want: "claude-staged-1",
 		},
 		"error: the Anthropic catalog without its staging subdirectory fails and its failure record is logged": {
-			dir: []string{".claude", "model-gateway"}, final: "anthropic-models.json", removeStaging: true,
+			dir: []string{".claude", "claude-model-gateway"}, final: "anthropic-models.json", removeStaging: true,
 			write:   modelsWithCredentials,
 			wantLog: "model-gateway: could not record the Anthropic catalog refresh failure (no such file or directory)\n",
 		},

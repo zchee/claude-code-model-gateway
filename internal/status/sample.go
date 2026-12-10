@@ -182,6 +182,11 @@ func (in inputs) sampleAnswer(ctx context.Context) (Snapshot, readiness.ProxyMod
 		health = readiness.HealthInfo{OK: h.OK, SupervisorVersion: h.ServingVersion}
 	}
 	codex := readiness.HealthzCodexReadiness(&checked, health, time.Now(), in.options)
+	if codex.Ready && shim.Owner.Class == ownership.LegacyNode {
+		// A matching version on the listing endpoint cannot establish Go readiness on a Node-owned public port.
+		codex.Ready, codex.State = false, "legacy-node"
+		codex.Message = "The Node plugin holds the public listener; the installed Go gateway is not serving."
+	}
 	// The classification reads the upstream holds; a caller that ended while it ran gets its error, not a snapshot.
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, readiness.ProxyModelsAnswer{}, err
@@ -220,13 +225,10 @@ func proxyBinary(state string) string {
 	return filepath.Join(state, "bin", name)
 }
 
-// legacyPredicate recognizes a Node gateway's command line against this install's root: the plugin root setting when
-// the environment names one, and otherwise the gateway home, where the compiled gateway is installed when it runs on
-// its own, as the source derives its root from where its CLI is installed (lib/process-supervision.js:500-501). The
-// state root and the working directory never name the install. The registry directories only let a sibling version
-// in the same plugin cache count as this install.
+// legacyPredicate identifies Node against the explicit plugin root or the legacy install directory.
+// Registry directories let a sibling version in the same plugin cache count as this install.
 func legacyPredicate(call cmdctx.Call) (func(argv []string) (root, current string, ours bool), error) {
-	home, err := call.Paths.GatewayHome()
+	home, err := call.Paths.LegacyGatewayHome()
 	if err != nil {
 		return nil, err
 	}

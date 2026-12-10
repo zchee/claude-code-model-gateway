@@ -51,7 +51,7 @@ func TestFixtureEnvironment(t *testing.T) {
 	home := t.TempDir()
 	want := gatewaytest.Environment{
 		"HOME": home, "USERPROFILE": home, "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"), "CODEX_HOME": filepath.Join(home, ".codex"),
-		"MODEL_GATEWAY_TEST_SANDBOX": home, "MODEL_GATEWAY_REQUEST_BODY_DIR": filepath.Join(home, ".claude", "model-gateway", "request-body"),
+		"MODEL_GATEWAY_TEST_SANDBOX": home, "MODEL_GATEWAY_REQUEST_BODY_DIR": filepath.Join(home, ".claude", "claude-model-gateway", "request-body"),
 		"HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "", "http_proxy": "", "https_proxy": "", "all_proxy": "", "NO_PROXY": "*", "no_proxy": "*",
 		"CODEX_GATEWAY_PORT": "0", "CODEX_GATEWAY_WORKER_PORT": "0", "CODEX_GATEWAY_PROXY_PORT": "0", "CODEX_GATEWAY_COMPAT_PORT": "0",
 		"CODEX_GATEWAY_SOCKET_PATH": filepath.Join(home, "gateway.sock"), "CODEX_GATEWAY_GROK_HOME": filepath.Join(home, ".grok"),

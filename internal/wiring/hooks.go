@@ -39,22 +39,42 @@ type hookForms struct {
 	noEmit      error
 }
 
-// hookForms derives both spellings from the gateway home. A relative home is kept as it is, never resolved
-// against the working directory, and marks the forms as not emittable.
+// hookForms uses the stable Go executable and the Node compatibility launcher, not the state directory.
 func (s Store) hookForms() (hookForms, error) {
-	home, err := s.Paths.GatewayHome()
+	goHome, err := s.Paths.GoGatewayHome()
 	if err != nil {
 		return hookForms{}, err
 	}
-	if !utf8.ValidString(home) {
-		return hookForms{}, fmt.Errorf("gateway home %q is not valid UTF-8", home)
+	legacyHome, err := s.Paths.LegacyGatewayHome()
+	if err != nil {
+		return hookForms{}, err
+	}
+	forms, err := hookFormsForHomes(goHome, legacyHome)
+	if err != nil {
+		return hookForms{}, err
+	}
+	if forms.noEmit != nil {
+		return hookForms{}, forms.noEmit
+	}
+	if !filepath.IsAbs(legacyHome) {
+		return hookForms{}, fmt.Errorf("legacy gateway home %q is not absolute", legacyHome)
+	}
+	return forms, nil
+}
+
+// hookFormsForHomes locates the binary under goHome and the command-string launcher under legacyHome.
+func hookFormsForHomes(goHome, legacyHome string) (hookForms, error) {
+	for _, home := range [...]string{goHome, legacyHome} {
+		if !utf8.ValidString(home) {
+			return hookForms{}, fmt.Errorf("gateway home %q is not valid UTF-8", home)
+		}
 	}
 	forms := hookForms{
-		bin:    filepath.Join(home, "bin", "model-gateway"),
-		legacy: `node "` + filepath.Join(home, "model-gateway.js") + `" ` + readinessArg,
+		bin:    filepath.Join(goHome, "bin", "model-gateway"),
+		legacy: `node "` + filepath.Join(legacyHome, "model-gateway.js") + `" ` + readinessArg,
 	}
 	if !filepath.IsAbs(forms.bin) {
-		forms.noEmit = fmt.Errorf("gateway home %q is not absolute; the readiness hook must name the absolute gateway binary", home)
+		forms.noEmit = fmt.Errorf("gateway home %q is not absolute; the readiness hook must name the absolute gateway binary", goHome)
 	}
 	return forms, nil
 }
@@ -63,22 +83,39 @@ func (s Store) hookForms() (hookForms, error) {
 // args member, and the binary form only with exactly the readiness-gate argument, so a hook carrying the
 // user's own arguments is kept (lib/readiness-hooks.js:9-11).
 func (h hookForms) owned(hook jsonx.WireValue) bool {
+	return h.classify(hook) != ""
+}
+
+// ClassifyReadinessHook returns "exec" for the Go binary, "legacy" for its Node launcher, or "" for neither.
+func ClassifyReadinessHook(hook jsonx.WireValue, goHome, legacyHome string) string {
+	forms, err := hookFormsForHomes(goHome, legacyHome)
+	if err != nil || !filepath.IsAbs(goHome) || !filepath.IsAbs(legacyHome) {
+		return ""
+	}
+	return forms.classify(hook)
+}
+
+func (h hookForms) classify(hook jsonx.WireValue) string {
 	kind, ok := member(hook, "type")
 	if !ok || !isString(kind, "command") {
-		return false
+		return ""
 	}
 	command, ok := member(hook, "command")
 	if !ok || command.Kind != '"' {
-		return false
+		return ""
 	}
 	args, hasArgs := member(hook, "args")
 	switch wtf8(command.Text) {
 	case h.legacy:
-		return !hasArgs
+		if !hasArgs {
+			return "legacy"
+		}
 	case h.bin:
-		return hasArgs && args.Kind == '[' && len(args.Elements) == 1 && isString(args.Elements[0], readinessArg)
+		if hasArgs && args.Kind == '[' && len(args.Elements) == 1 && isString(args.Elements[0], readinessArg) {
+			return "exec"
+		}
 	}
-	return false
+	return ""
 }
 
 // group is the hook group the gateway installs for event. No onFailure member: the gate blocks a prompt itself,

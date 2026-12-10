@@ -177,7 +177,7 @@ func configLinkEnvProbe(t *testing.T, f configLinkHome) string {
 
 func TestConfigLinkEnvBoundaryDirectControl(t *testing.T) {
 	f := newConfigLinkHome(t, false)
-	configLinkMkdir(t, f.gateway)
+	configLinkMkdir(t, f.physicalGoGateway())
 	configLinkWrite(t, f.userSettings(), "{\"theme\":\"dark\",\"env\":{\"PERSONAL\":\"retain\"}}\n", 0o600)
 	receipt := configLinkEnvProbe(t, f)
 	var out, stderr bytes.Buffer
@@ -185,7 +185,7 @@ func TestConfigLinkEnvBoundaryDirectControl(t *testing.T) {
 	defer cancel()
 	code := gatewayenv.Run(ctx, f.call(&out, &stderr), map[string]bool{"--write-user": true})
 	configLinkSuccess(t, code, out.String(), stderr.String())
-	configLinkCheckWiring(t, f.userSettings(), f.publicURL(), filepath.Join(f.logicalGateway(), "bin", "model-gateway"))
+	configLinkCheckWiring(t, f.userSettings(), f.publicURL(), filepath.Join(f.logicalGoGateway(), "bin", "model-gateway"))
 	if got, err := os.ReadFile(receipt); err != nil || string(got) != configLinkPinProbeReceipt {
 		t.Errorf("pin probe receipt %s = %q, %v; want %q", receipt, got, err, configLinkPinProbeReceipt)
 	}
@@ -244,20 +244,21 @@ func TestConfigLinkSetupBoundary(t *testing.T) {
 	code, out, stderr := configLinkSetup(t, f, false, func(staged string) {
 		reached = true
 		configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
-		rel, err := filepath.Rel(f.logicalGateway(), staged)
+		goGateway := f.physicalGoGateway()
+		rel, err := filepath.Rel(f.logicalGoGateway(), staged)
 		if err != nil || !filepath.IsLocal(rel) {
-			rel, err = filepath.Rel(f.gateway, staged)
+			rel, err = filepath.Rel(goGateway, staged)
 			if err != nil || !filepath.IsLocal(rel) {
 				t.Fatalf("staged path %q is outside the fixture gateway: %v", staged, err)
 			}
 		}
-		physicalStage := filepath.Join(f.gateway, rel)
+		physicalStage := filepath.Join(goGateway, rel)
 		configLinkWrite(t, physicalStage, versionFixture(oldReceipt), 0o700)
-		configLinkWrite(t, filepath.Join(other, "model-gateway", rel), versionFixture(newReceipt), 0o700)
+		configLinkWrite(t, filepath.Join(other, "claude-model-gateway", rel), versionFixture(newReceipt), 0o700)
 		configLinkReplace(t, f, "../other")
 		replacement = configLinkSnapshot(t, other)
-		original = configLinkSnapshot(t, f.gateway)
-		lockDir := filepath.Join(f.gateway, "lifecycle.lock")
+		original = configLinkSnapshot(t, f.physical)
+		lockDir := filepath.Join(goGateway, "lifecycle.lock")
 		children, err := os.ReadDir(lockDir)
 		if err != nil || len(children) != 1 {
 			t.Fatalf("stage callback did not observe one lifecycle lock owner entry in %s: %v, %v", lockDir, children, err)
@@ -276,8 +277,8 @@ func TestConfigLinkSetupBoundary(t *testing.T) {
 			owner:                       true,
 		}
 		for path, directory := range map[string]bool{
-			f.gateway:                       true,
-			filepath.Join(f.gateway, "bin"): true,
+			goGateway:                       true,
+			filepath.Join(goGateway, "bin"): true,
 			filepath.Dir(physicalStage):     true,
 			physicalStage:                   false,
 			lockDir:                         true,
@@ -294,7 +295,7 @@ func TestConfigLinkSetupBoundary(t *testing.T) {
 	}
 	if reached {
 		configLinkUnchanged(t, other, replacement)
-		after := configLinkSnapshot(t, f.gateway)
+		after := configLinkSnapshot(t, f.physical)
 		cleanupParents := make(map[string]bool)
 		for path := range allowedRemoved {
 			if _, present := after[path]; !present {
@@ -320,7 +321,7 @@ func TestConfigLinkSetupBoundary(t *testing.T) {
 		}
 		configLinkAbsent(t, oldReceipt)
 		configLinkAbsent(t, newReceipt)
-		configLinkAbsent(t, filepath.Join(f.gateway, "bin", "claude-code-proxy"))
+		configLinkAbsent(t, filepath.Join(f.physicalGoGateway(), "bin", "claude-code-proxy"))
 	}
 }
 

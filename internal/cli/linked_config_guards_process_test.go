@@ -354,13 +354,13 @@ func TestConfigLinkDescendantJournalRefusals(t *testing.T) {
 
 func TestConfigLinkSetupDescendants(t *testing.T) {
 	tests := map[string]struct{ leaf, diagnostic string }{
-		"error: gateway state cannot be a link":                       {leaf: "model-gateway", diagnostic: "cannot verify model-gateway installation"},
-		"error: stable install lock cannot be a link":                 {leaf: "model-gateway/bin/.model-gateway-install.lock", diagnostic: ".model-gateway-install.lock"},
-		"success: direct layout permits a preexisting owned bin link": {leaf: "model-gateway/bin"},
+		"error: gateway state cannot be a link":                       {leaf: "claude-model-gateway", diagnostic: "cannot verify model-gateway installation"},
+		"error: stable install lock cannot be a link":                 {leaf: "claude-model-gateway/bin/.model-gateway-install.lock", diagnostic: ".model-gateway-install.lock"},
+		"success: direct layout permits a preexisting owned bin link": {leaf: "claude-model-gateway/bin"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			for topologyName, topology := range configLinkTopologies(tt.leaf == "model-gateway/bin", false) {
+			for topologyName, topology := range configLinkTopologies(tt.leaf == "claude-model-gateway/bin", false) {
 				t.Run(topologyName, func(t *testing.T) {
 					linked := topology.linked
 					f := newConfigLinkHome(t, linked)
@@ -375,16 +375,16 @@ func TestConfigLinkSetupDescendants(t *testing.T) {
 					configLinkMove(t, leaf, destination)
 					configLinkSymlink(t, destination, leaf)
 					switch tt.leaf {
-					case "model-gateway/bin":
+					case "claude-model-gateway/bin":
 						configLinkWrite(t, filepath.Join(destination, "model-gateway"), configLinkPriorStable, 0o755)
-					case "model-gateway/bin/.model-gateway-install.lock":
+					case "claude-model-gateway/bin/.model-gateway-install.lock":
 						configLinkWrite(t, destination, "nonempty permanent lock sentinel\n", 0o600)
 					}
 					before := configLinkSnapshot(t, destination)
 					var staged bool
 					started = false
 					code, out, stderr = configLinkSetup(t, f, false, func(string) { staged = true }, &started)
-					if tt.leaf == "model-gateway/bin" && !linked {
+					if tt.leaf == "claude-model-gateway/bin" && !linked {
 						configLinkSuccess(t, code, out, stderr)
 						if !started || !staged {
 							t.Errorf("setup did not pass through an owned direct bin: stage=%v start=%v", staged, started)
@@ -394,7 +394,7 @@ func TestConfigLinkSetupDescendants(t *testing.T) {
 					}
 					logicalLeaf := filepath.Join(f.config, tt.leaf)
 					want := logicalLeaf + ":"
-					if tt.leaf == "model-gateway" {
+					if tt.leaf == "claude-model-gateway" {
 						want = "cannot verify model-gateway installation at " + logicalLeaf + ":"
 					}
 					if code != 1 || started || staged || !strings.Contains(stderr, want) {
@@ -404,8 +404,8 @@ func TestConfigLinkSetupDescendants(t *testing.T) {
 						t.Errorf("refused link changed: %q %v", target, err)
 					}
 					configLinkUnchanged(t, destination, before)
-					configLinkAbsent(t, filepath.Join(f.gateway, "lifecycle.lock"))
-					if candidates, err := filepath.Glob(filepath.Join(f.gateway, "lifecycle.lock.candidate-*")); err != nil || len(candidates) != 0 {
+					configLinkAbsent(t, filepath.Join(f.physicalGoGateway(), "lifecycle.lock"))
+					if candidates, err := filepath.Glob(filepath.Join(f.physicalGoGateway(), "lifecycle.lock.candidate-*")); err != nil || len(candidates) != 0 {
 						t.Errorf("setup left lifecycle candidates %v (%v)", candidates, err)
 					}
 				})
@@ -448,7 +448,7 @@ func TestConfigLinkRegistryDescendants(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 					defer cancel()
 					err := selfinstall.WithEligibleHome(ctx, resolver, func(ctx context.Context) error {
-						_, err := selfinstall.PublishSessionStart(ctx, resolver, selfinstall.Publication{Home: f.home, Version: version.String(), PluginRoot: plugin, Manifest: []byte(manifest)})
+						_, err := selfinstall.PublishSessionStart(ctx, resolver, selfinstall.Publication{Home: f.home, Version: version.String(), PluginRoot: plugin, Manifest: []byte(manifest), CatalogPath: filepath.Join(f.logicalGoGateway(), "catalog.json")})
 						return err
 					})
 					if pe, ok := errors.AsType[*fs.PathError](err); !ok || pe.Path != logicalLeaf {

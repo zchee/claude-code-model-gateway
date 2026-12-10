@@ -96,7 +96,7 @@ func repairCtxTQuote(t testing.TB, p string) string {
 func repairCtxTNew(t *testing.T, local, shared string) repairCtxTFixture {
 	t.Helper()
 	home, project := t.TempDir(), t.TempDir()
-	for _, dir := range []string{filepath.Join(project, ".claude"), filepath.Join(home, ".claude", "model-gateway")} {
+	for _, dir := range []string{filepath.Join(project, ".claude"), filepath.Join(home, ".claude", "claude-model-gateway")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("fixture setup: %v", err)
 		}
@@ -132,10 +132,10 @@ func repairCtxTLookup(key string) (string, bool) {
 }
 
 // repairCtxTOpen describes a fixture whose directories already exist: the store, the literals and the directory
-// handles. lookup supplies the store's environment; the gateway state directory must be home/.claude/model-gateway.
+// handles. lookup supplies the store's environment; the gateway state directory must be home/.claude/claude-model-gateway.
 func repairCtxTOpen(t testing.TB, home, project string, lookup func(string) (string, bool)) repairCtxTFixture {
 	t.Helper()
-	state := filepath.Join(home, ".claude", "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	f := repairCtxTFixture{
 		store: Store{
 			Paths:   paths.New(lookup, func() (string, error) { return home, nil }, func() (string, error) { return project, nil }),

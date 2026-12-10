@@ -153,7 +153,7 @@ func TestReadinessNoLockFastPath(t *testing.T) {
 			}
 			home := filepath.Join(root, "home")
 			proj := filepath.Join(root, "proj")
-			stateDir := filepath.Join(home, ".claude", "model-gateway")
+			stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 			exe := filepath.Join(stateDir, "bin", "model-gateway")
 			if err := os.MkdirAll(proj, 0o700); err != nil {
 				t.Fatal(err)
@@ -294,7 +294,7 @@ func TestReadinessNonGatewayBeforeResolution(t *testing.T) {
 			}
 			home := filepath.Join(root, "home")
 			proj := filepath.Join(root, "proj")
-			stateDir := filepath.Join(home, ".claude", "model-gateway")
+			stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 			if err := os.MkdirAll(proj, 0o700); err != nil {
 				t.Fatal(err)
 			}

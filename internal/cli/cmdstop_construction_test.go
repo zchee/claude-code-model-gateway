@@ -101,7 +101,7 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 	// errLookup is the planted failure of a home or working directory lookup.
 	errLookup := errors.New("planted lookup failure")
 	// The environment of every row names a home and a state directory, and the working directory is a third place,
-	// so that a root taken from the state directory or the working directory differs from the gateway home.
+	// so that a root taken from the state directory or the working directory differs from the legacy gateway home.
 	base := map[string]string{"HOME": cmdStopCtorTHome, "MODEL_GATEWAY_STATE_DIR": cmdStopCtorTState}
 	tests := map[string]struct {
 		// set and unset change the base environment.
@@ -110,11 +110,11 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 		// cwdErr makes the working directory lookup fail.
 		cwdErr bool
 		// want names what the resolver of the same environment returns for the root: "plugin" for PluginRoot("")
-		// and "home" for GatewayHome. wantIs requires an error that errors.Is finds.
+		// and "home" for LegacyGatewayHome. wantIs requires an error that errors.Is finds.
 		want   string
 		wantIs error
 	}{
-		// Catches a plugin root that the environment names and that is ignored for the gateway home.
+		// Catches a plugin root that the environment names and that is ignored for the legacy gateway home.
 		"success: the plugin root the environment names decides": {
 			set:  map[string]string{"CLAUDE_PLUGIN_ROOT": "/cmdstop-ctor/plugin"},
 			want: "plugin",
@@ -126,7 +126,7 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 		},
 		// Catches a root taken from the executable, the state directory or the working directory when no plugin root
 		// is named.
-		"success: without a plugin root the gateway home decides": {
+		"success: without a plugin root the legacy gateway home decides": {
 			want: "home",
 		},
 		// States what the helper returns for a relative home with no plugin root: the resolver's gateway home,
@@ -145,7 +145,7 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 			unset:  []string{"HOME"},
 			wantIs: errLookup,
 		},
-		// Catches a failing resolution of a named plugin root that is dropped or replaced by the gateway home.
+		// Catches a failing resolution of a named plugin root that is dropped or replaced by the legacy gateway home.
 		"error: a plugin root that cannot be resolved is an error whose cause errors.Is finds": {
 			set:    map[string]string{"CLAUDE_PLUGIN_ROOT": "plugin-root"},
 			cwdErr: true,
@@ -188,7 +188,7 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 			case "plugin":
 				want, werr = resolver.PluginRoot("")
 			case "home":
-				want, werr = resolver.GatewayHome()
+				want, werr = resolver.LegacyGatewayHome()
 			default:
 				t.Fatalf("fixture error: the row names no expectation %q", tt.want)
 			}
@@ -203,7 +203,7 @@ func TestCmdStopInstallationRoot(t *testing.T) {
 			}
 			for _, place := range []string{cmdStopCtorTState, cmdStopCtorTWork} {
 				if rel, err := filepath.Rel(place, got); err == nil && (rel == "." || !strings.HasPrefix(rel, "..")) {
-					t.Errorf("installationRoot() = %q, which is %s or below it, want the gateway home", got, place)
+					t.Errorf("installationRoot() = %q, which is %s or below it, want the legacy gateway home", got, place)
 				}
 			}
 		})

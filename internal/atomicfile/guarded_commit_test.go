@@ -39,9 +39,11 @@ func TestGuardedRenameChecksStageAfterCommitCheck(t *testing.T) {
 			original := exclusiveStat(t, path)
 			var staged []StagedPath
 			var replacedPath, retired string
+			checks := 0
 			// The synchronous pre-commit check runs after staging and before rename. It can
 			// change the staged entry during that interval without a concurrent writer or a sleep.
 			check := func() error {
+				checks++
 				if len(staged) != 1 || staged[0].Role != StageContent {
 					t.Fatalf("fixture: commit check did not see one staged image: %+v", staged)
 				}
@@ -60,6 +62,9 @@ func TestGuardedRenameChecksStageAfterCommitCheck(t *testing.T) {
 			w.staged = &staged
 
 			err := w.writeFile(path, []byte(newState), 0o600)
+			if checks != 1 {
+				t.Fatalf("commit check calls = %d, want 1 (publish error: %v)", checks, err)
+			}
 
 			if !tt.replaceStage {
 				if err != nil {

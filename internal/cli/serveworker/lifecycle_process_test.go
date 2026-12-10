@@ -87,7 +87,7 @@ func sandbox(t *testing.T) (string, gatewaytest.Environment, string) {
 		}
 	})
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	state := filepath.Join(env["CLAUDE_CONFIG_DIR"], "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}

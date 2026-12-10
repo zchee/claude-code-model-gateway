@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
@@ -40,16 +41,23 @@ func (s Store) RecordedProjects() ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read project registry: %w", err)
 	}
-	root, err := jsonx.DecodeWire(data)
+	rec, err := strictRegistry(data)
 	if err != nil {
-		return nil, fmt.Errorf("read project registry %s: %s", file, sanitizeJSONError(err))
+		return nil, fmt.Errorf("read project registry %s: %w", file, err)
 	}
-	// member refuses a root that is not an object; the decoder already let the last duplicate member win.
-	list, ok := member(root, "projects")
-	if !ok || list.Kind != '[' {
-		return nil, fmt.Errorf("read project registry %s: no projects list", file)
+	return recordedProjectPaths(rec.projects), nil
+}
+
+// ReadLegacyProjects lists recorded Node projects for diagnosis without pruning or repairing their registry.
+func ReadLegacyProjects(ctx context.Context, legacyHome string) ([]string, error) {
+	if !filepath.IsAbs(legacyHome) {
+		return nil, fmt.Errorf("legacy gateway home %q is not absolute", legacyHome)
 	}
-	return recordedProjectPaths(list.Elements), nil
+	rec, err := readRegistryStrict(ctx, filepath.Join(legacyHome, registryName))
+	if err != nil {
+		return nil, err
+	}
+	return recordedProjectPaths(rec.projects), nil
 }
 
 // RecordedProjectsForWrite lists the paths to observe before editing settings, using the same registry

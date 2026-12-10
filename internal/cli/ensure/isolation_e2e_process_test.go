@@ -150,7 +150,7 @@ func ensureTNewE2EFixture(t *testing.T, shimVer, proxyVer string, extra map[stri
 	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	for _, dir := range []string{home, project, stateDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)

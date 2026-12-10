@@ -92,7 +92,7 @@ func TestRealAdapterNodeLifecycleEnvVectors(t *testing.T) {
 
 	nodePin := writePinned(filepath.Join("bin", "node"), nodeBytes, 0o755)
 	oldCLIPin := writePinned(filepath.Join("legacy", "bin", "model-gateway.js"), oldCLIBody, 0o644)
-	stablePin := writePinned(filepath.Join("home", ".claude", "model-gateway", "bin", "model-gateway"), []byte("#!/bin/sh\necho stable-ok\n"), 0o755)
+	stablePin := writePinned(filepath.Join("home", ".claude", "claude-model-gateway", "bin", "model-gateway"), []byte("#!/bin/sh\necho stable-ok\n"), 0o755)
 
 	pin := gatewaytest.RealFixturePin{
 		CandidateRevision: "0123456789abcdef0123456789abcdef01234567",

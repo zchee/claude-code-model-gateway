@@ -177,7 +177,7 @@ func runLockChild(t testing.TB, args []string) {
 	const phaseLimit = 7 * time.Second
 	watchdog := time.AfterFunc(phaseLimit, func() { os.Exit(2) })
 	defer watchdog.Stop()
-	state := filepath.Join(os.Getenv("HOME"), ".claude", "model-gateway")
+	state := filepath.Join(os.Getenv("HOME"), ".claude", "claude-model-gateway")
 	switch role {
 	case 'A', 'B':
 		files := filesFor(state)
@@ -362,7 +362,7 @@ func entered(t *testing.T, c *child) int {
 func TestConcurrentJournalAppend(t *testing.T) {
 	home := t.TempDir()
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	dir := filepath.Join(home, ".claude", "model-gateway", "logs")
+	dir := filepath.Join(home, ".claude", "claude-model-gateway", "logs")
 	noError(t, os.MkdirAll(dir, 0o700))
 	path := filepath.Join(dir, "lifecycle.jsonl")
 	const seed = `{"event":"seed"}`
@@ -405,7 +405,7 @@ func TestConcurrentJournalAppend(t *testing.T) {
 func TestStateCreationModes(t *testing.T) {
 	home := t.TempDir()
 	env := gatewaytest.NewEnv(home, nil, nil, nil)
-	state := filepath.Join(home, ".claude", "model-gateway")
+	state := filepath.Join(home, ".claude", "claude-model-gateway")
 	noError(t, os.MkdirAll(state, 0o700))
 	writer := startChild(t, env)
 	equal(t, "ready", writer.notice(t))
@@ -432,7 +432,7 @@ func TestProcessContention(t *testing.T) {
 			equal(t, "ready", contender.notice(t))
 			holder.send(t, "H")
 			first := entered(t, holder)
-			state := filepath.Join(home, ".claude", "model-gateway")
+			state := filepath.Join(home, ".claude", "claude-model-gateway")
 			dir := filepath.Join(state, "lifecycle.lock")
 			entries, err := os.ReadDir(dir)
 			noError(t, err)

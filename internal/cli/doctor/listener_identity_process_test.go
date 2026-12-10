@@ -42,6 +42,7 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/cli/doctor"
+	statuscli "github.com/zchee/claude-model-gateway/internal/cli/status"
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
@@ -719,8 +720,7 @@ const (
 type docLstTScene struct {
 	kind    docLstTKind
 	journal docLstTJournal
-	// historyInState places the journal below the runtime state directory instead of the install home; it is
-	// meaningful only with opts.stateDirOverride.
+	// historyInState places the journal below the runtime state directory instead of the legacy directory.
 	historyInState bool
 	// health and models are the /healthz body and the /v1/models body of the listener doctor reads the listing on;
 	// an empty models answers 503. docLstTSceneOf fills them from the kind.
@@ -786,7 +786,7 @@ func docLstTArrange(t *testing.T, s docLstTScene) *docLstTWorld {
 	// Only an owned supervisor is classified against the real state root, whose guardian record decides it; every
 	// other holder is classified against an empty root, so that the proof creates nothing in the home.
 	storeRoot := docLstTEmptyRoot(t)
-	nodeScript := filepath.Join(f.gatewayHome, "bin", "model-gateway.js")
+	nodeScript := filepath.Join(f.legacyHome, "bin", "model-gateway.js")
 	switch s.kind {
 	case docLstTNodeSame, docLstTNodeSameWorker, docLstTNodeSplit:
 		w.node = docLstTStartNode(t, f, nodeScript, s.health, s.models, false)
@@ -840,7 +840,7 @@ func docLstTArrange(t *testing.T, s docLstTScene) *docLstTWorld {
 		}
 	}
 	docCliTWriteFile(t, f.localSettingsPath(), docCliTSettingsJSON(w.publicURL()), 0o600)
-	historyRoot := f.gatewayHome
+	historyRoot := f.legacyHome
 	if s.historyInState {
 		historyRoot = f.stateDir
 	}
@@ -957,7 +957,7 @@ func docLstTHolderSampler(f *docCliTFixture, storeRoot, port string) (func(conte
 		return nil, fmt.Errorf("port %q: %w", port, err)
 	}
 	probe := procinfo.New(func(k string) (string, bool) { v, ok := f.env[k]; return v, ok })
-	auth := ownership.Authority{Records: ownership.Store{Root: storeRoot}, Probe: &probe, Legacy: ownership.NodeGateway(f.gatewayHome, nil)}
+	auth := ownership.Authority{Records: ownership.Store{Root: storeRoot}, Probe: &probe, Legacy: ownership.NodeGateway(f.legacyHome, nil)}
 	return func(ctx context.Context) (ownership.Owner, error) {
 		return auth.Resolve(ctx, "guardian", uint16(n))
 	}, nil
@@ -1262,6 +1262,11 @@ const docLstTInvalidFixture = "INCONCLUSIVE FIXTURE:"
 // has then failed and its further assertions are not made.
 func (w *docLstTWorld) run(t *testing.T) (docLstTResult, bool) {
 	t.Helper()
+	return w.runCommand(t, doctor.Run)
+}
+
+func (w *docLstTWorld) runCommand(t *testing.T, command func(context.Context, cmdctx.Call) int) (docLstTResult, bool) {
+	t.Helper()
 	if err := w.recheckHolder(t); err != nil {
 		t.Fatalf("%s before the run: %v", docLstTInvalidFixture, err)
 	}
@@ -1274,7 +1279,7 @@ func (w *docLstTWorld) run(t *testing.T) (docLstTResult, bool) {
 		t.Fatalf("%s only %v left after the first inventory before the holder must be released, less than the %v a run needs", docLstTInvalidFixture, left, docLstTMinRun)
 	}
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
-	code, panicked := docLstTCallDoctor(ctx, w.f.call())
+	code, panicked := docLstTCallCommand(ctx, w.f.call(), command)
 	returned := time.Now()
 	ctxErr := ctx.Err()
 	cancel()
@@ -1305,11 +1310,10 @@ func (w *docLstTWorld) run(t *testing.T) (docLstTResult, bool) {
 	return docLstTResult{code: code, log: w.f.log.String(), errs: w.f.errs.String()}, true
 }
 
-// docLstTCallDoctor runs doctor and returns its exit code, or the value it panicked with. Unlike the stock fixture's
-// runner it reports nothing itself, so that a panic is judged only once the fixture was found valid.
-func docLstTCallDoctor(ctx context.Context, call cmdctx.Call) (code int, panicked any) {
+// docLstTCallCommand catches panics so assertions can distinguish a command failure from a broken holder fixture.
+func docLstTCallCommand(ctx context.Context, call cmdctx.Call, command func(context.Context, cmdctx.Call) int) (code int, panicked any) {
 	defer func() { panicked = recover() }()
-	return doctor.Run(ctx, call), nil
+	return command(ctx, call), nil
 }
 
 // docLstTLine is one complete line on its stream.
@@ -2061,7 +2065,7 @@ func (w *docLstTWorld) facts() docLstTFacts {
 		historyInState: w.scene.historyInState,
 		health:         w.scene.health,
 		models:         w.scene.models,
-		gatewayHome:    w.f.gatewayHome,
+		gatewayHome:    w.f.legacyHome,
 		stableCmd:      w.stableCmd,
 		publicPort:     w.publicPort,
 		listingPort:    w.listingPort,
@@ -2514,14 +2518,15 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 			}
 			var reported []string
 			for i, kind := range tt.launchers {
+				path := filepath.Join(w.f.legacyHome, [...]string{"model-gateway.js", "update.js"}[i])
 				switch kind {
 				case "node":
-					docCliTWriteFile(t, images[i].Path, string(nodeImages[i]), 0o600)
-					reported = append(reported, images[i].Path)
+					docCliTWriteFile(t, path, string(nodeImages[i]), 0o600)
+					reported = append(reported, path)
 				case "trampoline":
-					docCliTWriteFile(t, images[i].Path, string(images[i].Data), images[i].Mode)
-					if err := os.Chmod(images[i].Path, images[i].Mode); err != nil {
-						t.Fatalf("fixture error: chmod %s: %v", images[i].Path, err)
+					docCliTWriteFile(t, path, string(images[i].Data), images[i].Mode)
+					if err := os.Chmod(path, images[i].Mode); err != nil {
+						t.Fatalf("fixture error: chmod %s: %v", path, err)
 					}
 				}
 			}
@@ -2535,7 +2540,7 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 				docCliTWriteFile(t, w.f.registryPath(), fmt.Sprintf(`{"projects":[%q]}`+"\n", registered), 0o600)
 			}
 			if tt.legacyHook != "" {
-				docCliTWriteFile(t, files[tt.legacyHook], docLstTLegacyHook(w.f.gatewayHome), 0o600)
+				docCliTWriteFile(t, files[tt.legacyHook], docLstTLegacyHook(w.f.legacyHome), 0o600)
 			}
 			for _, scope := range tt.cleanHooks {
 				docCliTWriteFile(t, files[scope], docLstTCleanHooks(w.stableCmd), 0o600)
@@ -2545,17 +2550,137 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 				return
 			}
 			launchers, each := docLstTLauncherFamily(reported)
-			e := w.facts().expect(docLstTCell{code: 0}).also(launchers).also(docLstTHookFamilies(files[tt.legacyHook], docLstTLegacyHookCommand(w.f.gatewayHome))...)
+			e := w.facts().expect(docLstTCell{code: 0}).also(launchers).also(docLstTHookFamilies(files[tt.legacyHook], docLstTLegacyHookCommand(w.f.legacyHome))...)
 			e.present = append(e.present, each...)
 			docLstTAssert(t, res, e)
 		})
 	}
 }
 
-// TestDoctorMigrationHistoryDiagnostics checks where doctor reads the migration history and how it reports a history
-// it cannot use, on the stock fixture's holder (judged as today). The history is the install home's, also when the
-// runtime state directory is overridden: a journal there is reported, an invalid one there fails, and an invalid one
-// below the overridden state directory is not the history and gives no history record. An unreadable migration root
+func TestDoctorDistinguishesNodeInstallationFromGoReadiness(t *testing.T) {
+	nodeImage, err := os.ReadFile(filepath.Join("..", "..", "selfinstall", "testdata", "node-command-launcher.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]struct {
+		kind          docLstTKind
+		wantReadiness string
+	}{
+		"success: a stopped Node installation does not imply a listener":           {kind: docLstTVacant, wantReadiness: "shim-down"},
+		"success: healthy Node is named as the Node holder":                        {kind: docLstTNodeSame},
+		"success: an owned Go supervisor is ready despite a Node launcher on disk": {kind: docLstTGoReady, wantReadiness: "ready"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			scene := docLstTSceneOf(tt.kind, docLstTNoJournal)
+			// Both builds read the healthy proxy from the same S; the Node listener answers the same
+			// health version as Go, so ownership rather than proxy availability or version decides attribution.
+			scene.opts.stateDirOverride = true
+			scene.health = docLstTCurrentHealth
+			w := docLstTArrange(t, scene)
+			launcher := filepath.Join(w.f.legacyHome, "model-gateway.js")
+			docCliTWriteFile(t, launcher, string(nodeImage), 0o600)
+			// The fixture proves the holder or vacancy again before invoking doctor and releases it after sampling.
+			res, ok := w.run(t)
+			if !ok {
+				return
+			}
+			wantNodeHolder := tt.kind == docLstTNodeSame
+			log := res.lines(docLstTLog)
+			scriptFinding := "legacy launcher " + strconv.Quote(launcher) + " is not the trampoline"
+			if !slices.Contains(log, scriptFinding) {
+				t.Errorf("doctor omitted the Node install artifact %q; log:\n%s", scriptFinding, res.log)
+			}
+			if got := slices.Contains(log, docLstTVersionNA); got != wantNodeHolder {
+				t.Errorf("Go serving-version waiver = %t, want %t; log:\n%s", got, wantNodeHolder, res.log)
+			}
+			if wantNodeHolder {
+				holder := w.facts().holderRecord()
+				if !slices.Contains(log, holder) {
+					t.Errorf("doctor omitted the live Node holder %q; log:\n%s", holder, res.log)
+				}
+			} else if strings.Contains(res.log, ": legacy-node (PID ") {
+				t.Errorf("doctor mistook a Node launcher for a live Node holder; log:\n%s", res.log)
+			}
+			docLstTAssertReadinessAttribution(t, w, res, tt.wantReadiness)
+		})
+	}
+}
+
+func TestStatusDistinguishesNodeHealthFromGoReadiness(t *testing.T) {
+	tests := map[string]struct {
+		kind          docLstTKind
+		wantReadiness string
+	}{
+		"success: a healthy matching-version Node listener is not the installed Go gateway": {kind: docLstTNodeSame},
+		"success: the owned Go listener reports running and ready":                          {kind: docLstTGoReady, wantReadiness: "ready"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			scene := docLstTSceneOf(tt.kind, docLstTNoJournal)
+			scene.health = docLstTCurrentHealth
+			scene.opts.stateDirOverride = true
+			w := docLstTArrange(t, scene)
+			// Before the command snapshots the tree, install the ordinary reader's lock and, for Go,
+			// restore the decimal mirror removed by the doctor-only fixture. Only the command's report is at issue.
+			_, err := (ownership.Store{Root: w.f.stateDir}).ReadContext(t.Context(), "guardian")
+			if w.owned != nil && err != nil || w.owned == nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("prepare normal status record observation: %v", err)
+			}
+			res, ok := w.runCommand(t, statuscli.Run)
+			if !ok {
+				return
+			}
+			docLstTAssertReadinessAttribution(t, w, res, tt.wantReadiness)
+		})
+	}
+}
+
+func docLstTAssertReadinessAttribution(t *testing.T, w *docLstTWorld, res docLstTResult, wantReadiness string) {
+	t.Helper()
+	const ready = "Codex readiness: ready"
+	const readinessPrefix = "Codex readiness: "
+	var wantShim string
+	switch w.kind {
+	case docLstTNodeSame:
+		wantShim = fmt.Sprintf("running-foreign (PID %d, %s)", w.holderPID, w.f.legacyHome)
+	case docLstTGoReady:
+		wantShim = "running-ours (serving " + docCliTVersion + ")"
+	case docLstTVacant:
+		wantShim = "stopped"
+	default:
+		t.Fatalf("fixture has no expected readiness attribution for %q", w.kind)
+	}
+	var shim, readiness []string
+	for _, stream := range []docLstTStream{docLstTLog, docLstTErr} {
+		for _, line := range res.lines(stream) {
+			switch {
+			case strings.HasPrefix(line, "shim (model router) on :"):
+				shim = append(shim, line)
+			case strings.HasPrefix(line, readinessPrefix):
+				readiness = append(readiness, line)
+			}
+		}
+	}
+	if diff := gocmp.Diff([]string{"shim (model router) on :" + w.listingPort + ": " + wantShim}, shim); diff != "" {
+		t.Errorf("shim attribution (-want +got):\n%s", diff)
+	}
+	if wantReadiness != "" {
+		if diff := gocmp.Diff([]string{readinessPrefix + wantReadiness}, readiness); diff != "" {
+			t.Errorf("Codex readiness (-want +got):\n%s", diff)
+		}
+	} else if slices.Contains(readiness, ready) {
+		// This generic ready record claims readiness of the installed Go gateway; a separate Node health
+		// record with explicit attribution is valid and is not rejected.
+		t.Errorf("Node health was reported as Go readiness: %q", ready)
+	}
+	if t.Failed() {
+		t.Logf("exit code %d\nlog:\n%s\nstderr:\n%s", res.code, res.log, res.errs)
+	}
+}
+
+// TestDoctorMigrationHistoryDiagnostics checks that doctor reads migration history only from the legacy directory,
+// not the Go default or an override. An unreadable migration root
 // and an older unfinished journal followed by a later one fail with the shared history record, which names the
 // migration root, an opaque cause and the inspect-before-retry clause.
 func TestDoctorMigrationHistoryDiagnostics(t *testing.T) {
@@ -2570,6 +2695,10 @@ func TestDoctorMigrationHistoryDiagnostics(t *testing.T) {
 		"error: an invalid journal in the install home fails when the state directory is overridden": {
 			scene: docLstTScene{kind: docLstTUnknown, journal: docLstTInvalid, health: docLstTCurrentHealth, opts: docCliTOptions{stateDirOverride: true}},
 			want:  docLstTCell{code: 1, journal: docLstTInvalid},
+		},
+		"success: an invalid journal below the default Go root is not the history": {
+			scene: docLstTScene{kind: docLstTUnknown, journal: docLstTInvalid, historyInState: true, health: docLstTCurrentHealth},
+			want:  docLstTCell{code: 0},
 		},
 		"success: an invalid journal below the overridden state directory is not the history": {
 			scene: docLstTScene{kind: docLstTUnknown, journal: docLstTInvalid, historyInState: true, health: docLstTCurrentHealth, opts: docCliTOptions{stateDirOverride: true}},

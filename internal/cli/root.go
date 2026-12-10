@@ -57,6 +57,8 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
 	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
+	"github.com/zchee/claude-model-gateway/internal/shadow"
 	"github.com/zchee/claude-model-gateway/internal/shimstate"
 )
 
@@ -79,12 +81,14 @@ type Process struct {
 	// OpenShadowEvidence replaces the report's evidence opener when non-nil.
 	// The report owns and closes any file the opener returns.
 	OpenShadowEvidence func(stateDir string) (*os.File, int64, error)
+	admitStateDir      func(func() (string, error), func(string) string) (string, bool, error)
+	relativeStateError func(string) error
 }
 
 // Run dispatches argv, including the executable name, and returns an exit status.
-// It uses lookup and home to resolve paths without reading the process environment. The environment list it gives
-// the commands holds the gateway's registered variables that lookup reports, as NAME=value in the order of the
-// environment catalog; it supplies no working directory or executable.
+// It uses lookup and home without reading the process environment. Child commands receive registered
+// variables as NAME=value entries, with the admitted state directory appended. Run supplies no working
+// directory or executable.
 func Run(argv []string, stdin io.Reader, stdout, stderr io.Writer, lookup func(string) (string, bool), home func() (string, error)) int {
 	return run(argv, stdin, stdout, stderr, lookup, home, sourceCommands())
 }
@@ -101,6 +105,10 @@ func run(argv []string, stdin io.Reader, stdout, stderr io.Writer, lookup func(s
 		p.Environ = func() []string {
 			var entries []string
 			for _, variable := range config.Variables() {
+				if variable.Name == "MODEL_GATEWAY_STATE_DIR" {
+					// State is supplied from admission, not by enumerating the raw override again.
+					continue
+				}
 				if value, ok := lookup(variable.Name); ok {
 					entries = append(entries, variable.Name+"="+value)
 				}
@@ -134,6 +142,7 @@ func runProcessContext(ctx context.Context, argv []string, stdin io.Reader, stdo
 	var args []string
 	if len(argv) > 1 {
 		args = argv[1:]
+		p.relativeStateError = relativeStatePolicy(args)
 	}
 	if handled, status := runShadowGate(args, stdin, stdout, stderr, p); handled {
 		return status
@@ -152,14 +161,14 @@ func runProcessContext(ctx context.Context, argv []string, stdin io.Reader, stdo
 	// may write to the process's stderr, outside the injected lookups and writers.
 	if command != cobra.ShellCompRequestCmd && command != cobra.ShellCompNoDescRequestCmd &&
 		!slices.ContainsFunc(root.Commands(), func(cmd *cobra.Command) bool { return cmd.Name() == command }) {
-		state, ok := lookup("MODEL_GATEWAY_STATE_DIR")
-		if !ok || state == "" {
-			dir, err := home()
-			if err != nil {
-				_, _ = fmt.Fprintf(stderr, "model-gateway: cannot determine the home directory: %v\n", err)
-				return 1
+		state, err := paths.New(lookup, home, p.Cwd).StateDir()
+		if err != nil {
+			// HomeDir wraps fallback lookup failures; usage already supplies its own context.
+			if cause := errors.Unwrap(err); cause != nil {
+				err = cause
 			}
-			state = filepath.Join(dir, ".claude", installedName)
+			_, _ = fmt.Fprintf(stderr, "model-gateway: cannot determine the home directory: %v\n", err)
+			return 1
 		}
 		requestLog, ok := lookup("CODEX_GATEWAY_REQUEST_LOG_PATH")
 		if !ok {
@@ -216,6 +225,8 @@ type sourceCommand struct {
 }
 
 type invocation struct {
+	paths                   paths.Resolver
+	admit                   func(func() (string, error), func(string) string) (string, bool, error)
 	ctx                     context.Context // The context the root was executed with.
 	name                    string
 	scan                    *commandScan // Nil for the early stdin-only dispatch.
@@ -236,7 +247,7 @@ type commandScan struct {
 }
 
 func sourceCommands() []sourceCommand {
-	return []sourceCommand{
+	commands := []sourceCommand{
 		// lib/commands.js:2936.
 		{
 			name: "setup", short: "Install the proxy binary", mode: scanPresence, flags: []string{"--preserve-wiring"},
@@ -327,6 +338,26 @@ func sourceCommands() []sourceCommand {
 		// lib/commands.js:3040 and lib/request-worker.js:1208 onward.
 		{name: "serve-worker", short: "Run the worker in the foreground", hidden: true, mode: scanNone, handle: serveWorker},
 	}
+	for i, cmd := range commands {
+		var normalize func(string) string
+		switch cmd.name {
+		case "models": // Endpoint only.
+			continue
+		case readinessGateName, "env", "pin": // These handlers validate input before admission.
+			continue
+		case "setup", "ensure":
+			normalize = filepath.Clean
+		}
+		commands[i].handle = func(inv invocation) error {
+			call := cmdctx.Call{Paths: inv.paths, Lookup: inv.lookup, Environ: inv.environ, AdmitStateDir: inv.admit}
+			if err := call.BindStateDir(inv.cwd, normalize); err != nil {
+				return reportFatal(inv.streams.Error, err)
+			}
+			inv.paths, inv.lookup, inv.environ, inv.admit = call.Paths, call.Lookup, call.Environ, nil
+			return cmd.handle(inv)
+		}
+	}
+	return commands
 }
 
 func scanFlag(scan *commandScan, flag string) bool {
@@ -354,6 +385,14 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
 	}
 	root.SetErrPrefix(installedName + ":")
+	resolver := paths.New(p.Lookup, p.Home, p.Cwd)
+	p.admitStateDir = func(cwd func() (string, error), normalize func(string) string) (string, bool, error) {
+		state, explicit, err := admitStateDir(Process{Lookup: p.Lookup, Cwd: cwd, relativeStateError: p.relativeStateError}, resolver, normalize)
+		if errors.Is(err, errLegacyState) || errors.Is(err, errUnconfirmedState) {
+			err = fmt.Errorf("%w.", err) //nolint:staticcheck // Command handlers print this operator diagnostic verbatim.
+		}
+		return state, explicit, err
+	}
 	for _, spec := range commands {
 		cmd := &cobra.Command{
 			Use:                spec.name,
@@ -368,8 +407,10 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 				}
 				stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
 				call := invocation{
-					ctx:  ctx,
-					name: spec.name, stdin: cmd.InOrStdin(),
+					paths: resolver,
+					admit: p.admitStateDir,
+					ctx:   ctx,
+					name:  spec.name, stdin: cmd.InOrStdin(),
 					lookup: p.Lookup, environ: p.Environ, home: p.Home, cwd: p.Cwd, executable: p.Executable, exit: p.Exit,
 					observeWorkerStartFence: p.ObserveWorkerStartFence,
 				}
@@ -420,6 +461,9 @@ func handled(cmd *cobra.Command, err error) error {
 // the executable and a registry entry never decide it. A failure to resolve any of them is handed to the supervisor,
 // which refuses only a managed proxy over it, and grants no root it could not resolve.
 func serveShim(call invocation) error {
+	if err := selfinstall.CheckLegacy(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
 	var executable string
 	if call.executable != nil {
 		path, err := call.executable()
@@ -446,7 +490,10 @@ func serveShim(call invocation) error {
 	if registryErr != nil {
 		registryErr = fmt.Errorf("could not resolve the plugin registries: %w", registryErr)
 	}
-	return reportFatal(call.streams.Error, serveshim.Run(context.Background(), serveshim.Options{
+	if err := selfinstall.CheckLegacy(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	return reportFatal(call.streams.Error, serveshim.Run(call.ctx, serveshim.Options{
 		Environment: environ, Home: call.home, Executable: executable,
 		Version: version.String(), Stdout: call.streams.Output, Stderr: call.streams.Error,
 		PluginRoot: root, RegistryDirs: install.RegistryDirectories(files), ProxyPathsErr: errors.Join(rootErr, registryErr),
@@ -456,31 +503,38 @@ func serveShim(call invocation) error {
 
 // serveWorker runs the request worker in the foreground (lib/commands.js:3040).
 func serveWorker(call invocation) error {
-	return reportFatal(call.streams.Error, serveworker.Run(context.Background(), serveworker.Options{
-		Lookup: call.lookup, Home: call.home, Cwd: call.cwd,
+	if err := selfinstall.CheckLegacy(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	return reportFatal(call.streams.Error, serveworker.Run(call.ctx, serveworker.Options{
+		Paths: &call.paths, Lookup: call.lookup, Home: call.home, Cwd: call.cwd,
 		Version: version.String(), Stdout: call.streams.Output, Stderr: call.streams.Error, Exit: call.exit,
 	}))
 }
 
 // startCommand starts or replaces the shim supervisor under the lifecycle lock (lib/commands.js:2944-2948).
 func startCommand(call invocation) error {
+	ctx, release, err := selfinstall.AdmitLifecycleHome(call.ctx, call.paths)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	defer release()
+	call.ctx = ctx
 	gateway, err := launchGateway(call)
 	if err != nil {
 		return reportFatal(call.streams.Error, err)
 	}
-	var outcome launch.Outcome
-	err = gateway.Lock.With(context.Background(), func(ctx context.Context) error {
-		var startErr error
-		outcome, startErr = gateway.Start(ctx, launch.StartRequest{Operation: "start", ResumeIntent: true})
-		return startErr
-	})
+	if err := selfinstall.InitializeAdmittedState(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	outcome, err := gateway.Start(call.ctx, launch.StartRequest{Operation: "start", ResumeIntent: true})
 	return reportStartOutcome(call.streams.Error, outcome, err)
 }
 
 // recoverCommand restores a stopped-down or stale supervisor quietly unless recovery is disabled in settings
 // (lib/commands.js:633-638,2949).
 func recoverCommand(call invocation) error {
-	resolver := paths.New(call.lookup, call.home, call.cwd)
+	resolver := call.paths
 	cwd, err := call.cwd()
 	if err != nil {
 		cwd = ""
@@ -497,11 +551,20 @@ func recoverCommand(call invocation) error {
 		_, _ = fmt.Fprintf(call.streams.Error, "Model Gateway recovery is explicitly disabled; re-enable %s in enabledPlugins or unwire with env --remove.\n", readiness.PluginID)
 		return nil
 	}
+	ctx, release, err := selfinstall.AdmitLifecycleHome(call.ctx, call.paths)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	defer release()
+	call.ctx = ctx
 	gateway, err := launchGateway(call)
 	if err != nil {
 		return reportFatal(call.streams.Error, err)
 	}
-	outcome, err := gateway.Start(context.Background(), launch.StartRequest{Operation: "recover", Quiet: true})
+	if err := selfinstall.InitializeAdmittedState(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	outcome, err := gateway.Start(call.ctx, launch.StartRequest{Operation: "recover", Quiet: true})
 	return reportStartOutcome(call.streams.Error, outcome, err)
 }
 
@@ -521,11 +584,20 @@ func reportStartOutcome(stderr io.Writer, outcome launch.Outcome, err error) err
 // self-stop only the fixed unconfirmed line is printed, also when the command's context ended beside it. `stopped`
 // goes to the Log stream only after a complete stop. Any other error is printed as a serve command's error.
 func stopCommand(call invocation) error {
+	ctx, release, err := selfinstall.AdmitLifecycleHome(call.ctx, call.paths)
+	if err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	defer release()
+	call.ctx = ctx
 	gateway, err := stopGateway(call)
 	if err != nil {
 		return reportFatal(call.streams.Error, err)
 	}
-	text, err := gateway.Stop(context.Background())
+	if err := selfinstall.InitializeAdmittedState(call.ctx, call.paths); err != nil {
+		return reportFatal(call.streams.Error, err)
+	}
+	text, err := gateway.Stop(call.ctx)
 	switch {
 	case text != "":
 		_, _ = fmt.Fprintf(call.streams.Error, "%s: %s.\n", installedName, strings.ReplaceAll(text, "\n", "; "))
@@ -580,7 +652,10 @@ func launchGatewayFromCall(call cmdctx.Call, notice func(string), requireLockHos
 }
 
 func launchGateway(call invocation) (launch.Gateway, error) {
-	resolver := paths.New(call.lookup, call.home, call.cwd)
+	if err := selfinstall.CheckLegacy(call.ctx, call.paths); err != nil {
+		return launch.Gateway{}, err
+	}
+	resolver := call.paths
 	return launchGatewayWithCwd(call.lookup, resolver, call.streams, call.executable, call.environ, version.String(), nil, true, call.cwd)
 }
 
@@ -624,9 +699,19 @@ func launchGatewayWith(
 	if notice != nil {
 		gateway.Error = noticeWriter{fn: notice}
 	}
+	if !shadow.Enabled(lookup) {
+		gateway.ProxyPort, err = serveshim.ProxyPort(lookup)
+		if err != nil {
+			return launch.Gateway{}, err
+		}
+	}
 	gateway.ProxyBinary = paths.ProxyBinary(gateway.StateDir)
 	gateway.Executable = exe
-	gateway.StableCommand = exe
+	stable, err := selfinstall.StableCommandPath(resolver)
+	if err != nil {
+		return launch.Gateway{}, err
+	}
+	gateway.StableCommand = stable
 	gateway.Version = ver
 	gateway.Environ = environ
 	gateway.DrainTimeoutMS = config.DrainTimeout.Get(lookup)
@@ -651,20 +736,28 @@ func launchGatewayWith(
 		HealthPort: healthPort,
 		Warn:       streams.Error,
 	}
-	execs := sweepExecutables(gateway.StateDir, exe)
+	execs := sweepExecutables(stable, exe)
 	gateway.Sweep = func(ctx context.Context, supervisor ownership.Owner) {
-		launch.OrphanSweeper{
+		sweeper := launch.OrphanSweeper{
 			StateDir:    gateway.StateDir,
 			Version:     gateway.Version,
 			Executables: execs,
 			Processes:   probe,
-		}.Sweep(ctx, supervisor)
+		}
+		if observe, _ := ctx.Value(observeOrphanSweeperKey{}).(func(launch.OrphanSweeper)); observe != nil {
+			observe(sweeper)
+		}
+		sweeper.Sweep(ctx, supervisor)
 	}
 	return gateway, nil
 }
 
+// observeOrphanSweeperKey carries a func(launch.OrphanSweeper) that receives, read-only, the sweeper a
+// gateway sweep is about to run. No production caller sets it; a missing or nil value changes nothing.
+type observeOrphanSweeperKey struct{}
+
 func newGatewayBase(call invocation) (launch.Gateway, procinfo.Probe, error) {
-	return newGatewayBaseFromResolver(call.lookup, paths.New(call.lookup, call.home, call.cwd), call.streams, true)
+	return newGatewayBaseFromResolver(call.lookup, call.paths, call.streams, true)
 }
 
 func newGatewayBaseFromResolver(
@@ -705,8 +798,9 @@ func newGatewayBaseFromResolver(
 	}
 	probe := procinfo.New(lookup)
 	return launch.Gateway{
-		StateDir:   state,
-		PublicPort: uint16(port),
+		CheckLegacy: func(ctx context.Context) error { return selfinstall.CheckLegacy(ctx, resolver) },
+		StateDir:    state,
+		PublicPort:  uint16(port),
 		Authority: ownership.Authority{
 			Records:   ownership.Store{Root: state},
 			Processes: probe,
@@ -733,7 +827,7 @@ func (w noticeWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func sweepExecutables(state, exe string) []string {
+func sweepExecutables(stable, exe string) []string {
 	var execs []string
 	add := func(p string) {
 		if p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p && !slices.Contains(execs, p) {
@@ -744,7 +838,15 @@ func sweepExecutables(state, exe string) []string {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		add(resolved)
 	}
-	add(filepath.Join(state, "bin", installedName))
+	add(stable)
+	// Only the configuration route may be linked. A link below it must not authorize an unrelated image.
+	goHome := filepath.Dir(filepath.Dir(stable))
+	if physicalConfig, err := filepath.EvalSymlinks(filepath.Dir(goHome)); err == nil {
+		physical := filepath.Join(physicalConfig, filepath.Base(goHome), "bin", installedName)
+		if resolved, err := filepath.EvalSymlinks(stable); err == nil && resolved == physical {
+			add(resolved)
+		}
+	}
 	return execs
 }
 
@@ -781,7 +883,7 @@ func installationRoot(lookup func(string) (string, bool), resolver paths.Resolve
 	if config.PluginRoot.Get(lookup) != "" {
 		root, err = resolver.PluginRoot("")
 	} else {
-		root, err = resolver.GatewayHome()
+		root, err = resolver.LegacyGatewayHome()
 	}
 	if err != nil {
 		return "", fmt.Errorf("could not resolve this installation's root: %w", err)
@@ -795,6 +897,10 @@ func installationRoot(lookup func(string) (string, bool), resolver paths.Resolve
 func reportFatal(stderr io.Writer, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, engmigrate.ErrLegacy) && err.Error() == engmigrate.ErrLegacy.Error() {
+		_, _ = fmt.Fprintln(stderr, engmigrate.LegacyInstallationMessage)
+		return errReported
 	}
 	const prefix = installedName + ": "
 	line := strings.ReplaceAll(strings.TrimRight(causeText(err, prefix), "\n"), "\n", "; ")

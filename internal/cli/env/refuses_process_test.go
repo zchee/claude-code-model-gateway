@@ -106,14 +106,14 @@ func TestEnvRefusesBeforeWriting(t *testing.T) {
 			case symlinkedLauncher:
 				elsewhere := filepath.Join(f.root, "elsewhere-launcher.js")
 				f.writeFile(t, elsewhere, "#!/usr/bin/env node\n", 0o600)
-				f.mkdir(t, f.gatewayHome, 0o700)
+				f.mkdir(t, f.legacyHome, 0o700)
 				if err := os.Symlink(elsewhere, f.launcher); err != nil {
 					t.Fatal(err)
 				}
 				wantErr = "model-gateway: cannot verify model-gateway installation at " + f.launcher
 			case invalidJournal:
 				f.placeJournal(t, false, true)
-				wantErr = "model-gateway: cannot verify model-gateway installation at " + f.gatewayHome
+				wantErr = "model-gateway: cannot verify model-gateway installation at " + f.legacyHome
 			}
 			before := f.tree(t)
 

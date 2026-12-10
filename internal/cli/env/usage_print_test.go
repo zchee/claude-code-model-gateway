@@ -181,7 +181,8 @@ func TestEnvUsageAndPrint(t *testing.T) {
 			if err := os.MkdirAll(home, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+			gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
+			legacyHome := filepath.Join(home, ".claude", "model-gateway")
 			if tt.pinsJSON != "" {
 				if err := os.MkdirAll(gatewayHome, 0o700); err != nil {
 					t.Fatal(err)
@@ -218,11 +219,13 @@ func TestEnvUsageAndPrint(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(base, "proj")); err == nil {
 				t.Errorf("unexpectedly created project directory")
 			}
-			if _, err := os.Stat(filepath.Join(gatewayHome, "model-gateway.js")); err == nil {
-				t.Errorf("unexpectedly published command launcher")
-			}
-			if _, err := os.Stat(filepath.Join(gatewayHome, "wiring.json")); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("wiring.json stat err = %v; want fs.ErrNotExist", err)
+			for _, root := range []string{legacyHome, gatewayHome} {
+				for _, name := range []string{"model-gateway.js", "wiring.json"} {
+					path := filepath.Join(root, name)
+					if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("lstat %s: %v, want fs.ErrNotExist", path, err)
+					}
+				}
 			}
 		})
 	}

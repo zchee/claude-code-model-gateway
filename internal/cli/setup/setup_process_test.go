@@ -371,7 +371,7 @@ func TestSetupAutomaticWiring(t *testing.T) {
 			wantCode:      0,
 			wantLogSubstr: []string{"written to ", "Restart Claude Code"},
 			checkAfter: func(t *testing.T, f *setupCliTFixture) {
-				if _, err := os.Stat(filepath.Join(f.gatewayHome, "model-gateway.js")); err != nil {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(f.gatewayHome), "model-gateway", "model-gateway.js")); err != nil {
 					t.Errorf("expected published command launcher, stat err=%v", err)
 				}
 				if _, err := os.Stat(f.localSettings); err != nil {
@@ -715,7 +715,7 @@ func TestSetupWorkerRestartExchange(t *testing.T) {
 
 			switch tt.mode {
 			case "legacy-node":
-				primary = f.startDecoyNodeListener(t, "legacy", filepath.Join(f.gatewayHome, "bin", "model-gateway.js"))
+				primary = f.startDecoyNodeListener(t, "legacy", filepath.Join(filepath.Dir(f.gatewayHome), "model-gateway", "bin", "model-gateway.js"))
 			case "foreign-node":
 				otherInstall := filepath.Join(f.root, "other-model-gateway")
 				primary = f.startDecoyNodeListener(t, "foreign", filepath.Join(otherInstall, "bin", "model-gateway.js"))

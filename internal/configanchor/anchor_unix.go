@@ -115,7 +115,6 @@ func (a *Anchor) CheckWorkerBirths() error {
 	if err := a.Check(); err != nil {
 		return err
 	}
-	// Read only the active Go state, which still uses the shared layout.
 	parent := a.Gateway()
 	if parent == nil {
 		return nil
@@ -565,8 +564,8 @@ func (a *Anchor) UnlockHome() error {
 	return nil
 }
 
-// Initialize creates only the missing active-state directory in the shared layout.
-func (a *Anchor) Initialize() error { return a.InitializeLegacyGateway() }
+// Initialize creates the default Go state directory under the held home flock.
+func (a *Anchor) Initialize() error { return a.InitializeGoGateway() }
 
 // InitializeGoGateway creates the Go-only directory when absent, under the held home flock.
 func (a *Anchor) InitializeGoGateway() error {

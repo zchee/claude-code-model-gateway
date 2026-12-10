@@ -93,7 +93,7 @@ func statCoreTNewFixture(t *testing.T) *statCoreTFixture {
 	t.Helper()
 	root := t.TempDir()
 	f := &statCoreTFixture{root: root, home: filepath.Join(root, "home"), project: filepath.Join(root, "project")}
-	f.state = filepath.Join(f.home, ".claude", "model-gateway")
+	f.state = filepath.Join(f.home, ".claude", "claude-model-gateway")
 	for _, dir := range []string{f.project, f.state} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("create the fixture directory %s: %v", dir, err)

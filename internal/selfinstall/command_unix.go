@@ -45,6 +45,53 @@ type homeLock struct {
 	registries  []registryObservation // Evidence admitted under this flock.
 }
 
+// inspectLegacyRuntime observes only names used by the old runtime. The existence of
+// a record, even malformed, vetoes admission; it grants no authority over a PID.
+func inspectLegacyRuntime(anchor *configanchor.Anchor) (bool, error) {
+	parent := anchor.LegacyGateway()
+	if parent == nil {
+		return false, nil
+	}
+	for _, name := range [...]string{"guardian.pid", "guardian.pid.json", "shim.pid", "shim.pid.json", "proxy.pid", "proxy.pid.json", "lifecycle.lock", "gateway.sock", "intentionally-stopped.json"} {
+		_, err := entryIdentity(parent, name)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err == nil, err
+		}
+	}
+	before, err := entryIdentity(parent, "bin")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	path := filepath.Join(anchor.LegacyGatewayPath(), "bin")
+	fd, err := retryEINTR(func() (int, error) {
+		return unix.Openat(int(parent.Fd()), "bin", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	})
+	if err != nil {
+		return false, &fs.PathError{Op: "open directory", Path: path, Err: err}
+	}
+	bin := os.NewFile(uintptr(fd), path)
+	defer func() { _ = bin.Close() }()
+	st, err := fstatFile(bin)
+	if err != nil || identityOf(&st) != before {
+		return false, anchor.Refuse(path, err)
+	}
+	if err := checkOwned(&st, path, "legacy bin directory", unix.S_IFDIR); err != nil {
+		return false, err
+	}
+	_, err = entryIdentity(bin, "claude-code-proxy")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	after, checkErr := entryIdentity(parent, "bin")
+	if checkErr != nil || after != before {
+		return false, anchor.Refuse(path, checkErr)
+	}
+	return err == nil, nil
+}
+
 // readBoundedRegular opens a diagnostic path without following its final entry.
 func readBoundedRegular(path string, limit int64) ([]byte, bool, error) {
 	data, info, err := readBoundedRegularAt(nil, path, limit)
@@ -204,48 +251,46 @@ func revalidateHomeLock(lock *homeLock, home, gatewayHome string) bool {
 	return lock.anchor.HomeMatches()
 }
 
-// publishImagesAt classifies both launchers before creating either requested image.
-// The returned check revalidates the settled inputs before a breadcrumb commit.
+// homeLockBusy reports whether err is a nonblocking home lock attempt that found the lock held.
+func homeLockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }
+
+// publishImagesAt classifies both launchers before creating either requested image. Every commit guard compares the
+// selected registry paths and the registries with the observations admitted under the home lock, then the history
+// veto, both launcher roles, the runtime residue and the bindings; it never takes a new baseline. A launcher this call
+// found or created must keep its identity until the breadcrumb commits. The returned check revalidates the settled
+// inputs before a breadcrumb commit.
 func publishImagesAt(ctx context.Context, lock *homeLock, resolver paths.Resolver, images []Image, count int) (func() error, error) {
-	registryPaths, lookupErr := resolver.WithContext(ctx).PluginRegistryPaths()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	anchor := lock.anchor
-	// The resolver can call external code. Read history after it returns and
-	// before creating anything, even when the directory is still the same inode.
-	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil {
-		return nil, err
-	} else if !allowed {
-		return nil, errLegacyInstallation
-	}
-	if lookupErr != nil {
-		return nil, lookupErr
-	}
-	registries := lock.registries
-	for i, entry := range registries {
-		if i >= len(registryPaths) || registryPaths[i] != entry.path {
-			return nil, &fs.PathError{Op: "verify registry path", Path: entry.path, Err: configanchor.ErrChanged}
-		}
-	}
-	if len(registryPaths) > len(registries) {
-		return nil, &fs.PathError{Op: "verify registry path", Path: registryPaths[len(registries)], Err: configanchor.ErrChanged}
-	}
-	if err := checkRegistries(ctx, registries); err != nil {
+	evidence := admittedEvidence{resolver: resolver, anchor: anchor, registries: lock.registries, pinned: true}
+	if err := evidence.check(ctx); err != nil {
 		return nil, err
 	}
+	settled := make(map[string]identity, len(images))
 	guard := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := anchor.Check(); err != nil {
+		if err := evidence.check(ctx); err != nil {
 			return err
 		}
-		st, err := fstatFile(anchor.LegacyGateway())
+		gateway := anchor.LegacyGateway()
+		st, err := fstatFile(gateway)
 		if err != nil {
 			return err
 		}
-		return checkOwned(&st, lock.gatewayHome, "launcher directory", unix.S_IFDIR)
+		if err := checkOwned(&st, lock.gatewayHome, "launcher directory", unix.S_IFDIR); err != nil {
+			return err
+		}
+		for _, img := range images {
+			want, ok := settled[img.Path]
+			if !ok {
+				continue
+			}
+			if err := checkSettledLauncher(gateway, img, want); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -266,17 +311,23 @@ func publishImagesAt(ctx context.Context, lock *homeLock, resolver paths.Resolve
 		if err != nil {
 			return nil, publishFailure(img.Path, err)
 		}
-		if !found && i < count {
+		if found {
+			id, err := entryIdentity(gateway, filepath.Base(img.Path))
+			if err != nil {
+				return nil, publishFailure(img.Path, err)
+			}
+			settled[img.Path] = id
+		} else if i < count {
 			pending = append(pending, img)
 		}
 	}
 	if len(pending) != 0 {
-		if err := createLaunchers(ctx, gateway, pending, guard); err != nil {
+		if err := createLaunchers(ctx, gateway, pending, guard, settled); err != nil {
 			return nil, err
 		}
 	}
 	verifySettled := func() error {
-		if err := checkRegistries(ctx, registries); err != nil {
+		if err := guard(); err != nil {
 			return err
 		}
 		for i, img := range images {
@@ -287,12 +338,31 @@ func publishImagesAt(ctx context.Context, lock *homeLock, resolver paths.Resolve
 				return err
 			}
 		}
-		return guard()
+		return anchor.Check()
 	}
 	if err := verifySettled(); err != nil {
 		return nil, err
 	}
 	return verifySettled, nil
+}
+
+// checkSettledLauncher requires the exact trusted image of img at the identity observed when it was found or created.
+func checkSettledLauncher(gateway *os.File, img Image, want identity) error {
+	found, err := inspectLauncher(gateway, img)
+	if err == nil && !found {
+		err = fs.ErrNotExist
+	}
+	if err != nil {
+		return publishFailure(img.Path, err)
+	}
+	id, err := entryIdentity(gateway, filepath.Base(img.Path))
+	if err != nil {
+		return publishFailure(img.Path, err)
+	}
+	if id != want {
+		return publishFailure(img.Path, configanchor.ErrChanged)
+	}
+	return nil
 }
 
 func checkLauncher(gateway *os.File, img Image, required bool) error {
@@ -306,7 +376,10 @@ func checkLauncher(gateway *os.File, img Image, required bool) error {
 	return nil
 }
 
-func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, guard func() error) error {
+// createLaunchers creates each pending launcher exclusively. The test hook for the create boundary runs before the
+// final commit checks, so the guard (admitted evidence, both launcher roles and bindings) is the last check before
+// the link. An exact image another writer linked first is accepted unchanged; anything else at the name refuses.
+func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, guard func() error, settled map[string]identity) error {
 	dir, err := atomicfile.DupDir(gateway)
 	if err != nil {
 		return publishFailure(pending[0].Path, err)
@@ -314,14 +387,15 @@ func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, gua
 	defer func() { _ = dir.Close() }()
 	for _, img := range pending {
 		hook, _ := ctx.Value(beforeLauncherCreateKey{}).(func(string))
-		beforeLink := func() {
+		beforeCommit := func() error {
 			if hook != nil {
 				call := hook
-				hook = nil // A retried syscall must not invoke the hook again.
+				hook = nil // A retried commit must not invoke the hook again.
 				call(img.Path)
 			}
+			return nil
 		}
-		err := dir.CreateExclusive(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(guard), atomicfile.BeforeExclusiveLink(beforeLink))
+		err := dir.CreateExclusive(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(guard), atomicfile.BeforeCommit(beforeCommit))
 		if errors.Is(err, fs.ErrExist) {
 			if _, cleanupFailed := errors.AsType[*atomicfile.StageCleanupError](err); cleanupFailed {
 				return publishFailure(img.Path, err)
@@ -332,6 +406,11 @@ func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, gua
 		} else if err != nil {
 			return publishFailure(img.Path, err)
 		}
+		id, err := entryIdentity(gateway, filepath.Base(img.Path))
+		if err != nil {
+			return publishFailure(img.Path, err)
+		}
+		settled[img.Path] = id
 		if err := gateway.Sync(); err != nil {
 			return publishFailure(img.Path, err)
 		}

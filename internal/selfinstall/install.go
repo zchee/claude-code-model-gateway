@@ -44,7 +44,7 @@ var pseudoVersion = regexp.MustCompile(`^v\d+\.(?:0\.0-|\d+\.\d+-(?:[^+]+\.)?0\.
 
 // StableCommandPath resolves the installed path even when the file does not exist.
 func StableCommandPath(resolver paths.Resolver) (string, error) {
-	gatewayHome, err := resolver.GatewayHome()
+	gatewayHome, err := resolver.GoGatewayHome()
 	if err != nil {
 		return "", err
 	}
@@ -92,7 +92,7 @@ func Sweep(ctx context.Context, resolver paths.Resolver) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	gatewayHome, err := resolver.GatewayHome()
+	gatewayHome, err := resolver.GoGatewayHome()
 	if err != nil {
 		return nil, err
 	}

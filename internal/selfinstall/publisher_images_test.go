@@ -31,12 +31,12 @@ import (
 )
 
 // pubTLauncher is the exact model-gateway.js image: the common trampoline body, which passes the caller's own
-// arguments to the stable binary beside it.
+// arguments to the stable binary in the Go sibling directory.
 const pubTLauncher = `#!/usr/bin/env node
 'use strict';
 const { spawn } = require('node:child_process');
 const { join } = require('node:path');
-const file = join(__dirname, 'bin', 'model-gateway');
+const file = join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway');
 const args = process.argv.slice(2);
 const child = spawn(file, args, { stdio: 'inherit', shell: false });
 const handlers = new Map();
@@ -66,7 +66,7 @@ const pubTUpdater = `#!/usr/bin/env node
 'use strict';
 const { spawn } = require('node:child_process');
 const { join } = require('node:path');
-const file = join(__dirname, 'bin', 'model-gateway');
+const file = join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway');
 const args = ['setup', '--preserve-wiring'];
 const child = spawn(file, args, { stdio: 'inherit', shell: false });
 const handlers = new Map();
@@ -135,7 +135,7 @@ func pubTLaunchers(home string) []pubTImage {
 func pubTInstalled(home, version, rootJSON, homeJSON string) []pubTImage {
 	breadcrumb := pubTImage{
 		Path: home + "/.claude/toolshed/registry/model-gateway.json",
-		Data: pubTBreadcrumb(version, rootJSON, homeJSON+"/.claude/model-gateway/catalog.json"),
+		Data: pubTBreadcrumb(version, rootJSON, homeJSON+"/.claude/claude-model-gateway/catalog.json"),
 		Mode: 0o600,
 	}
 	return append(pubTLaunchers(home), breadcrumb)
@@ -541,7 +541,14 @@ func TestPublisherFiles(t *testing.T) {
 			for key, value := range tt.env {
 				t.Setenv(key, expand(value))
 			}
-			p := Publication{Home: expand(tt.home), PluginRoot: expand(tt.root), Version: tt.version, Manifest: tt.manifest}
+			catalogPath := ""
+			if tt.root != "" || len(tt.manifest) != 0 {
+				catalogPath = filepath.Join(tmp, "home", ".claude", "claude-model-gateway", "catalog.json")
+				if filepath.IsAbs(expand(tt.home)) {
+					catalogPath = filepath.Join(expand(tt.home), ".claude", "claude-model-gateway", "catalog.json")
+				}
+			}
+			p := Publication{Home: expand(tt.home), PluginRoot: expand(tt.root), Version: tt.version, Manifest: tt.manifest, CatalogPath: catalogPath}
 
 			got, err := pubTPublisherFilesCall(t, p)
 			pubTCheckNothingWritten(t, watch)

@@ -22,15 +22,23 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
+
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 func TestPublisherUsesAdmittedRegistries(t *testing.T) {
-	const clean = `{"plugins":{}}`
+	const clean = `{"plugins":{}}` + " "
+	const otherClean = `{"plugins":{}}` + "\t"
+	alternateCache := func(h *cpeTHome) string {
+		return filepath.Join(h.root, "other-cache", filepath.Base(h.cacheRegistry))
+	}
 	tests := map[string]struct {
 		configAbsent bool
+		prepare      func(*testing.T, *cpeTHome)
 		change       func(*testing.T, *cpeTHome)
 	}{
 		"success: unchanged registries": {},
@@ -56,6 +64,57 @@ func TestPublisherUsesAdmittedRegistries(t *testing.T) {
 				h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: clean})
 			},
 		},
+		"error: the lookup switches between hard links to one clean registry": {
+			prepare: func(t *testing.T, h *cpeTHome) {
+				other := alternateCache(h)
+				sinsTMkdir(t, filepath.Dir(other), 0o700)
+				if err := os.Link(h.cacheRegistry, other); err != nil {
+					t.Fatal(err)
+				}
+			},
+			change: func(t *testing.T, h *cpeTHome) {
+				other := alternateCache(h)
+				if got, want := cpeTStat(t, other), cpeTStat(t, h.cacheRegistry); got != want {
+					t.Fatalf("alternate registry must name the same unchanged inode: %+v vs %+v", got, want)
+				}
+				h.env["CLAUDE_CODE_PLUGIN_CACHE_DIR"] = filepath.Dir(other)
+			},
+		},
+		"error: registry bytes change in place at the same size, inode, mode and mtime": {
+			change: func(t *testing.T, h *cpeTHome) {
+				before := cpeTStat(t, h.configRegistry)
+				beforeBytes, err := os.ReadFile(h.configRegistry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(beforeBytes) != len(otherClean) {
+					t.Fatalf("fixture registry byte lengths differ: %d vs %d", len(beforeBytes), len(otherClean))
+				}
+				sinsTWrite(t, h.configRegistry, []byte(otherClean), 0o600)
+				if err := os.Chtimes(h.configRegistry, cpeTAged, cpeTAged); err != nil {
+					t.Fatal(err)
+				}
+				after := cpeTStat(t, h.configRegistry)
+				if before.Dev != after.Dev || before.Inode != after.Inode || before.Mode != after.Mode ||
+					before.Digest == after.Digest || !before.ModTime.Equal(after.ModTime) {
+					t.Fatal("fixture must change registry bytes without replacing its inode or metadata")
+				}
+			},
+		},
+		"error: registry mode changes without replacing the file": {
+			change: func(t *testing.T, h *cpeTHome) {
+				if err := os.Chmod(h.configRegistry, 0o400); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		"error: admitted registry disappears": {
+			change: func(t *testing.T, h *cpeTHome) {
+				if err := os.Remove(h.configRegistry); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 		"error: the admitted cache gains Node while the lookup points to a clean cache": {
 			change: func(t *testing.T, h *cpeTHome) {
 				otherCache := filepath.Join(h.root, "other-cache", filepath.Base(h.cacheRegistry))
@@ -75,6 +134,9 @@ func TestPublisherUsesAdmittedRegistries(t *testing.T) {
 				if !tt.configAbsent {
 					h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: clean})
 					sinsTWrite(t, h.breadcrumb, []byte("{\"schemaVersion\":1,\"name\":\"model-gateway\"}\n"), 0o600)
+				}
+				if tt.prepare != nil {
+					tt.prepare(t, h)
 				}
 				cpeTAge(t, h.root)
 				_ = publishFromAdmission(t, h, publisher, tt.change)
@@ -131,15 +193,53 @@ func TestPublisherRereadsAdmittedHistory(t *testing.T) {
 					cpeTCheckRefusal(t, publisher, err)
 					return
 				}
-				h.checkInput(t, publisher, err, cpeTInputHistory)
-				if admissionErr == nil {
-					t.Fatal("fixture: missing admission diagnostic for malformed history")
-				}
-				if diff := gocmp.Diff(admissionErr.Error(), err.Error()); diff != "" {
-					t.Errorf("malformed history diagnostic (-admission +publication):\n%s", diff)
+				for _, historyErr := range []error{admissionErr, err} {
+					h.checkInput(t, publisher, historyErr, cpeTInputHistory)
+					if historyErr == nil || !strings.Contains(historyErr.Error(), "does not end in an LF") {
+						t.Errorf("malformed history diagnostic = %v; want its truncated-manifest cause", historyErr)
+					}
 				}
 			})
 		}
+	}
+}
+
+func TestPublisherReadsHistoryAfterResolvingRegistries(t *testing.T) {
+	tests := map[string]struct{ sessionStart bool }{
+		"error: command publication observes the rollback":       {},
+		"error: session-start publication observes the rollback": {sessionStart: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := cpeTNewHome(t)
+			cpeTPlaceHistory(t, h.gatewayHome, cpeTCommitted)
+			p := legacyTestPluginPublication(h)
+			var armed bool
+			var before map[string]cpeTEntry
+			r := paths.New(func(key string) (string, bool) {
+				// Arm inside locked admission, then change history on the first publication-time registry lookup.
+				if armed && key == "CLAUDE_CODE_PLUGIN_CACHE_DIR" {
+					armed = false
+					cpeTPlaceHistory(t, h.gatewayHome, cpeTRolledBack)
+					before = cpeTTree(t, h.root)
+				}
+				value, ok := h.env[key]
+				return value, ok
+			}, func() (string, error) { return h.home, nil }, func() (string, error) { return h.root, nil })
+			err := WithEligibleHome(t.Context(), r, func(ctx context.Context) error {
+				armed = true
+				if tt.sessionStart {
+					_, err := PublishSessionStart(ctx, r, p)
+					return err
+				}
+				return PublishCommand(ctx, r, p)
+			})
+			if before == nil {
+				t.Fatalf("publisher never resolved the registry after locked admission: %v", err)
+			}
+			cpeTCheckRefusal(t, "publication after rollback", err)
+			cpeTUnchanged(t, "publication after rollback", h.root, before)
+		})
 	}
 }
 

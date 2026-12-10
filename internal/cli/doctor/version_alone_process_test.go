@@ -25,7 +25,9 @@ import (
 
 // TestDoctorNodeServingVersionAlone keeps the Go comparisons applicable by
 // reading the listing on a port the proven Node holder does not own. Only the
-// serving version changes between the rows; the listing matches in both.
+// serving version changes between the rows; the listing matches in both. A
+// current version still does not make the installed Go gateway ready: the
+// proven Node holder keeps the public listener, so readiness reads legacy-node.
 func TestDoctorNodeServingVersionAlone(t *testing.T) {
 	tests := map[string]struct {
 		version         string
@@ -37,7 +39,7 @@ func TestDoctorNodeServingVersionAlone(t *testing.T) {
 			version: docLstTStaleVersion, readiness: "serving-version-mismatch", code: 1, versionMismatch: true,
 		},
 		"success: current serving version passes": {
-			version: docCliTVersion, readiness: "ready", code: 0,
+			version: docCliTVersion, readiness: "legacy-node", code: 0,
 		},
 	}
 	for name, tt := range tests {

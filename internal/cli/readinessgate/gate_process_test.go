@@ -74,7 +74,7 @@ func setupCliTNewGateFixture(t *testing.T) *setupCliTGateFixture {
 		t.Fatal(err)
 	}
 	home := filepath.Join(root, "home")
-	gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+	gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
 	project := filepath.Join(root, "project")
 	exe := filepath.Join(gatewayHome, "bin", "model-gateway")
 	setupCliTWriteFile(t, exe, "#!/bin/sh\necho "+setupCliTVersion+"\n", 0o700)
@@ -330,7 +330,9 @@ func TestGateInputAndCwd(t *testing.T) {
 				},
 			}
 			if tt.wantCode == 2 {
-				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
+				port := strconv.Itoa(gatewaytest.ReservePort(t, os.TempDir()))
+				f.env["CODEX_GATEWAY_PORT"] = port
+				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+port+`"}}`+"\n", 0o600)
 			}
 			code, ok := setupCliTRunGate(t, readinessgate.WithLifecycle(t.Context(), lc), f.call())
 			if !ok {
@@ -387,7 +389,9 @@ func TestGateDeadlines(t *testing.T) {
 	for name, tt := range tests {
 		run := func(t *testing.T) {
 			f := setupCliTNewGateFixture(t)
-			setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
+			port := strconv.Itoa(gatewaytest.ReservePort(t, os.TempDir()))
+			f.env["CODEX_GATEWAY_PORT"] = port
+			setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+port+`"}}`+"\n", 0o600)
 			var pipeTimedOut bool
 			if tt.holdPipe {
 				pipeR, pipeW, err := os.Pipe()
@@ -611,28 +615,28 @@ func TestGateRecoveryFailure(t *testing.T) {
 	}{
 		"error: UserPromptSubmit emits guidance to stderr and returns status 2": {
 			event:      "UserPromptSubmit",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
 			recoverOut: launch.Outcome{OK: false, Reason: "proxy missing"},
 			wantCode:   2,
 			wantErrSub: "Model Gateway isn't ready: proxy missing.",
 		},
 		"error: SessionStart emits guidance to stderr and returns status 1": {
 			event:      "SessionStart",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
 			recoverOut: launch.Outcome{OK: false, Reason: "proxy missing"},
 			wantCode:   1,
 			wantErrSub: "Model Gateway isn't ready: proxy missing.",
 		},
 		"error: unknown event returns status 1 rather than status 2": {
 			event:      "SubagentStop",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
 			recoverOut: launch.Outcome{OK: false, Reason: "proxy missing"},
 			wantCode:   1,
 			wantErrSub: "Model Gateway isn't ready: proxy missing.",
 		},
 		"success: disabled plugin emits notice and exits 0 without starting": {
 			event:      "UserPromptSubmit",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"},"enabledPlugins":{"model-gateway@claude-model-gateway":false}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"},"enabledPlugins":{"model-gateway@claude-model-gateway":false}}`,
 			wantCode:   0,
 			wantErrSub: "Model Gateway recovery is explicitly disabled;",
 		},
@@ -645,7 +649,7 @@ func TestGateRecoveryFailure(t *testing.T) {
 		},
 		"error: wired repair failure returns rule guidance with event status": {
 			event:      "UserPromptSubmit",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:PORT"}}`,
 			repairErr:  errors.New("settings directory unwritable"),
 			wantCode:   2,
 			wantErrSub: "settings directory unwritable",
@@ -655,7 +659,13 @@ func TestGateRecoveryFailure(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			f := setupCliTNewGateFixture(t)
-			setupCliTWriteFile(t, f.localSettings, tt.settings+"\n", 0o600)
+			settings := tt.settings
+			if before, after, wired := strings.Cut(settings, "PORT"); wired {
+				port := strconv.Itoa(gatewaytest.ReservePort(t, os.TempDir()))
+				f.env["CODEX_GATEWAY_PORT"] = port
+				settings = before + port + after
+			}
+			setupCliTWriteFile(t, f.localSettings, settings+"\n", 0o600)
 			f.stdinText = fmt.Sprintf(`{"hook_event_name":%q}`, tt.event)
 			lc := readinessgate.Lifecycle{
 				Repair: func(context.Context, wiring.Store, func(string)) error {

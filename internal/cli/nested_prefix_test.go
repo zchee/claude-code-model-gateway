@@ -43,7 +43,11 @@ func TestServeCommandsPrintAPrefixedCauseOnce(t *testing.T) {
 		},
 		"error: serve-worker refuses an invalid control token": {
 			run: func(t *testing.T, state string) (int, string, string) {
-				home := t.TempDir()
+				// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+				home, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
 				// The state directory is in both environments the command could read, so that no wiring of the command
 				// reads a token elsewhere.
 				t.Setenv("MODEL_GATEWAY_STATE_DIR", state)
@@ -60,7 +64,10 @@ func TestServeCommandsPrintAPrefixedCauseOnce(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			state := t.TempDir()
+			state, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			const invalid = "not-a-control-token\n"
 			token := filepath.Join(state, "control-token")
 			if err := os.WriteFile(token, []byte(invalid), 0o600); err != nil {

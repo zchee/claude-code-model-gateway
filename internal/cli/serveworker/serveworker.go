@@ -42,6 +42,8 @@ import (
 
 // Options supplies startup dependencies without requiring process-global lookups.
 type Options struct {
+	// Paths carries the state admitted at command dispatch, including an implicit default.
+	Paths          *paths.Resolver
 	Lookup         config.LookupEnv
 	Home, Cwd      func() (string, error)
 	Version        string
@@ -141,6 +143,9 @@ func Run(ctx context.Context, options Options) error {
 	ctx = runCtx
 
 	resolver := paths.New(lookup, options.Home, options.Cwd)
+	if options.Paths != nil {
+		resolver = *options.Paths
+	}
 	state, err := resolver.StateDir()
 	if err != nil {
 		return fmt.Errorf("model-gateway: could not resolve the state directory for the control token: %w", err)
@@ -148,6 +153,10 @@ func Run(ctx context.Context, options Options) error {
 	if !filepath.IsAbs(state) || filepath.Clean(state) != state {
 		// The token path is derived from this spelling; a spelling the kernel resolves differently is refused.
 		return fmt.Errorf("model-gateway: the gateway state directory %q must be a clean absolute path", state)
+	}
+	// A worker whose start is already cancelled creates no control token.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	token, err := controlauth.EnsureToken(filepath.Join(state, "control-token"), rand.Reader)
 	if err != nil {

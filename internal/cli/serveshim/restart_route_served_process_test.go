@@ -91,7 +91,7 @@ func xrsTLauncher(home string) string { return filepath.Join(home, "worker-launc
 // xrsTStable is the stable binary of the supervisor whose home is home: the one install path a restart may adopt
 // besides the executables the supervisor already launches.
 func xrsTStable(home string) string {
-	return filepath.Join(home, ".claude", "model-gateway", "bin", "model-gateway")
+	return filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 }
 
 // xrsTShortDir creates a private directory with a short name directly under the process's temporary directory for the

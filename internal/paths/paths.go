@@ -36,6 +36,7 @@ type Resolver struct {
 	home     func() (string, error)
 	cwd      func() (string, error)
 	platform string
+	stateDir *string
 }
 
 // New constructs a resolver for the current platform without calling any lookup.
@@ -82,8 +83,8 @@ const (
 	LegacyGatewayDirName = "model-gateway"
 )
 
-// GatewayHome returns the stable install directory, which still uses the shared layout.
-func (r Resolver) GatewayHome() (string, error) { return r.LegacyGatewayHome() }
+// GatewayHome returns the stable Go install directory, independent of the state override.
+func (r Resolver) GatewayHome() (string, error) { return r.GoGatewayHome() }
 
 // GoGatewayHome returns the Go-only directory, independent of Claude and state overrides.
 func (r Resolver) GoGatewayHome() (string, error) {
@@ -95,8 +96,17 @@ func (r Resolver) LegacyGatewayHome() (string, error) {
 	return r.childPath("", r.HomeDir, ".claude", LegacyGatewayDirName)
 }
 
-// StateDir returns MODEL_GATEWAY_STATE_DIR or the gateway home.
+// WithStateDir binds an admitted state directory without changing any other path lookup.
+func (r Resolver) WithStateDir(state string) Resolver {
+	r.stateDir = new(state)
+	return r
+}
+
+// StateDir returns the bound directory, or resolves MODEL_GATEWAY_STATE_DIR or the gateway home.
 func (r Resolver) StateDir() (string, error) {
+	if r.stateDir != nil {
+		return *r.stateDir, nil
+	}
 	return r.childPath(config.StateDirectory.Get(r.env), r.GatewayHome)
 }
 

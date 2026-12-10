@@ -39,7 +39,7 @@ import (
 )
 
 // hookaTColdLine is the one SessionStart object the wrapper prints without a stable binary.
-const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}` + "\n"
+const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup."}}` + "\n"
 
 // hookaTSandboxDir names every row's sandbox root below its temporary directory. A
 // space and an apostrophe in every fixture path break unquoted or re-quoted paths.
@@ -116,7 +116,7 @@ func TestMissingBinaryHook(t *testing.T) {
 			want: func(string) hookaTOutcome { return cold },
 		},
 		// Catches a wrapper that treats an empty HOME as the working directory, where an
-		// executable .claude/model-gateway/bin/model-gateway is waiting.
+		// executable .claude/claude-model-gateway/bin/model-gateway is waiting.
 		"success: empty HOME takes the cold branch": {
 			home: func(string) (string, bool) { return "", true },
 			want: func(string) hookaTOutcome { return cold },
@@ -165,6 +165,10 @@ func TestMissingBinaryHook(t *testing.T) {
 			home: func(root string) (string, bool) { return root + "/missing", true },
 			want: func(string) hookaTOutcome { return cold },
 		},
+		"success: old Go binary alone does not satisfy the hook": {
+			home: func(root string) (string, bool) { return root + "/legacy-only", true },
+			want: func(string) hookaTOutcome { return cold },
+		},
 		// The genuine cold install: no Node and no model-gateway on PATH, only the shell.
 		// Catches a wrapper whose cold branch needs Node or another command to exist.
 		"success: only the shell on PATH takes the cold branch": {
@@ -196,7 +200,7 @@ func TestMissingBinaryHook(t *testing.T) {
 					Status: 7,
 					Stdout: "stable binary ran\n",
 					Stderr: "stable binary stderr\n",
-					Calls: "program=" + root + "/stable/.claude/model-gateway/bin/model-gateway\n" +
+					Calls: "program=" + root + "/stable/.claude/claude-model-gateway/bin/model-gateway\n" +
 						"argc=2\nargument=hook\nargument=session-start\n" +
 						"stdin=" + hookaTStdin + "\nend of stdin\n",
 				}
@@ -405,7 +409,7 @@ func hookaTPrepare(t *testing.T) hookaTSandbox {
 	wrapper := hookaTAsset(t, hookaTRoot, "plugin/hooks/session-start.sh")
 	hookaTWrite(t, filepath.Join(sb.pluginRoot, "hooks", "session-start.sh"), []byte(wrapper), 0o644)
 
-	stableBinary := filepath.Join(".claude", "model-gateway", "bin", "model-gateway")
+	stableBinary := filepath.Join(".claude", "claude-model-gateway", "bin", "model-gateway")
 	for _, path := range []string{
 		filepath.Join(sb.recorderDir, "node"),
 		filepath.Join(sb.recorderDir, "model-gateway"),
@@ -413,6 +417,7 @@ func hookaTPrepare(t *testing.T) hookaTSandbox {
 		filepath.Join(sb.cwd, "home", stableBinary),
 		filepath.Join(root, "home", stableBinary),
 		filepath.Join(root, "stable", stableBinary),
+		filepath.Join(root, "legacy-only", ".claude", "model-gateway", "bin", "model-gateway"),
 	} {
 		hookaTWrite(t, path, []byte(hookaTFixture), 0o700)
 	}

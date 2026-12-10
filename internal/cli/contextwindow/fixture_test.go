@@ -44,9 +44,9 @@ import (
 const (
 	ctxwTUserSettings   = "home/.claude/settings.json"
 	ctxwTClaudeDir      = "home/.claude"
-	ctxwTStateDir       = "home/.claude/model-gateway"
-	ctxwTStateFile      = "home/.claude/model-gateway/context-window.json"
-	ctxwTRegistry       = "home/.claude/model-gateway/wired-projects.json"
+	ctxwTStateDir       = "home/.claude/claude-model-gateway"
+	ctxwTStateFile      = "home/.claude/claude-model-gateway/context-window.json"
+	ctxwTRegistry       = "home/.claude/claude-model-gateway/wired-projects.json"
 	ctxwTLocalSettings  = "work/.claude/settings.local.json"
 	ctxwTSharedSettings = "work/.claude/settings.json"
 	ctxwTProject        = "proj"
@@ -654,7 +654,7 @@ func (f *ctxwTFixture) verify(t *testing.T, pinned map[string]ctxwTNode, res ctx
 // most 512 bytes of fixed structure and indentation.
 func (f *ctxwTFixture) settingsBound(t *testing.T, before string) int {
 	t.Helper()
-	bin, err := json.Marshal(f.abs("home") + "/.claude/model-gateway/bin/model-gateway")
+	bin, err := json.Marshal(f.abs("home") + "/.claude/claude-model-gateway/bin/model-gateway")
 	if err != nil {
 		t.Fatalf("encode gateway binary path: %v", err)
 	}

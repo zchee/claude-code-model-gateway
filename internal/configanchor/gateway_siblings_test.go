@@ -34,6 +34,7 @@ func TestConfigAnchorPinsGatewaySiblings(t *testing.T) {
 		link       string
 		initial    []string
 		initialize []string
+		active     bool
 		unlocked   bool
 		change     string
 		add        bool
@@ -45,6 +46,9 @@ func TestConfigAnchorPinsGatewaySiblings(t *testing.T) {
 		"success: linked configuration with only the legacy child":               {link: "relative", initial: []string{legacyName}},
 		"success: direct configuration with both children":                       {initial: []string{goName, legacyName}},
 		"success: initialize only the Go child under the home lock":              {initialize: []string{goName}},
+		"success: initialize active state when configuration is absent":          {initialize: []string{goName}, active: true},
+		"success: initialize active state beside linked legacy state":            {link: "absolute", initial: []string{legacyName}, initialize: []string{goName}, active: true},
+		"error: cannot initialize active state without the home lock":            {initialize: []string{goName}, active: true, unlocked: true},
 		"success: initialize only the legacy child under the home lock":          {link: "relative", initialize: []string{legacyName}},
 		"success: initialize both children under one home lock":                  {initialize: []string{goName, legacyName}},
 		"error: cannot initialize the Go child without the home lock":            {initialize: []string{goName}, unlocked: true},
@@ -124,13 +128,30 @@ func TestConfigAnchorPinsGatewaySiblings(t *testing.T) {
 			if a.Linked() != (tt.link != "") {
 				t.Errorf("Linked() = %v; link fixture %q", a.Linked(), tt.link)
 			}
-			boundPaths := []string{a.GoGatewayPath(), a.LegacyGatewayPath(), a.PhysicalGoGateway(), a.PhysicalLegacyGateway()}
-			wantPaths := []string{filepath.Join(public, goName), filepath.Join(public, legacyName), filepath.Join(physical, goName), filepath.Join(physical, legacyName)}
+			goPath, legacyPath := filepath.Join(public, goName), filepath.Join(public, legacyName)
+			physicalGo, physicalLegacy := filepath.Join(physical, goName), filepath.Join(physical, legacyName)
+			boundPaths := []string{a.GoGatewayPath(), a.LegacyGatewayPath(), a.PhysicalGoGateway(), a.PhysicalLegacyGateway(), a.GatewayPath(), a.PhysicalGateway()}
+			wantPaths := []string{goPath, legacyPath, physicalGo, physicalLegacy, goPath, physicalGo}
 			if diff := gocmp.Diff(wantPaths, boundPaths); diff != "" {
 				t.Errorf("gateway paths (-want +got):\n%s", diff)
 			}
+			ctx := With(t.Context(), a)
+			if From(ctx, goPath) != a {
+				t.Errorf("active state %s did not recover the scoped anchor", goPath)
+			}
+			if physicalGo != goPath && From(ctx, physicalGo) != nil {
+				t.Errorf("physical Go path %s recovered an anchor scoped to %s", physicalGo, goPath)
+			}
+			for _, path := range []string{legacyPath, physicalLegacy, filepath.Join(base, "override")} {
+				if From(ctx, path) != nil {
+					t.Errorf("non-active state %s recovered the scoped anchor", path)
+				}
+			}
 			assertChildren := func() {
 				t.Helper()
+				if a.Gateway() != a.GoGateway() {
+					t.Error("active gateway descriptor is not the borrowed Go descriptor")
+				}
 				for child, fd := range map[string]*os.File{goName: a.GoGateway(), legacyName: a.LegacyGateway()} {
 					path := filepath.Join(physical, child)
 					if !present[child] {
@@ -160,6 +181,9 @@ func TestConfigAnchorPinsGatewaySiblings(t *testing.T) {
 				}
 			}
 			initializer := func(child string) func() error {
+				if tt.active {
+					return a.Initialize
+				}
 				if child == goName {
 					return a.InitializeGoGateway
 				}
@@ -269,8 +293,101 @@ func TestConfigAnchorPinsGatewaySiblings(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			const originalCanary = "restored child canary"
+			var checkRestored []func()
+			for child, exists := range present {
+				if !exists {
+					continue
+				}
+				dir := filepath.Join(physical, child)
+				if err := os.WriteFile(filepath.Join(dir, "keep"), []byte(originalCanary), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				checkRestored = append(checkRestored, preserveSiblingCanary(t, dir, originalCanary))
+			}
+			// The names again match the observation, but the earlier Check already recorded loss.
+			if err := a.Initialize(); !errors.Is(err, ErrChanged) {
+				t.Errorf("Initialize() after restoring the original mapping = %v; want sticky ErrChanged", err)
+			}
+			assertChildren()
+			for _, check := range checkRestored {
+				check()
+			}
 			if err := a.Check(); !errors.Is(err, ErrChanged) {
 				t.Errorf("Check() after restoring the original mapping = %v; want sticky ErrChanged", err)
+			}
+		})
+	}
+}
+
+func TestWorkerBirthsCheckUsesGoState(t *testing.T) {
+	tests := map[string]struct {
+		goChild   bool
+		dirInGo   bool
+		fileInGo  bool
+		wantError bool
+	}{
+		"success: legacy birth entry is ignored when Go state is absent": {},
+		"success: legacy birth entry is ignored beside Go state":         {goChild: true},
+		"success: private Go birth directory beside a legacy birth file": {goChild: true, dirInGo: true},
+		"error: a birth file under Go state is not a directory":          {goChild: true, fileInGo: true, wantError: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			base := siblingFixtureRoot(t, true)
+			home, target := filepath.Join(base, "home"), filepath.Join(base, "config")
+			goHome := filepath.Join(target, "claude-model-gateway")
+			legacyHome := filepath.Join(target, "model-gateway")
+			dirs := []string{home, legacyHome}
+			if tt.goChild {
+				dirs = append(dirs, goHome)
+			}
+			for _, dir := range dirs {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink("../config", filepath.Join(home, ".claude")); err != nil {
+				t.Fatal(err)
+			}
+			goBirths := filepath.Join(goHome, "worker-births")
+			births := filepath.Join(legacyHome, "worker-births")
+			if tt.fileInGo {
+				births = goBirths
+			}
+			if tt.dirInGo {
+				if err := os.Mkdir(goBirths, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const canary = "worker births fixture"
+			if err := os.WriteFile(births, []byte(canary), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a, err := Observe(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := a.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := a.CheckWorkerBirths(); tt.wantError {
+				wantPath := filepath.Join(home, ".claude", "claude-model-gateway", "worker-births")
+				if pathErr, ok := errors.AsType[*fs.PathError](err); !ok || !errors.Is(err, ErrChanged) || pathErr.Path != wantPath {
+					t.Errorf("CheckWorkerBirths() = %v; want refusal at %s", err, wantPath)
+				}
+			} else if err != nil {
+				t.Errorf("CheckWorkerBirths() = %v; want no refusal for legacy entry", err)
+			}
+			if got, err := os.ReadFile(births); err != nil || string(got) != canary {
+				t.Errorf("worker-births canary = %q, %v; want %q", got, err, canary)
+			}
+			if !tt.goChild {
+				if info, err := os.Lstat(goHome); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("Go state after read-only check = %v, %v; want absent", info, err)
+				}
 			}
 		})
 	}

@@ -248,6 +248,9 @@ const (
 	// cpeTGoCommand and cpeTGoUpdater are the Go renderer's launcher and updater.
 	cpeTGoCommand
 	cpeTGoUpdater
+	// Former Go launchers are not valid images for the split installation.
+	cpeTFormerGoCommand
+	cpeTFormerGoUpdater
 	// cpeTNodeCommand and cpeTNodeUpdater are the pinned images the Node plugin published.
 	cpeTNodeCommand
 	cpeTNodeUpdater
@@ -309,7 +312,7 @@ func cpeTNewHomeAt(t *testing.T, dir string) *cpeTHome {
 	}
 	var got resolved
 	r := h.resolver()
-	if got.GatewayHome, err = r.GatewayHome(); err != nil {
+	if got.GatewayHome, err = r.LegacyGatewayHome(); err != nil {
 		t.Fatal(err)
 	}
 	if got.StateDir, err = r.StateDir(); err != nil {
@@ -353,6 +356,12 @@ func (h *cpeTHome) imageBytes(t *testing.T, kind cpeTImage) []byte {
 		return command.Data
 	case cpeTGoUpdater:
 		return updater.Data
+	case cpeTFormerGoCommand, cpeTFormerGoUpdater:
+		body := pubTLauncher
+		if kind == cpeTFormerGoUpdater {
+			body = pubTUpdater
+		}
+		return []byte(strings.Replace(body, "join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway')", "join(__dirname, 'bin', 'model-gateway')", 1))
 	case cpeTNodeCommand:
 		return legacyImgTRead(t, legacyImgTCommandFile)
 	case cpeTNodeUpdater:

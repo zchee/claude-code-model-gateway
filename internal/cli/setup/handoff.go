@@ -32,6 +32,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/controlauth"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const (
@@ -96,12 +97,15 @@ func handoffGuardianRestart(
 	}
 
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(int(publicPort))
+	if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+		return false, err
+	}
 	status, err := postControlJSON(ctx, client, baseURL+"/restart", headers, restartBody)
 	if err != nil {
 		return false, errors.New("could not restart shim supervisor: restart request failed")
 	}
 	if status == http.StatusAccepted {
-		return true, nil
+		return true, selfinstall.CheckAdmittedEvidence(ctx)
 	}
 	if status != http.StatusNotFound {
 		return false, fmt.Errorf("could not restart shim supervisor: restart endpoint returned %d", status)
@@ -149,6 +153,9 @@ func handleLegacyRestart404(
 		return false, fmt.Errorf("could not restart shim supervisor: %w", err)
 	}
 
+	if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+		return false, err
+	}
 	drainStatus, drainErr := postControlJSON(ctx, client, baseURL+"/drain", headers, body)
 	switch {
 	case drainErr != nil:
@@ -232,6 +239,9 @@ func forceStopOriginal(ctx context.Context, authority ownership.Authority, publi
 		if !sameGuardianRecord(original, owner.Record) {
 			return fmt.Errorf("could not restart shim supervisor: shim supervisor PID %d was replaced by PID %d before force-stop", original.PID, owner.PID)
 		}
+		if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+			return err
+		}
 		if err := authority.Stop(ctx, "guardian", original); err != nil {
 			return fmt.Errorf("could not restart shim supervisor: %w", err)
 		}
@@ -251,6 +261,9 @@ func forceStopOriginal(ctx context.Context, authority ownership.Authority, publi
 		}
 		if !sameGuardianRecord(original, rec) {
 			return fmt.Errorf("could not restart shim supervisor: shim supervisor record changed before force-stop (expected PID %d, stored PID %d)", original.PID, rec.PID)
+		}
+		if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+			return err
 		}
 		if err := authority.Stop(ctx, "guardian", original); err != nil {
 			return fmt.Errorf("could not restart shim supervisor: %w", err)

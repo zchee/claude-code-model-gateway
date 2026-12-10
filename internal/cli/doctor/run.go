@@ -68,7 +68,8 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	}
 	environ := cloneEnviron(call)
 	resolver := call.Paths
-	gatewayHome := cleanAbsOrEmpty(resolver.GatewayHome)
+	gatewayHome := cleanAbsOrEmpty(resolver.GoGatewayHome)
+	legacyHome := cleanAbsOrEmpty(resolver.LegacyGatewayHome)
 	stateDir := cleanAbsOrEmpty(resolver.StateDir)
 	var cwd string
 	if call.Cwd != nil {
@@ -84,7 +85,6 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	}
 
 	docs := loadSettingsDocs(cwd, resolver)
-	installRoot := resolveInstallRoot(call, gatewayHome)
 
 	// The sample is taken before the first line, because the wiring findings printed first are rendered for the holder
 	// it shows; its error is still reported where the status report would have been.
@@ -94,11 +94,11 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	publicPort := portString(config.PublicPort.Get(lookup), "18764")
 	listingPort := portString(config.WorkerPort(lookup), publicPort)
 	home, _ := resolver.HomeDir()
-	legacy := judgeLegacy(ctx, snapshot, snapshotErr, gatewayHome, publicPort, listingPort, home)
+	legacy := judgeLegacy(ctx, snapshot, snapshotErr, legacyHome, publicPort, listingPort, home)
 
 	logf("gateway build: %s", buildVer)
 	logf("state directory: %s (%s)", cmp.Or(stateDir, "unknown"), stateTag)
-	logf("readiness hook form: %s", classifyHookForm(installRoot, docs))
+	logf("readiness hook form: %s", classifyHookForm(gatewayHome, legacyHome, docs))
 	if installedClaudeIsOld(ctx, lookup, environ) {
 		errf("model-gateway: installed Claude Code predates verified exec-form hook support; upgrade Claude Code.")
 	}
@@ -187,7 +187,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 
 	stableCmd, stableErr := selfinstall.StableCommandPath(resolver)
 	if stableErr != nil {
-		stableCmd = filepath.Join(cmp.Or(gatewayHome, stateDir), "bin", "model-gateway")
+		stableCmd = "claude-model-gateway"
 	}
 	if proxyBinaryOK && routesOK {
 		reportProxyProviders(logf, lookup, resolver, proxyBin, stableCmd, proxyRoutes, authStates, llamaState, studioState, shimRows, policyResolver, legacy.node)
@@ -270,7 +270,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	if reportLiveShimModelPolicy(logf, errf, call, lookup, stateDir, pinInputs, policyResolver, modelInputs.Windows, shimIDs, shimErr, legacy) {
 		failed = true
 	}
-	reportResidue(logf, store, docs, gatewayHome)
+	reportResidue(ctx, logf, store, docs, gatewayHome, legacyHome)
 	if reportWiringAndLegacy(logf, errf, resolver, store, lookup, docs, defs, defaultURL, legacy) {
 		failed = true
 	}

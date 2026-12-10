@@ -54,6 +54,10 @@ func TestServeWorkerPrintsAPrefixedReportFailureOnce(t *testing.T) {
 					t.Error(err)
 				}
 			})
+			// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+			if home, err = filepath.EvalSymlinks(home); err != nil {
+				t.Fatal(err)
+			}
 			// The worker takes ownership of the descriptors it is given and closes them; the test keeps the other ends.
 			var report, live [2]int
 			if err := syscall.Pipe(report[:]); err != nil {

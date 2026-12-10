@@ -113,7 +113,7 @@ func childHome(dir string) string { return filepath.Join(dir, "home") }
 
 // childCatalogPath is where the child's saved Anthropic catalog lives below dir.
 func childCatalogPath(dir string) string {
-	return filepath.Join(childHome(dir), ".claude", "model-gateway", "anthropic-models.json")
+	return filepath.Join(childHome(dir), ".claude", "claude-model-gateway", "anthropic-models.json")
 }
 
 // handlerTransport answers every request in memory from handler.
@@ -224,7 +224,6 @@ func runCatalogWriteChild(t testing.TB, args []string) {
 	values := map[string]string{
 		"HOME":                    home,
 		"CLAUDE_CONFIG_DIR":       filepath.Join(home, ".claude"),
-		"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, ".claude", "model-gateway"),
 		"CODEX_GATEWAY_GROK_HOME": filepath.Join(home, ".grok"),
 		"CCP_CONFIG_DIR":          filepath.Join(home, "proxy-config"),
 	}

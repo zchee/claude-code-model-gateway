@@ -126,6 +126,9 @@ func (g Gateway) spawnAnchored(exe string, env []string, logPath string) (int, e
 		}
 		return nil
 	}
+	if err := g.beforeSpawn(); err != nil {
+		return 0, err
+	}
 	if err := check(); err != nil {
 		return 0, err
 	}
@@ -147,6 +150,9 @@ func (g Gateway) spawnAnchored(exe string, env []string, logPath string) (int, e
 			return 0, &fs.PathError{Op: "verify log", Path: logPath, Err: errors.Join(fs.ErrInvalid, err)}
 		}
 	}
+	if err := g.beforeSpawn(); err != nil {
+		return 0, err
+	}
 	if err := check(); err != nil {
 		return 0, err
 	}
@@ -159,7 +165,7 @@ func anchoredSpawnEnv(env []string, home, workDir string) []string {
 	for _, item := range env {
 		name, _, _ := strings.Cut(item, "=")
 		switch name {
-		case "HOME", "PWD", "MODEL_GATEWAY_STATE_DIR":
+		case "HOME", "PWD":
 			continue
 		}
 		out = append(out, item)

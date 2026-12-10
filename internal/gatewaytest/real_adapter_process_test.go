@@ -112,7 +112,7 @@ func realAdTNewSandbox(t *testing.T) *realAdTSandbox {
 	oldJSSHA := realAdTWriteFile(t, oldJSPath, []byte("// old cli placeholder\n"), 0o644)
 	goPath := filepath.Join(binDir, "model-gateway")
 	goSHA := realAdTWriteFile(t, goPath, []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	stableGoPath := filepath.Join(home, ".claude", "model-gateway", "bin", "model-gateway")
+	stableGoPath := filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 	stableGoSHA := realAdTWriteFile(t, stableGoPath, []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	compatJSPath := filepath.Join(home, ".claude", "model-gateway", "model-gateway.js")
 	compatJSSHA := realAdTWriteFile(t, compatJSPath, []byte("// stable js wrapper\n"), 0o644)

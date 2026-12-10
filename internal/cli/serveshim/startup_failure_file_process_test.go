@@ -677,7 +677,7 @@ func sffTPlantDirectory(t *testing.T, dirfd int, name string) {
 
 // sffTStable is the stable command of a supervisor whose home is home.
 func sffTStable(home string) string {
-	return filepath.Join(home, ".claude", "model-gateway", "bin", "model-gateway")
+	return filepath.Join(home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 }
 
 // sffTListen listens on a free loopback port and returns the port. The scope that owns the supervisor binding it

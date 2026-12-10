@@ -293,6 +293,16 @@ func TestInstallVersionOverflowAfterRecordedReady(t *testing.T) {
 				}
 			}
 
+			<-installEnded
+			lockPath := filepath.Join(f.bin, ".model-gateway-install.lock")
+			if info, err := os.Lstat(lockPath); err != nil || info.Mode() != 0o600 {
+				t.Errorf("Go install lock after overflow = %v, %v; want a regular 0600 file", info, err)
+			}
+			legacyBin := filepath.Join(f.home, ".claude", "model-gateway", "bin")
+			if _, err := os.Lstat(legacyBin); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("legacy bin after overflow: got %v, want absent", err)
+			}
+
 			tg := heldAt()
 			since := func(at time.Time) time.Duration { return at.Sub(t0) }
 			switch {
@@ -468,11 +478,11 @@ func TestInstallVerifiedBytes(t *testing.T) {
 			}
 			if tt.prior == nil {
 				wantModes := map[string]fs.FileMode{
-					".claude":                   fs.ModeDir | 0o700,
-					".claude/model-gateway":     fs.ModeDir | 0o700,
-					".claude/model-gateway/bin": fs.ModeDir | 0o700,
-					".claude/model-gateway/bin/.model-gateway-install.lock": 0o600,
-					".claude/model-gateway/bin/model-gateway":               0o755,
+					".claude":                          fs.ModeDir | 0o700,
+					".claude/claude-model-gateway":     fs.ModeDir | 0o700,
+					".claude/claude-model-gateway/bin": fs.ModeDir | 0o700,
+					".claude/claude-model-gateway/bin/.model-gateway-install.lock": 0o600,
+					".claude/claude-model-gateway/bin/model-gateway":               0o755,
 				}
 				if tt.claude != 0 {
 					wantModes[".claude"] = fs.ModeDir | tt.claude

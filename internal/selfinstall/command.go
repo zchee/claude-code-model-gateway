@@ -73,6 +73,10 @@ type homeLockKey struct{}
 
 type beforeLauncherCreateKey struct{}
 
+// beforeInitializeHomeLockKey carries a func() error that a short home initialization calls immediately before it
+// takes the home lock; a non-nil error ends the initialization without taking the lock.
+type beforeInitializeHomeLockKey struct{}
+
 // prefixedPathError formats a fixed diagnostic prefix followed directly by the failing path while preserving the
 // underlying *fs.PathError in its unwrap chain.
 type prefixedPathError struct {
@@ -112,7 +116,13 @@ func EligibleIn(ctx context.Context, resolver paths.Resolver) (bool, error) {
 		allowed, _, err := eligibleAt(ctx, resolver, anchor)
 		return allowed, err
 	}
-	return Eligible(resolver)
+	anchor, err := observeHome(resolver)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = anchor.Close() }()
+	allowed, _, err := eligibleAt(ctx, resolver, anchor)
+	return allowed, err
 }
 
 func observeHome(resolver paths.Resolver) (*configanchor.Anchor, error) {
@@ -131,20 +141,91 @@ func observeHome(resolver paths.Resolver) (*configanchor.Anchor, error) {
 	return anchor, nil
 }
 
-// InitializeHome creates missing normal directories under a temporary home lock.
-// It does not authorize publication or installation and returns before lifecycle waits.
-func InitializeHome(ctx context.Context, anchor *configanchor.Anchor) (err error) {
+// InitializeHome creates the missing default Go state directory under a temporary home lock. Eligibility is decided
+// again under that lock, before anything is created: with the registries of the admission ctx carries, or from the
+// observed legacy directory alone (history, both launchers and runtime residue) without one. It does not authorize
+// publication or installation and releases the lock before returning, so no lifecycle wait happens under it.
+func InitializeHome(ctx context.Context, anchor *configanchor.Anchor) error {
+	return initializeHome(ctx, anchor, nil, true, false)
+}
+
+// initializeHome creates the requested absent gateway directories through anchor under a short home lock, after
+// deciding eligibility under that lock. A nil resolver uses the admission ctx carries, if any.
+func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *paths.Resolver, goGateway, legacyGateway bool) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if hook, _ := ctx.Value(beforeInitializeHomeLockKey{}).(func() error); hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
 	}
 	if err := anchor.LockHome(true); err != nil {
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok && homeLockBusy(err) {
+			return &prefixedPathError{prefix: diagBusyPrefix, err: pathErr}
+		}
 		return err
 	}
-	defer func() { err = errors.Join(err, anchor.UnlockHome()) }()
+	// A failed release is reported as the publication lock reports it and leads the join, so callers that print the
+	// first message or the first path error keep it beside the operation's own error.
+	defer func() {
+		if unlockErr := anchor.UnlockHome(); unlockErr != nil {
+			home := filepath.Dir(filepath.Dir(anchor.GatewayPath()))
+			releaseErr := &prefixedPathError{prefix: diagReleasePrefix, err: &fs.PathError{Op: "unlock", Path: home, Err: unlockErr}}
+			err = errors.Join(releaseErr, err)
+		}
+	}()
+	if resolver == nil {
+		if e, ok := ctx.Value(evidenceKey{}).(admittedEvidence); ok {
+			resolver = &e.resolver
+		}
+	}
+	if resolver != nil {
+		allowed, _, err := eligibleAt(ctx, *resolver, anchor)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return errLegacyInstallation
+		}
+	} else if err := eligibleLegacyAt(ctx, anchor); err != nil {
+		return err
+	}
+	if goGateway && anchor.GoGateway() == nil {
+		if err := anchor.InitializeGoGateway(); err != nil {
+			return err
+		}
+	}
+	if legacyGateway && anchor.LegacyGateway() == nil {
+		if err := anchor.InitializeLegacyGateway(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// eligibleLegacyAt decides the part of eligibility that the observed legacy directory holds: the history veto, both
+// launcher images and the runtime residue, followed by the home binding.
+func eligibleLegacyAt(ctx context.Context, anchor *configanchor.Anchor) error {
+	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil {
+		return err
+	} else if !allowed {
+		return errLegacyInstallation
+	}
+	if legacy, err := inspectLegacyLaunchers(anchor); err != nil {
+		return err
+	} else if legacy {
+		return errLegacyInstallation
+	}
+	if legacy, err := inspectLegacyRuntime(anchor); err != nil {
+		return err
+	} else if legacy {
+		return errLegacyInstallation
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return anchor.Initialize()
+	return anchor.Check()
 }
 
 func historyPermitsPublication(ctx context.Context, anchor *configanchor.Anchor) (bool, error) {
@@ -178,8 +259,12 @@ func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanch
 	if err := ctx.Err(); err != nil {
 		return false, nil, err
 	}
-	err := cmp.Or(registryErr, launcherErr)
-	return err == nil && !registryLegacy && !launcherLegacy, registries, err
+	runtimeLegacy, runtimeErr := inspectLegacyRuntime(anchor)
+	if err := anchor.Check(); err != nil {
+		return false, nil, err
+	}
+	err := cmp.Or(registryErr, launcherErr, runtimeErr, ctx.Err())
+	return err == nil && !registryLegacy && !launcherLegacy && !runtimeLegacy, registries, err
 }
 
 // WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
@@ -240,6 +325,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	}
 	lock.registries = registries
 	ctx = configanchor.With(ctx, anchor)
+	ctx = context.WithValue(ctx, evidenceKey{}, admittedEvidence{resolver: resolver, anchor: anchor, registries: registries, pinned: true})
 	err = operation(context.WithValue(ctx, homeLockKey{}, lock))
 	if errors.Is(err, errPublicationLockNotHeld) || errors.Is(err, configanchor.ErrChanged) {
 		return err
@@ -326,6 +412,9 @@ func observeRegistries(ctx context.Context, resolver paths.Resolver) ([]registry
 	return observed, hasLegacy, nil
 }
 
+// checkRegistries rereads each admitted registry. Its current contents are classified first, so a registry that now
+// registers the Node plugin refuses as a legacy installation; any other difference from the admitted observation
+// refuses as a changed binding.
 func checkRegistries(ctx context.Context, observed []registryObservation) error {
 	for _, entry := range observed {
 		if err := ctx.Err(); err != nil {
@@ -334,6 +423,15 @@ func checkRegistries(ctx context.Context, observed []registryObservation) error 
 		data, info, err := readBoundedRegularAt(nil, entry.path, registryReadLimit)
 		if err != nil {
 			return ensurePathError("verify", entry.path, err)
+		}
+		if info != nil {
+			legacy, err := inspectRegistryJSON(data)
+			if err != nil {
+				return &fs.PathError{Op: "verify", Path: entry.path, Err: err}
+			}
+			if legacy {
+				return errLegacyInstallation
+			}
 		}
 		if info == nil && entry.info == nil {
 			continue

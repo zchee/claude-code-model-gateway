@@ -112,6 +112,13 @@ func sinsTNativeHostEnv() gatewaytest.Environment {
 
 func sinsTNewFixture(t *testing.T) *sinsTFixture {
 	t.Helper()
+	return sinsTNewFixtureAt(t, t.TempDir)
+}
+
+// sinsTNewFixtureAt builds the fixture below the root that newRoot returns. newRoot runs after the controller is
+// prepared, where sinsTNewFixture has always created its root, so the order of the cleanups is unchanged.
+func sinsTNewFixtureAt(t *testing.T, newRoot func() string) *sinsTFixture {
+	t.Helper()
 	t.Setenv(sinsTAmbient, "set")
 	ctrl, err := gatewaytest.PrepareNativeInstaller(sinsTNativeHostEnv())
 	if err != nil {
@@ -122,7 +129,7 @@ func sinsTNewFixture(t *testing.T) *sinsTFixture {
 			t.Errorf("close native installer controller: %v", err)
 		}
 	})
-	root := t.TempDir()
+	root := newRoot()
 	f := &sinsTFixture{
 		t:     t,
 		root:  root,
@@ -131,7 +138,7 @@ func sinsTNewFixture(t *testing.T) *sinsTFixture {
 		token: ctrl.Token(),
 		ctrl:  ctrl,
 	}
-	f.bin = filepath.Join(f.home, ".claude", "model-gateway", "bin")
+	f.bin = filepath.Join(f.home, ".claude", "claude-model-gateway", "bin")
 	f.stable = filepath.Join(f.bin, "model-gateway")
 	f.source = filepath.Join(f.work, "model-gateway")
 	f.log = filepath.Join(f.work, "executions.log")

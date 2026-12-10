@@ -68,8 +68,10 @@ stdout '"additionalContext":"[^"]*discovery cache: unchanged'
 ! stdout 'systemMessage'
 
 # 6. Start not ok, wait cut short: sleeper child stays alive without binding /healthz across the quiet wait window; ensure --quiet exits 0 with JSON notice and records ensure-hook-wait-cut-short.
+# The launch refuses a proxy port held by a listener it cannot prove its own, so the mock proxy is closed first.
 env-set CODEX_GATEWAY_PROBE_TIMEOUT_MS=500
 reset-shim
+reset-proxy
 write-template ${PROJECT}/.claude/settings.local.json wired_settings.json
 write-sleeper-exe ${WORK}/bin/slow-shim ${WORK}/slow-shim.pid
 set-exe ${WORK}/bin/slow-shim

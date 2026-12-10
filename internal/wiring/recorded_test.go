@@ -520,7 +520,7 @@ func recpTCall(list func(wiring.Store) ([]string, error), store wiring.Store) (g
 func recpTNewFixture(t *testing.T, override bool) recpTFixture {
 	t.Helper()
 	home := t.TempDir()
-	f := recpTFixture{home: home, defaultState: filepath.Join(home, ".claude", "model-gateway"), root: t.TempDir(), env: map[string]string{}}
+	f := recpTFixture{home: home, defaultState: filepath.Join(home, ".claude", "claude-model-gateway"), root: t.TempDir(), env: map[string]string{}}
 	f.state = f.defaultState
 	if override {
 		f.state = filepath.Join(home, "override-state")

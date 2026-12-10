@@ -58,8 +58,9 @@ func sandbox(t *testing.T) fixture {
 	home, project := t.TempDir(), t.TempDir()
 	env := map[string]string{"CODEX_GATEWAY_PORT": "49123"}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-	gateway := filepath.Join(home, ".claude", "model-gateway")
-	return fixture{Paths: paths.New(lookup, func() (string, error) { return home, nil }, func() (string, error) { return project, nil }), Project: project, Lookup: lookup, env: env, home: home, local: filepath.Join(project, ".claude", "settings.local.json"), shared: filepath.Join(project, ".claude", "settings.json"), user: filepath.Join(home, ".claude", "settings.json"), registry: filepath.Join(gateway, "wired-projects.json"), bin: filepath.Join(gateway, "bin", "model-gateway"), legacy: filepath.Join(gateway, "model-gateway.js")}
+	gateway := filepath.Join(home, ".claude", "claude-model-gateway")
+	legacy := filepath.Join(home, ".claude", "model-gateway")
+	return fixture{Paths: paths.New(lookup, func() (string, error) { return home, nil }, func() (string, error) { return project, nil }), Project: project, Lookup: lookup, env: env, home: home, local: filepath.Join(project, ".claude", "settings.local.json"), shared: filepath.Join(project, ".claude", "settings.json"), user: filepath.Join(home, ".claude", "settings.json"), registry: filepath.Join(gateway, "wired-projects.json"), bin: filepath.Join(gateway, "bin", "model-gateway"), legacy: filepath.Join(legacy, "model-gateway.js")}
 }
 
 func check(t *testing.T, err error) {

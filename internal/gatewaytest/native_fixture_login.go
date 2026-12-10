@@ -34,6 +34,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // NativeLoginProxy selects the login proxy role of the native test fixture.
@@ -121,8 +123,8 @@ type NativeLoginTrial struct {
 	closed     bool
 }
 
-// PrepareNativeLoginProxy stages the verified native fixture at HOME/.claude/model-gateway/bin/claude-code-proxy
-// with a one-use ticket bank at HOME/.claude/model-gateway/bin/tickets under a locator-named home in dir.
+// PrepareNativeLoginProxy stages the verified proxy and its one-use ticket bank in the Go
+// installation's bin directory under a locator-named home in dir.
 func PrepareNativeLoginProxy(env Environment, dir string) (_ *NativeLoginTrial, err error) {
 	if _, explicit := env[sandboxKey]; !explicit {
 		return nil, ErrOutsideSandbox
@@ -189,7 +191,7 @@ func PrepareNativeLoginProxy(env Environment, dir string) (_ *NativeLoginTrial, 
 
 	t.homeName = fmt.Sprintf("mgwf1.p.%d.%s.%d.%d", os.Getpid(), hex.EncodeToString(trialID[:]), t.ticketID.dev, t.ticketID.ino)
 	t.homePath = filepath.Join(resolved, t.homeName)
-	if err := t.parent.MkdirAll(filepath.Join(t.homeName, ".claude", "model-gateway"), 0o700); err != nil {
+	if err := t.parent.MkdirAll(filepath.Join(t.homeName, ".claude", paths.GoGatewayDirName), 0o700); err != nil {
 		_ = errors.Join(tmpBinRoot.Close(), t.parent.RemoveAll(tmpBinName))
 		return nil, err
 	}
@@ -197,7 +199,7 @@ func PrepareNativeLoginProxy(env Environment, dir string) (_ *NativeLoginTrial, 
 		_ = t.parent.RemoveAll(tmpBinName)
 		return nil, err
 	}
-	binRel := filepath.Join(t.homeName, ".claude", "model-gateway", "bin")
+	binRel := filepath.Join(t.homeName, ".claude", paths.GoGatewayDirName, "bin")
 	if err := t.parent.Rename(tmpBinName, binRel); err != nil {
 		_ = t.parent.RemoveAll(tmpBinName)
 		return nil, redact(err)
@@ -228,7 +230,7 @@ func (t *NativeLoginTrial) Home() string { return t.homePath }
 
 // BinaryPath returns the fixed installed proxy path under Home().
 func (t *NativeLoginTrial) BinaryPath() string {
-	return filepath.Join(t.homePath, ".claude", "model-gateway", "bin", "claude-code-proxy")
+	return filepath.Join(t.homePath, ".claude", paths.GoGatewayDirName, "bin", "claude-code-proxy")
 }
 
 func (t *NativeLoginTrial) listen(trialID string) error {
@@ -480,8 +482,8 @@ func (t *NativeLoginTrial) Close() error {
 	if t.parent != nil && t.homeName != "" {
 		// Remove empty trial-owned directories; preserve foreign/caller files if present.
 		for _, rel := range []string{
-			filepath.Join(t.homeName, ".claude", "model-gateway", "bin"),
-			filepath.Join(t.homeName, ".claude", "model-gateway"),
+			filepath.Join(t.homeName, ".claude", paths.GoGatewayDirName, "bin"),
+			filepath.Join(t.homeName, ".claude", paths.GoGatewayDirName),
 			filepath.Join(t.homeName, ".claude"),
 			t.homeName,
 		} {

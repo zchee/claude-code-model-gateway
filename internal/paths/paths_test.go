@@ -43,7 +43,7 @@ func TestInjectedLookupsStayIndependent(t *testing.T) {
 		home     string
 	}{
 		"success: first uses its override":      {first, "first-state", firstHome},
-		"success: second uses its own fallback": {second, filepath.Join(secondHome, ".claude", "model-gateway"), secondHome},
+		"success: second uses its own fallback": {second, filepath.Join(secondHome, ".claude", "claude-model-gateway"), secondHome},
 	}
 	for range 2 {
 		for label, tt := range tests {
@@ -64,7 +64,7 @@ func TestInjectedLookupsStayIndependent(t *testing.T) {
 func TestDirectories(t *testing.T) {
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
-	gateway := filepath.Join(home, ".claude", "model-gateway")
+	gateway := filepath.Join(home, ".claude", "claude-model-gateway")
 	tests := map[string]struct {
 		platform, fallback string
 		env                map[string]string
@@ -137,6 +137,34 @@ func TestDirectories(t *testing.T) {
 			got = append(got, r.HostsFile())
 			if diff := gocmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("resolved paths (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestDarwinSocketPathsFollowEffectiveState(t *testing.T) {
+	// With this home the legacy pathname fits Darwin's socket address, but the Go pathname does not.
+	longHome := "/" + strings.Repeat("h", 64)
+	tests := map[string]struct {
+		home, state, socket string
+		want                string
+	}{
+		"success: short home uses Go socket by default":   {home: "/h", want: "/h/.claude/claude-model-gateway/gateway.sock"},
+		"success: long home does not fall back to legacy": {home: longHome, want: longHome + "/.claude/claude-model-gateway/gateway.sock"},
+		"success: independent state supplies its socket":  {home: longHome, state: "/s", want: "/s/gateway.sock"},
+		"success: explicit socket overrides the default":  {home: longHome, socket: "/s/control.sock", want: "/s/control.sock"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{"MODEL_GATEWAY_STATE_DIR": tt.state, "CODEX_GATEWAY_SOCKET_PATH": tt.socket}
+			r := New(func(key string) (string, bool) { v, ok := env[key]; return v, ok }, func() (string, error) { return tt.home, nil }, nil)
+			r.platform = "darwin"
+			got, err := r.SocketPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := gocmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("socket path (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"unicode/utf8"
@@ -403,15 +402,6 @@ func hookFormsForHome(gatewayHome string) (hookForms, error) {
 	if gatewayHome == "" {
 		return hookForms{}, errors.New("gateway home is empty")
 	}
-	if !utf8.ValidString(gatewayHome) {
-		return hookForms{}, fmt.Errorf("gateway home %q is not valid UTF-8", gatewayHome)
-	}
-	forms := hookForms{
-		bin:    filepath.Join(gatewayHome, "bin", "model-gateway"),
-		legacy: `node "` + filepath.Join(gatewayHome, "model-gateway.js") + `" ` + readinessArg,
-	}
-	if !filepath.IsAbs(forms.bin) {
-		forms.noEmit = fmt.Errorf("gateway home %q is not absolute; the readiness hook must name the absolute gateway binary", gatewayHome)
-	}
-	return forms, nil
+	// Historical rewrites used a single install directory for both commands.
+	return hookFormsForHomes(gatewayHome, gatewayHome)
 }

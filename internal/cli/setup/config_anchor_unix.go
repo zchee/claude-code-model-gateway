@@ -38,6 +38,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/release"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 // proxyStage keeps the state, bin and private staging parents available to the
@@ -46,6 +47,10 @@ type proxyStage struct {
 	anchor     *configanchor.Anchor
 	bin, stage *os.File
 	staged     *os.File
+	// admit rechecks the legacy evidence setup admitted; refused records that it failed, so that a rollback
+	// still undoes this swap's own backup and marker after any refusal of the admitted evidence.
+	admit   func() error
+	refused bool
 }
 
 func retryProxyOp(op func() error) error {
@@ -98,6 +103,11 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 			p.close()
 		}
 	}()
+	p.admit = func() error {
+		err := selfinstall.CheckAdmittedEvidence(ctx)
+		p.refused = p.refused || err != nil
+		return err
+	}
 	var client *http.Client
 	if lc.HTTPClient == nil {
 		client = newLocalHTTPClient()
@@ -115,7 +125,7 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 	if triple == "" {
 		return proxySwapState{}, errors.New("could not parse staged proxy version")
 	}
-	stateDir := anchor.GatewayPath()
+	stateDir := anchor.GoGatewayPath()
 	state := proxySwapState{proxyPath: proxyBinaryPath(stateDir), markerPath: filepath.Join(stateDir, servingMarkerFile), stagedRaw: raw, stagedTriple: triple}
 	prior, err := openProxyAt(p.bin, proxyFileName(), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 	switch {
@@ -136,7 +146,7 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 	case !errors.Is(err, fs.ErrNotExist):
 		return proxySwapState{}, err
 	}
-	if err := p.check(); err != nil {
+	if err := p.checkCommit(); err != nil {
 		return proxySwapState{}, err
 	}
 	state.servingMarker, err = p.readMarker()
@@ -149,7 +159,11 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 			return state, nil
 		}
 		if state.servingMarker == triple {
-			if err := p.marker(""); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			// Checked apart from the removal, whose absent-file result is tolerated.
+			if err := p.admit(); err != nil {
+				return proxySwapState{}, err
+			}
+			if err := p.marker("", nil); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return proxySwapState{}, err
 			}
 		}
@@ -168,7 +182,7 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 			return proxySwapState{}, err
 		}
 		if state.diskTriple != "" && !stopped {
-			if err := p.marker(state.diskTriple); err != nil {
+			if err := p.marker(state.diskTriple, p.admit); err != nil {
 				return proxySwapState{}, p.rollbackError(state, prior, err)
 			}
 			state.wroteMarker = true
@@ -187,6 +201,15 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 	return state, nil
 }
 
+// checkCommit rechecks the admitted evidence and then the bindings, so that the bindings are observed after any
+// external code the evidence check runs.
+func (p *proxyStage) checkCommit() error {
+	if err := p.admit(); err != nil {
+		return err
+	}
+	return p.check()
+}
+
 func (p *proxyStage) check() error {
 	if err := p.anchor.Check(); err != nil {
 		return err
@@ -195,7 +218,7 @@ func (p *proxyStage) check() error {
 	if p.anchor.Linked() {
 		flags = unix.AT_SYMLINK_NOFOLLOW
 	}
-	if err := namedProxyEntry(p.anchor.Gateway(), "bin", p.bin, flags); err != nil {
+	if err := namedProxyEntry(p.anchor.GoGateway(), "bin", p.bin, flags); err != nil {
 		return err
 	}
 	if p.stage != nil {
@@ -208,7 +231,7 @@ func openProxyStage(anchor *configanchor.Anchor) (result *proxyStage, err error)
 	if err := anchor.Check(); err != nil {
 		return nil, err
 	}
-	gateway := anchor.Gateway()
+	gateway := anchor.GoGateway()
 	if gateway == nil {
 		return nil, fs.ErrNotExist
 	}
@@ -308,7 +331,7 @@ func (p *proxyStage) cleanStages() error {
 			continue
 		}
 		if err := p.cleanStageDir(p.bin, name, child, p.check); errors.Is(err, configanchor.ErrChanged) {
-			return p.anchor.Refuse(filepath.Join(p.anchor.GatewayPath(), "bin", name), err)
+			return p.anchor.Refuse(filepath.Join(p.anchor.GoGatewayPath(), "bin", name), err)
 		}
 		if err := p.check(); err != nil {
 			return err
@@ -467,7 +490,7 @@ func (p *proxyStage) probe(ctx context.Context, parent, f *os.File, environ []st
 	if err := check(); err != nil {
 		return "", "", err
 	}
-	bin := filepath.Join(p.anchor.PhysicalGateway(), "bin")
+	bin := filepath.Join(p.anchor.PhysicalGoGateway(), "bin")
 	if parent == p.stage {
 		bin = filepath.Join(bin, filepath.Base(parent.Name()))
 	}
@@ -476,7 +499,7 @@ func (p *proxyStage) probe(ctx context.Context, parent, f *os.File, environ []st
 }
 
 func (p *proxyStage) readMarker() (string, error) {
-	dir, err := atomicfile.DupDir(p.anchor.Gateway())
+	dir, err := atomicfile.DupDir(p.anchor.GoGateway())
 	if err != nil {
 		return "", err
 	}
@@ -488,11 +511,13 @@ func (p *proxyStage) readMarker() (string, error) {
 	return strings.TrimSpace(string(data)), err
 }
 
-func (p *proxyStage) marker(version string) error {
+// marker writes the serving marker, or removes it for an empty version. A forward write passes admit, which runs
+// after staging and before the staged marker is renamed into place; a rollback passes nil.
+func (p *proxyStage) marker(version string, admit func() error) error {
 	if err := p.check(); err != nil {
 		return err
 	}
-	dir, err := atomicfile.DupDir(p.anchor.Gateway())
+	dir, err := atomicfile.DupDir(p.anchor.GoGateway())
 	if err != nil {
 		return err
 	}
@@ -500,13 +525,17 @@ func (p *proxyStage) marker(version string) error {
 	if version == "" {
 		return dir.Remove(servingMarkerFile)
 	}
-	return dir.WriteFile(servingMarkerFile, []byte(version+"\n"), 0o600)
+	opts := []atomicfile.WriteOption{atomicfile.Guarded(p.check)}
+	if admit != nil {
+		opts = append(opts, atomicfile.BeforeCommit(admit))
+	}
+	return dir.WriteFile(servingMarkerFile, []byte(version+"\n"), 0o600, opts...)
 }
 
 func (p *proxyStage) backup(label string, startMS int64) (string, error) {
 	prefix := proxyFileName() + ".old-" + label + "-"
 	for offset := range int64(maxBackupAttempts) {
-		if err := p.check(); err != nil {
+		if err := p.checkCommit(); err != nil {
 			return "", err
 		}
 		name := prefix + strconv.FormatInt(startMS+offset, 10)
@@ -520,11 +549,15 @@ func (p *proxyStage) backup(label string, startMS int64) (string, error) {
 }
 
 func (p *proxyStage) rollbackError(state proxySwapState, prior *os.File, cause error) error {
-	if prior == nil || state.backupPath == "" || errors.Is(cause, configanchor.ErrChanged) {
+	if prior == nil || state.backupPath == "" || errors.Is(cause, configanchor.ErrChanged) && !p.refused {
 		return cause
 	}
 	if err := p.restore(state, prior); err != nil {
 		return fmt.Errorf("%w (restore also failed: %w)", cause, err)
+	}
+	if p.refused {
+		// A refusal of the admitted evidence keeps its own diagnostic.
+		return cause
 	}
 	return fmt.Errorf("proxy upgrade failed (%w); original proxy restored", cause)
 }
@@ -564,7 +597,8 @@ func (p *proxyStage) restore(state proxySwapState, prior *os.File) error {
 		return err
 	}
 	if state.wroteMarker {
-		return p.marker("")
+		// Put back the marker the swap replaced, so an abandoned swap leaves the serving record as it found it.
+		return p.marker(state.servingMarker, nil)
 	}
 	return nil
 }
@@ -580,7 +614,10 @@ func (p *proxyStage) publish() error {
 	if err := p.staged.Chmod(0o755); err != nil {
 		return err
 	}
-	if err := p.check(); err != nil {
+	if err := p.checkCommit(); err != nil {
+		return err
+	}
+	if err := namedProxyEntry(p.stage, name, p.staged, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
 	return retryProxyOp(func() error {

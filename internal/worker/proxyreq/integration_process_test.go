@@ -98,7 +98,7 @@ func TestGatewayFixtureHelper(t *testing.T) {
 
 func TestStartupCompactAt(t *testing.T) {
 	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, map[string]string{"CODEX_GATEWAY_COMPACT_TRIGGER": "320000"})
-	path := filepath.Join(env["HOME"], ".claude", "model-gateway", "context-window.json")
+	path := filepath.Join(env["HOME"], ".claude", "claude-model-gateway", "context-window.json")
 	if err := policy.WriteWindows(path, []byte(`{"codex":272000,"compactAt":{"codex":242000,"grok":900000}}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,12 @@ func withWorker(t *testing.T, env gatewaytest.Environment, proxy string, run fun
 
 // Startup policy logs require model discovery to be wired into the running worker.
 func TestStartupPolicyLog(t *testing.T) {
-	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, nil)
+	// The worker refuses a home below a symbolic link, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := gatewaytest.NewEnv(home, nil, nil, nil)
 	proxy := env.StartModelProxy(t, []string{"gpt-5.2", "gpt-5.6-sol"}, nil)
 	lines := withWorker(t, env, proxy, nil)
 	for _, row := range policy.Rows() {
@@ -274,7 +279,12 @@ func post(t *testing.T, client *http.Client, base, path, body string, trace *htt
 // The turn sequence requires discovery, streaming usage and request preparation in the running worker.
 func TestLMTierHTTP(t *testing.T) {
 	const baseModel = "lmstudio/qwen3-coder-30b"
-	env := gatewaytest.NewEnv(t.TempDir(), nil, nil, nil)
+	// The worker refuses a home below a symbolic link, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := gatewaytest.NewEnv(home, nil, nil, nil)
 	env["CCP_LMSTUDIO_ENABLED"] = "1"
 	env["CCP_LMSTUDIO_BASE_URL"] = env.StartUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/models" {

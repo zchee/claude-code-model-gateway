@@ -116,7 +116,7 @@ func TestCallFieldSet(t *testing.T) {
 		// Catches an added field holding an already resolved fact (for example a Home or StateDir string next to the
 		// resolver), a removed fact, an embedded type that brings in more fields, or a reordered declaration.
 		"success: exactly the declared fields in order": {
-			want: []string{"Paths", "Lookup", "Environ", "Executable", "Version", "Cwd", "Stdin", "ReadInput", "Streams"},
+			want: []string{"Paths", "Lookup", "Environ", "Executable", "Version", "Cwd", "Stdin", "ReadInput", "Streams", "AdmitStateDir"},
 		},
 	}
 	for name, tt := range tests {

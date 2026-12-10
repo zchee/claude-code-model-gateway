@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -33,6 +34,22 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
+
+type lockObservationKey struct{}
+
+// lockObservation holds the callbacks WithLockObservation attaches; either may be nil.
+type lockObservation struct {
+	beforeOpen   func()
+	afterAcquire func(parent *os.File)
+}
+
+// WithLockObservation returns a context under which Lock.Acquire calls beforeOpen immediately before it resolves and
+// opens the lock's parent directory, and afterAcquire with the parent directory descriptor of the installed lock
+// before its post-acquisition check. afterAcquire borrows the descriptor and must not close it. Nil callbacks do
+// nothing, and a context without them observes nothing.
+func WithLockObservation(ctx context.Context, beforeOpen func(), afterAcquire func(parent *os.File)) context.Context {
+	return context.WithValue(ctx, lockObservationKey{}, lockObservation{beforeOpen: beforeOpen, afterAcquire: afterAcquire})
+}
 
 // Files locates lifecycle evidence under StateDir and optionally supplies the timestamp clock.
 type Files struct {

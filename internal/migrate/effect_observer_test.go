@@ -40,13 +40,14 @@ import (
 	"testing"
 	"time"
 
+	_ "embed"
+
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/claude-model-gateway/internal/cli"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const (
@@ -222,6 +223,12 @@ func seamTHooked(members, hook string) string {
 	return `{` + members + `"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"` + hook + `"}]}]}}` + "\n"
 }
 
+//go:embed testdata/historical-publication/model-gateway.js
+var seamTHistoricalLauncher string
+
+//go:embed testdata/historical-publication/update.js
+var seamTHistoricalUpdater string
+
 // seamTNewFixture builds a legacy home below dir and the images the migration must leave at every destination.
 func seamTNewFixture(t *testing.T, dir string, l seamTLayout) *seamTFixture {
 	t.Helper()
@@ -313,23 +320,37 @@ func seamTNewFixture(t *testing.T, dir string, l seamTLayout) *seamTFixture {
 		seamTWrite(t, s.path, seamTHooked(s.members, seamTLegacyHook), s.mode)
 	}
 
-	// The launcher, the updater and the breadcrumb must be what the setup publisher writes for this home.
-	published, err := selfinstall.PublisherFiles(selfinstall.Publication{Home: home, PluginRoot: pluginRoot, Version: seamTVersion, Manifest: []byte(manifest)})
-	if err != nil || len(published) != 3 {
-		t.Fatalf("selfinstall.PublisherFiles: %d images, %v", len(published), err)
+	// Historical publication keeps the adjacent executable and catalog, independently of live setup.
+	quote := func(s string) string {
+		t.Helper()
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
 	}
-	pub := make(map[string]seamTWant, len(published))
-	for _, im := range published {
-		pub[im.Path] = seamTRegular(string(im.Data), im.Mode)
-	}
-	breadcrumbBefore, breadcrumbAfter := seamTAbsent, pub[f.breadcrumb]
+	breadcrumb := fmt.Sprintf(`{
+  "schemaVersion": 1,
+  "name": "model-gateway",
+  "version": %s,
+  "root": %s,
+  "capabilities": [
+    "model-catalog"
+  ],
+  "catalog": {
+    "path": %s,
+    "schemaVersion": 4
+  }
+}
+`, quote(seamTVersion), quote(pluginRoot), quote(filepath.Join(stateDir, "catalog.json")))
+	breadcrumbBefore, breadcrumbAfter := seamTAbsent, seamTRegular(breadcrumb, 0o600)
 	if l.futureBreadcrumb {
 		breadcrumbBefore, breadcrumbAfter = seamTRegular(future, 0o600), seamTRegular(future, 0o600)
 	}
 	f.items = []seamTItem{
 		{Role: "stable", Path: f.stable, Before: seamTRegular(stable, 0o755), After: seamTRegular(newBinary, 0o755)},
-		{Role: "launcher", Path: f.launcher, Before: seamTRegular(legacy, 0o600), After: pub[f.launcher]},
-		{Role: "updater", Path: f.updater, Before: seamTAbsent, After: pub[f.updater]},
+		{Role: "launcher", Path: f.launcher, Before: seamTRegular(legacy, 0o600), After: seamTRegular(seamTHistoricalLauncher, 0o600)},
+		{Role: "updater", Path: f.updater, Before: seamTAbsent, After: seamTRegular(seamTHistoricalUpdater, 0o600)},
 		{Role: "breadcrumb", Path: f.breadcrumb, Before: breadcrumbBefore, After: breadcrumbAfter},
 	}
 	// Fixture assumption, not an engine rule restated: the settings items follow in lexical path order.

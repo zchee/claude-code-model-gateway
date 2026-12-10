@@ -376,7 +376,7 @@ func launchChoiceTNewHome(t *testing.T) launchChoiceTHome {
 
 // stable returns the path of the stable binary under the gateway home of h's supervisor.
 func (h launchChoiceTHome) stable() string {
-	return filepath.Join(h.home, ".claude", "model-gateway", "bin", "model-gateway")
+	return filepath.Join(h.home, ".claude", "claude-model-gateway", "bin", "model-gateway")
 }
 
 // launchChoiceTRun is one serveshim.Run of a row.

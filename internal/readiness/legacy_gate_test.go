@@ -106,7 +106,7 @@ func TestLegacyReadinessGate(t *testing.T) {
 			}
 			home := filepath.Join(root, "home")
 			proj := filepath.Join(root, "proj")
-			gatewayHome := filepath.Join(home, ".claude", "model-gateway")
+			gatewayHome := filepath.Join(home, ".claude", "claude-model-gateway")
 			exe := filepath.Join(gatewayHome, "bin", "model-gateway")
 			setupCliTWrite(t, exe, "#!/bin/sh\necho 1.2.3\n", 0o700)
 			if err := os.MkdirAll(proj, 0o700); err != nil {

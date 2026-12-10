@@ -55,6 +55,7 @@ func (h *cpeTHome) pluginPublication(t *testing.T) Publication {
 	p := h.publication()
 	p.PluginRoot = filepath.Join(h.root, "plugin")
 	p.Manifest = []byte(`{"name":"model-gateway","version":"` + cpeTVersion + `"}`)
+	p.CatalogPath = filepath.Join(h.stateOverride, "catalog.json")
 	return p
 }
 
@@ -120,7 +121,7 @@ func sinsTAssertSchemaV1Breadcrumb(t *testing.T, h *cpeTHome, p Publication, pat
 		Root:          p.PluginRoot,
 		Capabilities:  []string{"model-catalog"},
 		Catalog: sinsTSessionStartCatalog{
-			Path:          filepath.Join(h.gatewayHome, "catalog.json"),
+			Path:          filepath.Join(h.stateOverride, "catalog.json"),
 			SchemaVersion: catalogSchema,
 		},
 	}

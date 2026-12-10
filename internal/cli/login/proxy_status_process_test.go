@@ -261,7 +261,7 @@ func TestLoginProxyStatus(t *testing.T) {
 			}
 
 			claude := filepath.Join(home, ".claude")
-			state := filepath.Join(claude, "model-gateway")
+			state := filepath.Join(claude, "claude-model-gateway")
 			bin := filepath.Join(state, "bin")
 			project := filepath.Join(home, "project")
 			streams := filepath.Join(home, "streams")

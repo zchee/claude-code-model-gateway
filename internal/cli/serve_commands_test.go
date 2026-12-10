@@ -49,7 +49,11 @@ func TestServeCommandsReachTheirImplementations(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
+			// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			// The refusing setting is in both environments the command could read, so that no wiring of the command
 			// reaches a listener, a child or the state directory.
 			t.Setenv(tc.setting, tc.value)
@@ -118,8 +122,16 @@ func TestServeShimReportsARefusalOnce(t *testing.T) {
 // that does not exist, so the command gets past its executable check but could never start a worker.
 func runServeShim(t *testing.T, settings map[string]string) (status int, stdout, stderr string) {
 	t.Helper()
-	home := t.TempDir()
-	env := map[string]string{"HOME": home, "MODEL_GATEWAY_STATE_DIR": t.TempDir()}
+	// The home's ancestry is checked for symbolic links, and the macOS temporary directory lies below one.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": home, "MODEL_GATEWAY_STATE_DIR": state}
 	maps.Copy(env, settings)
 	environ := make([]string, 0, len(env))
 	for name, value := range env {

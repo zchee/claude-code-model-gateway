@@ -240,26 +240,38 @@ func (g *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 func newTestPaths(t *testing.T, extra map[string]string) (string, config.LookupEnv, paths.Resolver) {
 	t.Helper()
 	home := t.TempDir()
+	lookup, resolver := testPathsForHome(home, extra)
+	return home, lookup, resolver
+}
+
+func testPathsForHome(home string, extra map[string]string) (config.LookupEnv, paths.Resolver) {
 	values := map[string]string{
 		"HOME":                    home,
 		"CLAUDE_CONFIG_DIR":       filepath.Join(home, ".claude"),
-		"MODEL_GATEWAY_STATE_DIR": filepath.Join(home, ".claude", "model-gateway"),
 		"CODEX_GATEWAY_GROK_HOME": filepath.Join(home, ".grok"),
 		"CCP_CONFIG_DIR":          filepath.Join(home, "proxy-config"),
 	}
 	maps.Copy(values, extra)
 	lookup := envLookup(values)
 	resolver := paths.New(lookup, func() (string, error) { return home, nil }, func() (string, error) { return home, nil })
-	return home, lookup, resolver
+	return lookup, resolver
 }
 
 // seedDiscoveryInputs writes the two files a discovery sync reads to assemble its rows, the saved
 // Anthropic catalog and the Claude global configuration that holds the picker rows, as regular files
-// at the paths newTestPaths resolves, and returns those paths sorted.
+// using the fixture's default resolver inputs, and returns those paths sorted.
 func seedDiscoveryInputs(t *testing.T, home string) []string {
 	t.Helper()
-	catalog := filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json")
-	global := filepath.Join(home, ".claude", ".claude.json")
+	_, resolver := testPathsForHome(home, nil)
+	state, err := resolver.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	global, err := resolver.GlobalConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := filepath.Join(state, "anthropic-models.json")
 	for path, data := range map[string]string{
 		catalog: `{"data":[],"updatedAt":0}`,
 		global:  `{"additionalModelOptionsCache":[]}`,
@@ -1038,7 +1050,7 @@ func TestRefreshPublicationOrderAndOverlappingRefreshes(t *testing.T) {
 func TestRefreshFallbackAndModelsJSON(t *testing.T) {
 	t.Run("success: models.json used when proxy is down before first success", func(t *testing.T) {
 		home, lookup, resolver := newTestPaths(t, nil)
-		stateDir := filepath.Join(home, ".claude", "model-gateway")
+		stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			t.Fatalf("mkdir state dir: %v", err)
 		}
@@ -1853,7 +1865,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 			t.Errorf("gateway-models.json models mismatch (-want +got):\n%s", redactTestMarkers(diff))
 		}
 
-		cacheFile := filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json")
+		cacheFile := filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json")
 		cachedBytes, err := os.ReadFile(cacheFile)
 		if err != nil {
 			t.Fatalf("read anthropic-models.json: %v", err)
@@ -1979,7 +1991,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 		if _, ok := h["X-Custom-Secret"]; ok {
 			t.Error("authorization-only refresh forwarded disallowed X-Custom-Secret header")
 		}
-		cachedBytes, err := os.ReadFile(filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json"))
+		cachedBytes, err := os.ReadFile(filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json"))
 		if err != nil {
 			t.Fatalf("read anthropic-models.json: %v", err)
 		}
@@ -2046,7 +2058,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ModelsResponse: %s", redactTestMarkers(err.Error()))
 				}
-				raw, err := os.ReadFile(filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json"))
+				raw, err := os.ReadFile(filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json"))
 				if err != nil {
 					t.Fatalf("read anthropic-models.json: %v", err)
 				}
@@ -2212,7 +2224,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 				if gotHits := hits.Load(); gotHits != tt.wantHits {
 					t.Errorf("upstream hits = %d, want %d", gotHits, tt.wantHits)
 				}
-				cacheFile := filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json")
+				cacheFile := filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json")
 				raw, err := os.ReadFile(cacheFile)
 				if err != nil {
 					t.Fatalf("read anthropic-models.json: %v", err)
@@ -2325,7 +2337,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 			home, lookup, resolver := newTestPaths(t, map[string]string{
 				"CODEX_GATEWAY_MODELS_REFRESH_MS": "600000",
 			})
-			stateDir := filepath.Join(home, ".claude", "model-gateway")
+			stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 			if err := os.MkdirAll(stateDir, 0o700); err != nil {
 				t.Fatalf("mkdir state dir: %v", err)
 			}
@@ -2611,7 +2623,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 				t.Errorf("follow-up ModelsResponse first row = %s, want claude-opus-5-5", redactTestMarkers(fmt.Sprintf("%v", doc.Data)))
 			}
 			assertNoMarkers(t, "cold-cancel response", rawAfter, allCredentialMarkers)
-			if cachedBytes, err := os.ReadFile(filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json")); err != nil {
+			if cachedBytes, err := os.ReadFile(filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json")); err != nil {
 				t.Fatalf("read anthropic-models.json: %v", err)
 			} else {
 				assertNoMarkers(t, "cold-cancel cache file", cachedBytes, allCredentialMarkers)
@@ -2652,7 +2664,7 @@ func TestAnthropicCatalogAndModelsEndpoint(t *testing.T) {
 			if elapsed != 5*time.Second {
 				t.Errorf("catalog timeout elapsed = %v, want 5s", elapsed)
 			}
-			raw, err := os.ReadFile(filepath.Join(home, ".claude", "model-gateway", "anthropic-models.json"))
+			raw, err := os.ReadFile(filepath.Join(home, ".claude", "claude-model-gateway", "anthropic-models.json"))
 			if err != nil {
 				t.Fatalf("read anthropic-models.json: %v", err)
 			}
@@ -3047,7 +3059,7 @@ func TestDiscoveryCacheSync(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				home, lookup, resolver := newTestPaths(t, nil)
 				if tt.modelsJSON != "" {
-					stateDir := filepath.Join(home, ".claude", "model-gateway")
+					stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 					if err := os.MkdirAll(stateDir, 0o700); err != nil {
 						t.Fatalf("mkdir state dir: %v", err)
 					}

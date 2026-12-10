@@ -6,14 +6,14 @@
 publication-inherit
 model-gateway ensure
 stdout 'model-gateway is installed but not set up'
-exists ${STATE}/model-gateway.js
+exists ${HOME}/.claude/model-gateway/model-gateway.js
 publication-inherited
 
 # 2. The child still keeps its duplicates. The next ordinary ensure on the same home runs in a child of its own against
 #    this script's home and environment; that child's runner kills and reaps it at 10 s. Its exit status is recorded
 #    for want-exit and its output is kept, whatever the status. A command that does not finish fails here with
 #    "TIMEOUT:", after the inheriting child has been released and joined.
-rm ${STATE}/model-gateway.js
+rm ${HOME}/.claude/model-gateway/model-gateway.js
 model-gateway-in-child ensure
 cp stdout ${WORK}/second-ensure.stdout
 cp stderr ${WORK}/second-ensure.stderr
@@ -25,4 +25,4 @@ publication-inherit-release
 ! grep 'publication is busy' ${WORK}/second-ensure.stderr
 want-exit 0
 grep 'model-gateway is installed but not set up' ${WORK}/second-ensure.stdout
-exists ${STATE}/model-gateway.js
+exists ${HOME}/.claude/model-gateway/model-gateway.js

@@ -36,7 +36,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
-// holdStartFence takes the start fence of $HOME/.claude/model-gateway, reports "held <pid>", and keeps it
+// holdStartFence takes the start fence of $HOME/.claude/claude-model-gateway, reports "held <pid>", and keeps it
 // until the parent sends R (then reports "released" and waits for any byte or end of input) or kills it.
 // The lease is acquired under t.Context(), which no deadline ends while the child waits for the parent; the
 // parent's fixture limit bounds the child's whole life instead.
@@ -45,7 +45,7 @@ func holdStartFence(t testing.TB, args []string) {
 	if len(args) != 0 {
 		t.Fatalf("unexpected helper arguments %q", args)
 	}
-	state := filepath.Join(os.Getenv("HOME"), ".claude", "model-gateway")
+	state := filepath.Join(os.Getenv("HOME"), ".claude", "claude-model-gateway")
 	held := tryFence(t, t.Context(), newFence(t, state))
 	if held.err != nil {
 		t.Fatalf("child Acquire: %v", held.err)
@@ -138,7 +138,7 @@ func TestStartFenceAcrossProcesses(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
-			state := filepath.Join(home, ".claude", "model-gateway")
+			state := filepath.Join(home, ".claude", "claude-model-gateway")
 			noError(t, os.MkdirAll(state, 0o700))
 			path := filepath.Join(state, fenceName)
 			holder := startFenceChild(t, gatewaytest.NewEnv(home, nil, nil, nil))

@@ -36,6 +36,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/release"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const (
@@ -75,6 +76,9 @@ func proxyBinaryPath(stateDir string) string {
 	return filepath.Join(stateDir, "bin", proxyFileName())
 }
 
+// stageAndInstallProxy downloads, verifies and installs the proxy. Setup admitted the legacy evidence before
+// staging; the download and the version probes can outlast it, so the evidence carried in ctx is checked again
+// after the last probe and before every change of the backups, the serving marker and the installed proxy.
 func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, environ []string, stopped bool, logOut io.Writer) (proxySwapState, error) {
 	if anchor := configanchor.From(ctx, stateDir); anchor != nil {
 		return stageAndInstallProxyAnchored(ctx, lc, anchor, environ, stopped, logOut)
@@ -152,6 +156,10 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 		state.diskTriple = diskTriple
 	}
 
+	check := func() error { return selfinstall.CheckAdmittedEvidence(ctx) }
+	if err := check(); err != nil {
+		return proxySwapState{}, err
+	}
 	marker, err := readServingMarker(markerPath)
 	if err != nil {
 		return proxySwapState{}, err
@@ -165,6 +173,9 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 			return state, nil
 		}
 		if marker == stagedTriple {
+			if err := check(); err != nil {
+				return proxySwapState{}, err
+			}
 			_ = os.Remove(markerPath)
 		}
 		_, _ = fmt.Fprintln(logOut, "model-gateway: proxy unchanged; keeping its authenticated process running.")
@@ -173,13 +184,13 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 
 	if state.priorExisted {
 		oldLabel := cmp.Or(diskTriple, "unknown")
-		backupPath, err := createExclusiveBackup(proxyDest, binDir, oldLabel, time.Now().UnixMilli())
+		backupPath, err := createExclusiveBackup(proxyDest, binDir, oldLabel, time.Now().UnixMilli(), check)
 		if err != nil {
 			return proxySwapState{}, err
 		}
 		state.backupPath = backupPath
 		if diskTriple != "" && !stopped {
-			if err := writeServingMarker(markerPath, diskTriple); err != nil {
+			if err := writeServingMarker(markerPath, diskTriple, atomicfile.BeforeCommit(check)); err != nil {
 				_ = os.Remove(backupPath)
 				return proxySwapState{}, err
 			}
@@ -189,6 +200,10 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 
 	if err := os.Chmod(stagedPath, 0o755); err != nil {
 		return proxySwapState{}, rollbackOnSwapError(state, err)
+	}
+	if err := check(); err != nil {
+		// A refusal keeps its own diagnostic; the swap's backup and marker are undone first.
+		return proxySwapState{}, errors.Join(err, restoreProxyBackup(state))
 	}
 	if err := os.Rename(stagedPath, proxyDest); err != nil {
 		return proxySwapState{}, rollbackOnSwapError(state, err)
@@ -235,6 +250,10 @@ func restoreProxyBackup(state proxySwapState) error {
 		return err
 	}
 	if state.wroteMarker {
+		// Put back the marker the swap replaced, so an abandoned swap leaves the serving record as it found it.
+		if state.servingMarker != "" {
+			return writeServingMarker(state.markerPath, state.servingMarker)
+		}
 		_ = os.Remove(state.markerPath)
 	}
 	return nil
@@ -337,9 +356,12 @@ func readBoundedOutput(r io.Reader, limit int, onExceed context.CancelFunc) ([]b
 	}
 }
 
-func createExclusiveBackup(proxyDest, binDir, oldLabel string, startMS int64) (string, error) {
+func createExclusiveBackup(proxyDest, binDir, oldLabel string, startMS int64, check func() error) (string, error) {
 	prefix := proxyFileName() + ".old-" + oldLabel + "-"
 	for offset := range int64(maxBackupAttempts) {
+		if err := check(); err != nil {
+			return "", err
+		}
 		candidate := filepath.Join(binDir, prefix+strconv.FormatInt(startMS+offset, 10))
 		err := os.Link(proxyDest, candidate)
 		if err == nil {
@@ -352,8 +374,8 @@ func createExclusiveBackup(proxyDest, binDir, oldLabel string, startMS int64) (s
 	return "", fmt.Errorf("could not create unique backup for %s", proxyDest)
 }
 
-func writeServingMarker(markerPath, version string) error {
-	return atomicfile.WriteFile(markerPath, []byte(version+"\n"), 0o600)
+func writeServingMarker(markerPath, version string, opts ...atomicfile.WriteOption) error {
+	return atomicfile.WriteFile(markerPath, []byte(version+"\n"), 0o600, opts...)
 }
 
 func readServingMarker(markerPath string) (string, error) {

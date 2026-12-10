@@ -285,7 +285,7 @@ func TestRepairContextRegistryAdmission(t *testing.T) {
 			ctx, cancel := context.WithDeadline(t.Context(), deadline)
 			defer cancel()
 			h := &repairCtxTHook{
-				registry: filepath.Join(f.home, ".claude", "model-gateway", repairCtxTRegistryName),
+				registry: filepath.Join(f.home, ".claude", "claude-model-gateway", repairCtxTRegistryName),
 				lists:    map[string]string{fmt.Sprintf("%q", []string{}): "prune", fmt.Sprintf("%q", []string{f.project}): "append"},
 				selected: tt.selected,
 				deadline: deadline,

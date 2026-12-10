@@ -42,6 +42,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/grok"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-model-gateway/internal/localprov"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/pins"
 	"github.com/zchee/claude-model-gateway/internal/policy"
 	"github.com/zchee/claude-model-gateway/internal/proxymodels"
@@ -77,7 +78,7 @@ func Run(ctx context.Context, call cmdctx.Call, jsonOut, refresh bool) int {
 	stateDir, stateErr := call.Paths.StateDir()
 	var catalogPath string
 	if stateErr == nil {
-		catalogPath = filepath.Join(stateDir, catalogFileName)
+		catalogPath = paths.StateChildPath(stateDir, catalogFileName)
 	}
 	stored := readStoredCatalog(catalogPath, now)
 
@@ -381,7 +382,7 @@ func syncDiscovery(call cmdctx.Call, stateDir string, resolver policy.Resolver, 
 	}
 	result, err := modelcache.SyncDiscoveryRows(discoveryPath, effectiveBase, defaultBase, func() (jsontext.Value, policy.Resolver) {
 		globalConfigPath, _ := call.Paths.GlobalConfigPath()
-		cached := readCachedAnthropicRows(filepath.Join(stateDir, "anthropic-models.json"))
+		cached := readCachedAnthropicRows(paths.StateChildPath(stateDir, "anthropic-models.json"))
 		server := readGlobalServerRows(globalConfigPath)
 		curPins := readCurrentPins(stateDir)
 		combined := anthropiccatalog.WithPrevious(anthropiccatalog.WithCached(shimRows, cached, resolver), server, curPins)

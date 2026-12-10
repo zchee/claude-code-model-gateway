@@ -307,7 +307,7 @@ func ensureMatNewWorld(t *testing.T, proxyStatus int) *ensureMatWorld {
 	}
 	home := filepath.Join(root, "home")
 	project := filepath.Join(root, "project")
-	stateDir := filepath.Join(home, ".claude", "model-gateway")
+	stateDir := filepath.Join(home, ".claude", "claude-model-gateway")
 	executable := filepath.Join(root, "source", "model-gateway")
 	proxyBin := filepath.Join(stateDir, "bin", "claude-code-proxy")
 	foreignRoot := filepath.Join(root, "foreign-install", "model-gateway")
