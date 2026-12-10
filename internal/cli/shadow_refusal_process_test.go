@@ -507,7 +507,7 @@ func TestShadowPreflightDispatch(t *testing.T) {
 		var want shadowTestResult
 		switch tt.geometry {
 		case shadowTestOverlap:
-			want = shadowTestResult{Code: 1, Stderr: "model-gateway: shadow preflight refused: state " + fx.normal + ".\n"}
+			want = shadowTestResult{Code: 1, Stderr: "model-gateway: MODEL_GATEWAY_STATE_DIR must not name the legacy model-gateway directory.\n"}
 		case shadowTestDuplicateBind:
 			want = shadowTestResult{Code: 1, Stderr: "model-gateway: shadow preflight refused: bind " + shadowTestAddress(fx.public) + ".\n"}
 		default:

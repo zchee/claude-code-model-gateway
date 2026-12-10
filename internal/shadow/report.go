@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -185,12 +186,23 @@ func reportPrint(v reportVerdict, stdout, stderr io.Writer) int {
 // It never takes the recorder's lock, never opens the key, order or any other sidecar file, and never creates,
 // truncates, renames, changes the mode of or writes any file or directory. On a system without Unix
 // descriptor-relative opens, ownership and mode bits, every state root is refused as framing.
-func ReportFile(stateDir string, stdout, stderr io.Writer) int {
-	f, size, err := reportOpenEvidence(stateDir)
-	if err != nil {
+// With one non-nil opener, only that opener is used, and ReportFile owns its returned file.
+// With no opener or a nil opener, the production opener is used. More than one opener is invalid.
+func ReportFile(stateDir string, stdout, stderr io.Writer, opener ...func(string) (*os.File, int64, error)) int {
+	if len(opener) > 1 {
 		return reportPrint(reportVerdict{structural: reportFraming}, stdout, stderr)
 	}
-	defer func() { _ = f.Close() }()
+	open := reportOpenEvidence
+	if len(opener) != 0 && opener[0] != nil {
+		open = opener[0]
+	}
+	f, size, err := open(stateDir)
+	if f != nil {
+		defer func() { _ = f.Close() }()
+	}
+	if err != nil || f == nil || size < 0 {
+		return reportPrint(reportVerdict{structural: reportFraming}, stdout, stderr)
+	}
 	snapshot := &reportSnapshot{r: f, left: size}
 	v := reportRead(snapshot)
 	if v.structural == reportFraming {

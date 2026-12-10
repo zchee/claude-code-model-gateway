@@ -34,7 +34,7 @@ import (
 
 // Resources lists the actual prospective destinations of a shadow service graph.
 //
-// StateRoot is the shadow state directory and DefaultRoot the normal instance's state or install root.
+// StateRoot is the shadow state directory. DefaultRoot is the primary normal state or install root.
 // Writes lists every file and directory the graph may create or change. Binds lists the public then
 // the worker TCP listener, each a literal 127.0.0.1:<port>. Dials lists the managed control endpoints,
 // a TCP address or unix:<absolute path>. Upstreams lists the configured backend authorities as
@@ -43,6 +43,8 @@ import (
 type Resources struct {
 	StateRoot, DefaultRoot, ProxyDial             string
 	Writes, Binds, Dials, Upstreams, DefaultBinds []string
+	// DefaultRoots adds normal state or install roots to exclude, without replacing DefaultRoot.
+	DefaultRoots []string
 }
 
 // Assemble combines pure resource declarations before service construction.
@@ -105,17 +107,18 @@ func Allowed(argv []string) bool {
 // failed write to stdout returns 1 without a refusal line, and stdout may then hold part of the
 // listing.
 //
-// Roots: the state root must be absolute. Both roots are resolved, and each must be displayable and
-// be a directory or not exist yet; the normal root's failure, or an unusable normal root, refuses the
-// state as <invalid>. The state root must neither equal, lie below nor lie above the normal root, by
-// name or by file identity. Where one root continues below an existing directory of the other's path
+// Roots: the state root must be absolute. Every root is resolved, and each must be displayable and
+// be a directory or not exist yet; an unusable normal root refuses the state as <invalid>. The state
+// root must neither equal, lie below nor lie above any normal root, by name or by file identity.
+// Where one root continues below an existing directory of the other's path
 // with a missing element that differs from the other's element only in case or Unicode
 // normalisation, the dry run cannot learn whether the volume folds them, and the state is refused on
 // every volume. Every path declaration, the roots, the writes and the path of every unix: bind or
 // dial, must be displayable and absolute and must not start with //, before anything is resolved; a
 // declaration that starts with // refuses as <kind> <invalid>.
 //
-// Writes: a write must resolve inside the state root and outside the normal root; it must not be the destination of a normal-instance socket of DefaultBinds, compared
+// Writes: a write must resolve inside the state root and outside the normal roots; it must not
+// be the destination of a normal-instance socket in DefaultBinds, compared
 // by name and file identity and refused where only case or normalisation of missing elements
 // differs; and an existing non-directory at its resolved path must report exactly one link.
 //
@@ -277,12 +280,13 @@ func evaluate(r Resources, missing bool) (listing, refusal string) {
 		}
 	}
 	excluded := func(path string) bool {
-		return slices.ContainsFunc(normalSockets, func(socket string) bool { return mayBeSame(path, socket) })
+		return slices.ContainsFunc(normal, func(dir string) bool { return contains(dir, path) != outside }) ||
+			slices.ContainsFunc(normalSockets, func(socket string) bool { return mayBeSame(path, socket) })
 	}
 
 	var writes []string
 	for _, w := range r.Writes {
-		if resolved, err := checkPath(w, root, normal, excluded); err == nil {
+		if resolved, err := checkPath(w, root, excluded); err == nil {
 			writes = append(writes, resolved)
 		} else {
 			refuse(kindWrite, w, nameFor(err, pathName(w)))
@@ -314,7 +318,7 @@ func evaluate(r Resources, missing bool) (listing, refusal string) {
 	}
 	for _, d := range r.Dials {
 		if path, ok := strings.CutPrefix(d, "unix:"); ok {
-			resolved, err := checkPath(path, root, normal, excluded)
+			resolved, err := checkPath(path, root, excluded)
 			switch {
 			case err != nil:
 				refuse(kindDial, d, nameFor(err, unixName(d)))
@@ -365,33 +369,38 @@ func selectRefusal(violations []violation) string {
 	return "model-gateway: shadow preflight refused: " + kindNames[v.kind] + " " + v.name + "."
 }
 
-// checkRoots resolves both roots and refuses a state root that overlaps the normal root.
-func checkRoots(r Resources) (root, normal string, refusal *violation) {
+// checkRoots resolves every root and refuses a state root that overlaps any normal root.
+func checkRoots(r Resources) (root string, normal []string, refusal *violation) {
 	refused := &violation{kindState, r.StateRoot, pathName(r.StateRoot)}
 	if !safeAbsolute(r.StateRoot) {
-		return "", "", refused
+		return "", nil, refused
 	}
 	root, err := resolveDirectory(r.StateRoot)
 	if err != nil {
 		refused.name = nameFor(err, refused.name)
-		return "", "", refused
+		return "", nil, refused
 	}
-	if !safeAbsolute(r.DefaultRoot) {
-		return "", "", &violation{kindState, r.StateRoot, invalidName}
-	}
-	if normal, err = resolveDirectory(r.DefaultRoot); err != nil {
-		return "", "", &violation{kindState, r.StateRoot, invalidName}
-	}
-	if overlap(root, normal) {
-		return "", "", refused
+	normal = make([]string, 0, 1+len(r.DefaultRoots))
+	for _, path := range append([]string{r.DefaultRoot}, r.DefaultRoots...) {
+		if !safeAbsolute(path) {
+			return "", nil, &violation{kindState, r.StateRoot, invalidName}
+		}
+		dir, err := resolveDirectory(path)
+		if err != nil {
+			return "", nil, &violation{kindState, r.StateRoot, invalidName}
+		}
+		if overlap(root, dir) {
+			return "", nil, refused
+		}
+		normal = append(normal, dir)
 	}
 	return root, normal, nil
 }
 
 // checkPath resolves a declared write or socket path and returns the resolved path when it is safe,
-// stays inside root and outside normal, avoids every excluded destination, and names no file that
-// another link shares. A link target or result that may carry a secret fails with errUnsafe.
-func checkPath(path, root, normal string, excluded func(string) bool) (string, error) {
+// stays inside root, avoids every excluded destination, and names no file that another link shares.
+// A link target or result that may carry a secret fails with errUnsafe.
+func checkPath(path, root string, excluded func(string) bool) (string, error) {
 	if !safeAbsolute(path) {
 		return "", errUnresolvable
 	}
@@ -402,7 +411,7 @@ func checkPath(path, root, normal string, excluded func(string) bool) (string, e
 	if !safeAbsolute(resolved) {
 		return "", errUnsafe
 	}
-	if contains(root, resolved) != inside || contains(normal, resolved) != outside || excluded(resolved) {
+	if contains(root, resolved) != inside || excluded(resolved) {
 		return "", errUnresolvable
 	}
 	info, err := os.Lstat(resolved)
@@ -636,5 +645,6 @@ func clone(r Resources) Resources {
 	r.Dials = slices.Clone(r.Dials)
 	r.Upstreams = slices.Clone(r.Upstreams)
 	r.DefaultBinds = slices.Clone(r.DefaultBinds)
+	r.DefaultRoots = slices.Clone(r.DefaultRoots)
 	return r
 }

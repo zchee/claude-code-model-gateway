@@ -69,8 +69,12 @@ venue_file_kind() {
 }
 
 venue_state_clear() {
+    # The shell cannot import Go. Keep these names in sync with paths.LegacyGatewayDirName
+    # and paths.GoGatewayDirName in internal/paths and the internal/venue guard.
     local kind
     kind=$(venue_file_kind "$1/.claude/model-gateway") || venue_refuse 'cannot inspect gateway state'
+    [[ $kind == absent ]] || venue_refuse 'gateway state present'
+    kind=$(venue_file_kind "$1/.claude/claude-model-gateway") || venue_refuse 'cannot inspect gateway state'
     [[ $kind == absent ]] || venue_refuse 'gateway state present'
 }
 

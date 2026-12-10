@@ -39,12 +39,44 @@ var (
 	errUnresolvable = errors.New("the path cannot be resolved")
 )
 
-// resolve replaces every symbolic link of the absolute path by its target, one element at a time,
-// and keeps the elements that do not exist. A .. element leaves the directory reached so far, which
-// after a link is the link's target. Every raw link target is checked by safeLinkTarget before it is
-// split or joined, and an unsafe one fails with errUnsafe. It fails with errUnresolvable on a cycle,
-// on an element below a non-directory and on any file system error other than a missing element.
+// MayNameSamePath reports whether any absolute candidate may designate an already resolved path
+// by spelling or file identity, including when the leaf is absent. An uncertain comparison
+// counts as true. If a candidate cannot be resolved, it returns true with an error unless
+// another candidate matches. The caller is responsible for establishing trust in the resolved path.
+func MayNameSamePath(path string, candidates ...string) (bool, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return true, errUnresolvable
+	}
+	if slices.Contains(candidates, path) {
+		return true, nil
+	}
+	var unresolved error
+	for _, candidate := range candidates {
+		resolved, err := resolvePath(candidate, nil)
+		if err != nil {
+			unresolved = err
+			continue
+		}
+		if mayBeSame(path, resolved) {
+			return true, nil
+		}
+	}
+	return unresolved != nil, unresolved
+}
+
+// resolve applies the shadow inventory's safe display policy to each link it follows.
 func resolve(path string) (string, error) {
+	return resolvePath(path, safeLinkTarget)
+}
+
+// resolvePath replaces every symbolic link of an absolute path by its target, one element at a time,
+// and keeps the elements that do not exist. A .. element leaves the directory reached so far, which
+// after a link is the link's target. If supplied, acceptLink checks each raw target before it is split
+// or joined. A cycle, a component below a non-directory, or an error other than absence fails resolution.
+func resolvePath(path string, acceptLink func(string) bool) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", errUnresolvable
+	}
 	volume := filepath.VolumeName(path)
 	current := volume + string(filepath.Separator)
 	pending := splitPath(path[len(volume):])
@@ -74,7 +106,7 @@ func resolve(path string) (string, error) {
 			if err != nil {
 				return "", errUnresolvable
 			}
-			if !safeLinkTarget(target) {
+			if acceptLink != nil && !acceptLink(target) {
 				return "", errUnsafe
 			}
 			if filepath.IsAbs(target) {

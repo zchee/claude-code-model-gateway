@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -28,11 +29,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/zchee/claude-model-gateway/internal/cli/serveshim"
 	"github.com/zchee/claude-model-gateway/internal/cli/serveworker"
 	clishadow "github.com/zchee/claude-model-gateway/internal/cli/shadow"
-	"github.com/zchee/claude-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/shadow"
@@ -85,48 +86,51 @@ func runShadowGate(args []string, _ io.Reader, stdout, stderr io.Writer, p Proce
 }
 
 func runShadowSubcommand(sub string, stdout, stderr io.Writer, p Process) int {
-	resolver := paths.New(p.Lookup, p.Home, p.Cwd)
-	stateRoot, stateErr := resolver.StateDir()
-	if sub == "report" {
-		if stateErr != nil {
-			_, _ = fmt.Fprintf(stderr, "model-gateway: could not resolve the gateway state directory: %v\n", stateErr)
-			return 1
+	processPaths := paths.New(p.Lookup, p.Home, p.Cwd)
+	resolver := paths.New(nil, sync.OnceValues(processPaths.HomeDir), p.Cwd)
+	stateRoot, explicit, err := admitStateDir(p, resolver, nil)
+	if err != nil {
+		switch {
+		case errors.Is(err, errLegacyState), errors.Is(err, errUnconfirmedState):
+			_, _ = fmt.Fprintf(stderr, "model-gateway: %v.\n", err)
+		case explicit:
+			_, _ = fmt.Fprintf(stderr, "model-gateway: %v\n", err)
+		case sub == "report":
+			_, _ = fmt.Fprintf(stderr, "model-gateway: could not resolve the gateway state directory: %v\n", err)
+		default:
+			_, _ = io.WriteString(stderr, "model-gateway: shadow preflight refused: state <invalid>.\n")
 		}
-		return clishadow.Run([]string{"report"}, shadow.Resources{StateRoot: stateRoot}, stdout, stderr)
+		return 1
+	}
+	if sub == "report" {
+		return clishadow.Run([]string{sub}, shadow.Resources{StateRoot: stateRoot}, stdout, stderr, p.OpenShadowEvidence)
 	}
 
-	var defaultRoot string
-	if root, err := resolver.GatewayHome(); err == nil {
-		defaultRoot = root
-	}
-	if stateErr != nil {
-		stateRoot = ""
-	}
-	var defaultBinds []string
-	if defaultRoot != "" && filepath.IsAbs(defaultRoot) {
-		defaultBinds = []string{"unix:" + filepath.Join(defaultRoot, "gateway.sock")}
-	}
+	legacyHome, _ := resolver.LegacyGatewayHome()
+	goHome, _ := resolver.GoGatewayHome()
 	base := shadow.Resources{
 		StateRoot:    stateRoot,
-		DefaultRoot:  defaultRoot,
+		DefaultRoot:  legacyHome,
+		DefaultRoots: []string{goHome},
 		ProxyDial:    shadowProxyDial(p.Lookup),
-		DefaultBinds: defaultBinds,
+		DefaultBinds: []string{
+			"unix:" + filepath.Join(legacyHome, "gateway.sock"),
+			"unix:" + filepath.Join(goHome, "gateway.sock"),
+		},
 	}
-	var environ []string
-	if p.Environ != nil {
-		environ = p.Environ()
+	// Supply the admitted state to both contributors without enumerating the process environment.
+	// Other callers still describe the paths their own options would actually use.
+	const stateKey = "MODEL_GATEWAY_STATE_DIR"
+	shimOpts := serveshim.Options{Environment: []string{stateKey + "=" + stateRoot}}
+	if value, set := p.Lookup("CODEX_GATEWAY_PORT"); set {
+		shimOpts.Environment = append(shimOpts.Environment, "CODEX_GATEWAY_PORT="+value)
 	}
-	shimOpts := serveshim.Options{
-		Environment: environ,
-		Home:        p.Home,
-		Version:     version.String(),
-	}
-	workerOpts := serveworker.Options{
-		Lookup:  p.Lookup,
-		Home:    p.Home,
-		Cwd:     p.Cwd,
-		Version: version.String(),
-	}
+	workerOpts := serveworker.Options{Lookup: func(key string) (string, bool) {
+		if key == stateKey {
+			return stateRoot, true
+		}
+		return p.Lookup(key)
+	}}
 	assembled, err := shadow.Assemble(
 		base,
 		func(r *shadow.Resources) error { return serveshim.ShadowResources(shimOpts, r) },

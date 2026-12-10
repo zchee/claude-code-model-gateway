@@ -76,6 +76,9 @@ type Process struct {
 	// ObserveMigration receives checkpoints from the historical migration engine when set by code.
 	// The public migrate command does not use it.
 	ObserveMigration engmigrate.EffectObserver
+	// OpenShadowEvidence replaces the report's evidence opener when non-nil.
+	// The report owns and closes any file the opener returns.
+	OpenShadowEvidence func(stateDir string) (*os.File, int64, error)
 }
 
 // Run dispatches argv, including the executable name, and returns an exit status.

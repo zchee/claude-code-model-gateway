@@ -18,6 +18,7 @@ package shadow
 import (
 	"fmt"
 	"io"
+	"os"
 
 	policy "github.com/zchee/claude-model-gateway/internal/shadow"
 )
@@ -25,7 +26,8 @@ import (
 const usageLine = "usage: model-gateway shadow (preflight | report)\n"
 
 // Run handles exactly one shadow subcommand after the root has enforced shadow mode.
-func Run(args []string, resources policy.Resources, stdout, stderr io.Writer) int {
+// A report can use one injected opener instead of the production opener.
+func Run(args []string, resources policy.Resources, stdout, stderr io.Writer, opener ...func(string) (*os.File, int64, error)) int {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -40,7 +42,7 @@ func Run(args []string, resources policy.Resources, stdout, stderr io.Writer) in
 	case "preflight":
 		return policy.Preflight(resources, stdout, stderr)
 	case "report":
-		return policy.ReportFile(resources.StateRoot, stdout, stderr)
+		return policy.ReportFile(resources.StateRoot, stdout, stderr, opener...)
 	default:
 		_, _ = fmt.Fprint(stderr, usageLine)
 		return 2

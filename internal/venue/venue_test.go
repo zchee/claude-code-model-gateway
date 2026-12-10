@@ -17,6 +17,7 @@ package venue
 import (
 	"io/fs"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/fstest"
 
@@ -28,7 +29,13 @@ func TestCheck(t *testing.T) {
 	if !filepath.IsAbs(home) {
 		home = `C:\account`
 	}
-	calls := []string{"home", filepath.Join(home, ".model-gateway-test-venue"), filepath.Join(home, ".claude", "model-gateway"), "18764", "18765"}
+	calls := []string{
+		"home",
+		filepath.Join(home, ".model-gateway-test-venue"),
+		filepath.Join(home, ".claude", "model-gateway"),
+		filepath.Join(home, ".claude", "claude-model-gateway"),
+		"18764", "18765",
+	}
 	tests := map[string]struct {
 		homeErr, attestErr, stateErr, portErr error
 		badHome                               string
@@ -38,7 +45,7 @@ func TestCheck(t *testing.T) {
 		reason                                string
 		steps                                 int
 	}{
-		"success: attested and idle":             {steps: 5},
+		"success: attested and idle":             {steps: 6},
 		"error: home lookup":                     {homeErr: fs.ErrPermission, reason: "cannot establish account home", steps: 1},
 		"error: relative home":                   {badHome: "relative", reason: "account home is not a clean absolute path", steps: 1},
 		"error: dot component":                   {badHome: home + "/./user", reason: "account home is not a clean absolute path", steps: 1},
@@ -51,9 +58,9 @@ func TestCheck(t *testing.T) {
 		"error: directory attestation":           {mode: fs.ModeDir, reason: "attestation is not a regular file", steps: 2},
 		"error: gateway state":                   {statePresent: true, reason: "gateway state present", steps: 3},
 		"error: inaccessible state":              {stateErr: fs.ErrPermission, reason: "cannot inspect gateway state", steps: 3},
-		"error: first port busy":                 {busy: "18764", reason: "TCP port 18764 has a listener", steps: 4},
-		"error: second port busy":                {busy: "18765", reason: "TCP port 18765 has a listener", steps: 5},
-		"error: port table unavailable":          {portErr: fs.ErrPermission, reason: "cannot inspect TCP port 18764", steps: 4},
+		"error: first port busy":                 {busy: "18764", reason: "TCP port 18764 has a listener", steps: 5},
+		"error: second port busy":                {busy: "18765", reason: "TCP port 18765 has a listener", steps: 6},
+		"error: port table unavailable":          {portErr: fs.ErrPermission, reason: "cannot inspect TCP port 18764", steps: 5},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -87,6 +94,71 @@ func TestCheck(t *testing.T) {
 			}
 			if diff := gocmp.Diff(calls[:tc.steps], gotCalls); diff != "" {
 				t.Errorf("probe order (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestVenueRejectsEitherGatewayHome(t *testing.T) {
+	home := "/account"
+	if !filepath.IsAbs(home) {
+		home = `C:\account`
+	}
+	marker := filepath.Join(home, ".model-gateway-test-venue")
+	legacy := filepath.Join(home, ".claude", "model-gateway")
+	goHome := filepath.Join(home, ".claude", "claude-model-gateway")
+	tests := map[string]struct {
+		path string
+		mode fs.FileMode
+		err  error
+		want string
+	}{
+		"success: both absent":        {},
+		"error: legacy directory":     {legacy, fs.ModeDir, nil, "gateway state present"},
+		"error: Go directory":         {goHome, fs.ModeDir, nil, "gateway state present"},
+		"error: legacy regular file":  {legacy, 0, nil, "gateway state present"},
+		"error: Go regular file":      {goHome, 0, nil, "gateway state present"},
+		"error: legacy dangling link": {legacy, fs.ModeSymlink, nil, "gateway state present"},
+		"error: Go dangling link":     {goHome, fs.ModeSymlink, nil, "gateway state present"},
+		"error: legacy lstat denied":  {legacy, 0, syscall.EACCES, "cannot inspect gateway state"},
+		"error: Go lstat denied":      {goHome, 0, syscall.EACCES, "cannot inspect gateway state"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			entries := fstest.MapFS{"marker": {}, "gateway": {Mode: tc.mode, Data: []byte("missing-target")}}
+			var paths, ports []string
+			lstat := func(path string) (fs.FileInfo, error) {
+				paths = append(paths, path)
+				switch path {
+				case marker:
+					return fs.Lstat(entries, "marker")
+				case tc.path:
+					if tc.err != nil {
+						return nil, &fs.PathError{Op: "lstat", Path: path, Err: tc.err}
+					}
+					return fs.Lstat(entries, "gateway")
+				default:
+					return nil, fs.ErrNotExist
+				}
+			}
+			listen := func(port string) (bool, error) {
+				// A port probe before both directory observations must fail even if the guard refuses later.
+				if tc.want != "" {
+					t.Fatalf("probed port %s before refusing unsafe state", port)
+				}
+				if diff := gocmp.Diff([]string{marker, legacy, goHome}, paths); diff != "" {
+					t.Fatalf("lstat before port %s (-want +got):\n%s", port, diff)
+				}
+				ports = append(ports, port)
+				return false, nil
+			}
+			if diff := gocmp.Diff(tc.want, check(func() (string, error) { return home, nil }, lstat, listen)); diff != "" {
+				t.Errorf("reason (-want +got):\n%s", diff)
+			}
+			if tc.want == "" {
+				if diff := gocmp.Diff([]string{"18764", "18765"}, ports); diff != "" {
+					t.Errorf("ports (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}

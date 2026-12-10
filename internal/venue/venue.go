@@ -25,8 +25,8 @@ import (
 	"syscall"
 )
 
-// Require exits with status 97 unless the effective account is attested, its
-// gateway state is absent, and neither gateway port has a TCP listener. The
+// Require exits with status 97 unless the effective account is attested,
+// neither gateway home exists, and neither gateway port has a TCP listener. The
 // refusal diagnostic is best effort when stderr is unusable. Unlike os.Exit,
 // the immediate exit does not run coverage hooks that write files or warnings.
 func Require() {
@@ -54,12 +54,17 @@ func check(homeDir func() (string, error), lstat func(string) (fs.FileInfo, erro
 	case !info.Mode().IsRegular():
 		return "attestation is not a regular file"
 	}
-	_, err = lstat(filepath.Join(home, ".claude", "model-gateway"))
-	switch {
-	case err == nil:
-		return "gateway state present"
-	case !errors.Is(err, fs.ErrNotExist):
-		return "cannot inspect gateway state"
+	// Keep these names in sync with paths.LegacyGatewayDirName and paths.GoGatewayDirName
+	// in internal/paths and with hack/venue-check. The paths test entry point imports
+	// this guard, so the guard must remain a leaf rather than importing paths.
+	for _, name := range [...]string{"model-gateway", "claude-model-gateway"} {
+		_, err := lstat(filepath.Join(home, ".claude", name))
+		switch {
+		case err == nil:
+			return "gateway state present"
+		case !errors.Is(err, fs.ErrNotExist):
+			return "cannot inspect gateway state"
+		}
 	}
 	for _, port := range []int{18764, 18765} {
 		p := strconv.Itoa(port)
