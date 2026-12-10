@@ -22,6 +22,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
+	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
@@ -109,6 +111,10 @@ type slTSandbox struct {
 	maliciousLog string
 	cwd          string
 	state        string
+
+	launcherPreload string
+	launcherGateR   *os.File // Owned by slTRunSignal and passed to the launcher as fd 3.
+	launcherGateW   *os.File // Owned by the row; writing R to it releases the launcher.
 }
 
 type slTRecord struct {
@@ -275,11 +281,113 @@ func slTRunRecord(t *testing.T, sb slTSandbox, script string, args []string, std
 	return out
 }
 
-// slTRunSignal starts script under node, waits deterministically via stdout pipe for the child fixture to report ready,
-// either forwards sig to node (forward=true) or closes stdin to trigger self-signaling in the child (forward=false),
-// and returns the actual parent wait status/signal and child receipt log.
+// slTRegistrationObserver observes the real launcher's registration without replacing the signal callback.
+const slTRegistrationObserver = `'use strict';
+const fs = require('node:fs');
+const signal = %q;
+const fd = %d;
+const marker = Buffer.from('registered:' + signal + '\n');
+const on = process.on;
+process.on = function (event, listener) {
+  const result = Reflect.apply(on, this, arguments);
+  if (this === process && event === signal && process.listeners(event).includes(listener)) {
+    process.on = on;
+    if (fs.writeSync(fd, marker, 0, marker.length) !== marker.length) {
+      throw new Error('short write of launcher registration marker');
+    }
+    fs.closeSync(fd);
+  }
+  return result;
+};
+`
+
+func slTReadChildReady(stdout *bufio.Reader) error {
+	const want = "ready\n"
+	line, err := stdout.ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("read child readiness %q (want %q): %w", line, want, err)
+	}
+	if line != want {
+		return fmt.Errorf("child readiness = %q, want %q", line, want)
+	}
+	return nil
+}
+
+// slTForwardReady requires the child's readiness and the launcher's registration for the requested signal.
+func slTForwardReady(stdout *bufio.Reader, marker io.Reader, gate io.Writer, sigName string) error {
+	if err := slTReadChildReady(stdout); err != nil {
+		return err
+	}
+	if gate != nil {
+		n, err := io.WriteString(gate, "R")
+		if err != nil {
+			return fmt.Errorf("release launcher spawn gate: %w", err)
+		}
+		if n != 1 {
+			return fmt.Errorf("release launcher spawn gate wrote %d bytes: %w", n, io.ErrShortWrite)
+		}
+	}
+	want := "registered:" + sigName + "\n"
+	line, err := bufio.NewReader(marker).ReadSlice('\n')
+	if err != nil {
+		return fmt.Errorf("read launcher registration %q (want %q): %w", line, want, err)
+	}
+	if string(line) != want {
+		return fmt.Errorf("launcher registration = %q, want %q", line, want)
+	}
+	return nil
+}
+
+// slTSignalPair checks that the registration marker names the signal the test will send.
+func slTSignalPair(sig syscall.Signal, sigName string) error {
+	name := unix.SignalName(sig)
+	if name == "" {
+		return fmt.Errorf("signal %d has no known name", int(sig))
+	}
+	if name != sigName {
+		return fmt.Errorf("signal %d is %q, not %q", int(sig), name, sigName)
+	}
+	return nil
+}
+
+// slTRunSignal sends sig to a ready launcher in forward mode or closes stdin to trigger child self-signaling
+// in mirror mode, then returns the actual launcher wait status, signal, and child receipt log.
 func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal, sigName string, forward bool) slTOutcome {
 	t.Helper()
+	if sb.launcherGateR != nil {
+		defer func() { _ = sb.launcherGateR.Close() }()
+	}
+	if forward {
+		if err := slTSignalPair(sig, sigName); err != nil {
+			t.Fatalf("forward signal pair: %v", err)
+		}
+	}
+	args := []string{sb.node}
+	var extraFiles []*os.File
+	if sb.launcherGateR != nil {
+		extraFiles = append(extraFiles, sb.launcherGateR)
+	}
+	mode := "mirror"
+	var markerR *os.File
+	if forward {
+		mode = "forward"
+		observer := filepath.Join(sb.root, "registration-observer.cjs")
+		sinsTWrite(t, observer, fmt.Appendf(nil, slTRegistrationObserver, sigName, 3+len(extraFiles)), 0o600)
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("create launcher registration pipe: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		defer func() { _ = w.Close() }()
+		markerR = r
+		extraFiles = append(extraFiles, w)
+		args = append(args, "--require", observer)
+	}
+	if sb.launcherPreload != "" {
+		args = append(args, "--require", sb.launcherPreload)
+	}
+	args = append(args, script)
+
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -291,24 +399,24 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 		t.Fatal(err)
 	}
 
-	mode := "mirror"
-	if forward {
-		mode = "forward"
-	}
 	var stderr bytes.Buffer
 	cmd := &exec.Cmd{
-		Path: sb.node, Args: []string{sb.node, script}, Dir: sb.cwd,
-		Stdin: stdinR, Stdout: stdoutW, Stderr: &stderr,
+		Path: sb.node, Args: args, Dir: sb.cwd,
+		Stdin: stdinR, Stdout: stdoutW, Stderr: &stderr, ExtraFiles: extraFiles,
 	}
 	env := slTChildEnv(sb, map[string]string{"SL_MODE": mode, "SL_SIGNAL": sigName})
 	started := make(chan *os.Process, 1)
 	waitCh := make(chan error, 1)
 	finished := make(chan struct{})
+	deadline := time.Now().Add(slTWaitBound)
 	go func() {
 		defer close(finished)
 		waitCh <- env.RunFixtureWithinStarted(cmd, slTWaitBound, func() {
 			_ = stdinR.Close()
 			_ = stdoutW.Close()
+			for _, file := range extraFiles {
+				_ = file.Close()
+			}
 			started <- cmd.Process
 		})
 	}()
@@ -327,32 +435,62 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 		t.Fatalf("managed Node launcher %s did not start: %v", script, err)
 	}
 
-	type readyMsg struct {
-		line string
-		err  error
+	var gate io.Writer
+	if sb.launcherGateW != nil {
+		gate = sb.launcherGateW
 	}
-	readyCh := make(chan readyMsg, 1)
+	readyCh := make(chan error, 1)
 	restStdout := make(chan string, 1)
+	readFinished := make(chan struct{})
 	go func() {
+		defer close(readFinished)
 		reader := bufio.NewReader(stdoutR)
-		line, readErr := reader.ReadString('\n')
-		readyCh <- readyMsg{line: line, err: readErr}
-		tail, _ := io.ReadAll(reader)
-		restStdout <- string(tail)
+		var err error
+		if forward {
+			err = slTForwardReady(reader, markerR, gate, sigName)
+		} else {
+			err = slTReadChildReady(reader)
+		}
+		readyCh <- err
+		if err == nil {
+			tail, _ := io.ReadAll(reader)
+			restStdout <- string(tail)
+		}
+	}()
+	defer func() {
+		_ = stdoutR.Close()
+		if markerR != nil {
+			_ = markerR.Close()
+		}
+		<-readFinished
 	}()
 
-	// The child reports ready only after it can handle the signal. The managed runner bounds
-	// a broken fixture; only the protocol, not elapsed time, permits sending the signal.
 	select {
-	case msg := <-readyCh:
-		if msg.err != nil || msg.line != "ready\n" {
-			t.Fatalf("child readiness = (%q, %v), want %q", msg.line, msg.err, "ready\n")
+	case readyErr := <-readyCh:
+		if readyErr != nil {
+			// Prefer the launcher's diagnostic if it already exited, without waiting on a live process.
+			select {
+			case waitErr := <-waitCh:
+				t.Fatalf("managed Node launcher exited before readiness: %v; stderr: %q; readiness error: %v",
+					waitErr, stderr.String(), readyErr)
+			default:
+				t.Fatal(readyErr)
+			}
 		}
 	case err := <-waitCh:
-		t.Fatalf("managed Node launcher exited before the child became ready: %v; stderr: %q", err, stderr.String())
+		t.Fatalf("managed Node launcher exited before readiness: %v; stderr: %q", err, stderr.String())
 	}
 
 	if forward {
+		// A complete readiness exchange is necessary even if the runner is still live.
+		select {
+		case err := <-waitCh:
+			t.Fatalf("managed Node launcher exited before forwarding %s: %v; stderr: %q", sigName, err, stderr.String())
+		default:
+		}
+		if time.Until(deadline) <= 0 {
+			t.Fatalf("managed Node launcher %s reached the deadline before forwarding %s", script, sigName)
+		}
 		if err := proc.Signal(sig); err != nil {
 			t.Fatalf("signal node %s with %s: %v", script, sigName, err)
 		}
@@ -365,8 +503,7 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 		t.Fatalf("managed Node launcher %s did not complete: %v; stderr: %q", script, waitErr, stderr.String())
 	}
 
-	var exitErr *exec.ExitError
-	if waitErr != nil && !errors.As(waitErr, &exitErr) {
+	if _, ok := errors.AsType[*exec.ExitError](waitErr); waitErr != nil && !ok {
 		t.Fatalf("wait for node launcher %s: %v", script, waitErr)
 	}
 	ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
@@ -383,21 +520,22 @@ func slTRunSignal(t *testing.T, sb slTSandbox, script string, sig syscall.Signal
 	if ws.Signaled() {
 		sigOut = ws.Signal()
 	}
+	status := cmd.ProcessState.ExitCode()
 	logBytes, err := os.ReadFile(sb.log)
 	if err != nil {
-		t.Fatalf("read child receipt %s: %v", sb.log, err)
+		t.Fatalf("read child receipt %s: %v; launcher exit code: %d; launcher signal: %v; wait error: %v; stderr: %q",
+			sb.log, err, status, sigOut, waitErr, stderr.String())
 	}
 	var stdoutTail string
 	stdoutTimer := time.NewTimer(slTWaitBound)
+	defer stdoutTimer.Stop()
 	select {
 	case stdoutTail = <-restStdout:
-		stdoutTimer.Stop()
 	case <-stdoutTimer.C:
-		_ = stdoutR.Close()
 		t.Fatalf("timed out draining child stdout after %v (a descendant may still hold stdout)", slTWaitBound)
 	}
 	return slTOutcome{
-		Status: cmd.ProcessState.ExitCode(),
+		Status: status,
 		Signal: sigOut,
 		Stdout: stdoutTail,
 		Stderr: stderr.String(),
