@@ -123,11 +123,15 @@ launcher in place, but does not update the breadcrumb. The breadcrumb names `cat
 Go state directory; a consumer that hard-codes the old path will not follow it. On success the hook exits 0
 with no output. It never starts or recovers the gateway, wires a project, discovers models or changes an endpoint.
 
-Publication refusals go to stderr and exit 1:
+SessionStart admission and publication errors go to stderr and exit 1. Common diagnostics:
 
 - `model-gateway: legacy installation detected; keep using the Node plugin.`: Node evidence or a readable
   unfinished or rolled-back journal blocks publication. This message alone does not prove Node is installed.
   Keep using Node if it is installed; leave the files unchanged and inspect any unresolved history.
+- `model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.`
+  The hook detected a change while publishing or checking an explicit state-directory override. This can happen
+  when another command creates a gateway directory during first use. The hook does not retry on its own.
+  If initialization was the only change, retry once it finishes; otherwise inspect the directory layout first.
 - `model-gateway: cannot publish <path>.` (or `model-gateway: cannot publish.` if no path is available):
   publication could not proceed. Possible causes include a busy home lock, malformed or unreadable migration
   history, unknown launcher contents or unsafe permissions, or a failed write.

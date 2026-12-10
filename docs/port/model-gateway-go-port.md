@@ -1110,6 +1110,11 @@ report a clean end.
   `model-gateway hook session-start` if `HOME` is a clean absolute path and a regular executable is at the expected path.
   Otherwise it exits 0 and its JSON `additionalContext` says
   `Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built.`
+  If the configuration anchor changed during publication or admission of an explicit state-directory override,
+  and the error is not a legacy refusal, the Go hook exits 1 and writes only this line to stderr, with no stdout:
+  `model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.`
+  If concurrent initialization was the only change, retry once it finishes; otherwise inspect the directory layout first.
+  The hook does not retry automatically.
 - **Install commands.** Build a versioned binary from a local checkout and run `setup` as described in the
   [README](../../README.md#installation-and-quick-start). No tagged install, release archive, or `self update` is available.
 

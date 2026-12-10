@@ -28,7 +28,14 @@ The public `migrate` command refuses all modes. The retained [historical in-plac
 
 ### First-use directory creation
 
-If another command creates either gateway directory after it was observed missing, `start`, `recover`, `stop`, the readiness gate, a mutating `env`, or the plugin SessionStart publisher can refuse with a `configuration anchor changed` cause. The publisher normally reports that cause as `model-gateway: cannot publish <path>.` Retry after the first command finishes if the layout has otherwise remained unchanged. `setup` and `ensure` retry the observation during bootstrap for a bounded time; they do not retry a changed directory after bootstrap.
+If another command creates either gateway directory after it was observed missing, `start`, `recover`, `stop`,
+the readiness gate, a mutating `env`, or the plugin's SessionStart hook can refuse with a changed-anchor cause.
+On that cause during publication or admission of an explicit state-directory override, the hook writes one line
+to stderr and exits 1, unless the error also indicates a legacy refusal:
+`model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.`
+If initialization was the only change, retry once it finishes; otherwise inspect the directory layout first.
+The hook does not retry automatically. `setup` and `ensure` retry the observation during bootstrap for a bounded
+time; they do not retry a changed directory after bootstrap.
 
 ### Shadow inspection without serving
 

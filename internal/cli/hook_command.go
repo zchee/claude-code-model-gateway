@@ -31,6 +31,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
@@ -62,10 +63,13 @@ func newHookCommand(p Process) *cobra.Command {
 			// filepath.Join cleans the directory part of the catalog path, so admission also checks that cleaned spelling.
 			state, explicit, err := proc.admitStateDir(proc.Cwd, filepath.Clean)
 			if err != nil {
-				if explicit {
-					_, _ = fmt.Fprintf(stderr, "model-gateway: %v\n", err)
-				} else {
+				switch {
+				case !explicit:
 					_, _ = io.WriteString(stderr, "model-gateway: cannot publish.\n")
+				case errors.Is(err, configanchor.ErrChanged) && !errors.Is(err, migrate.ErrLegacy):
+					_, _ = io.WriteString(stderr, hook.AnchorChangedDiagnostic)
+				default:
+					_, _ = fmt.Fprintf(stderr, "model-gateway: %v\n", err)
 				}
 				return statusError(1)
 			}

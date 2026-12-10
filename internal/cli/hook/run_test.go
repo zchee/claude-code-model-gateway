@@ -19,17 +19,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 )
 
 type hookTestCtxKey struct{}
 
 func TestHookRun(t *testing.T) {
-	const wantCtxValue = "session-start-context"
+	const (
+		wantCtxValue     = "session-start-context"
+		anchorPath       = "/home/u/.claude/claude-model-gateway"
+		publishHome      = "/home/u/.claude/model-gateway"
+		anchorChangedMsg = "model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.\n"
+	)
+	wrappedChanged := &fs.PathError{Op: "verify", Path: anchorPath, Err: configanchor.ErrChanged}
 
 	tests := map[string]struct {
 		args        []string
@@ -74,6 +82,52 @@ func TestHookRun(t *testing.T) {
 			wantStatus:  1,
 			wantStderr:  "model-gateway: cannot publish /home/u/.claude/model-gateway/update.js.\n",
 			wantCalls:   1,
+		},
+		"error: session-start gives retry guidance for bare ErrChanged": {
+			args:       []string{"session-start"},
+			publishErr: configanchor.ErrChanged,
+			wantStatus: 1,
+			wantStderr: anchorChangedMsg,
+			wantCalls:  1,
+		},
+		"error: session-start gives retry guidance for ErrChanged without leaking paths": {
+			args:        []string{"session-start"},
+			publishPath: publishHome,
+			publishErr:  wrappedChanged,
+			wantStatus:  1,
+			wantStderr:  anchorChangedMsg,
+			wantCalls:   1,
+		},
+		"error: session-start gives retry guidance for ErrChanged joined with an observation failure": {
+			args:        []string{"session-start"},
+			publishPath: publishHome,
+			publishErr:  &fs.PathError{Op: "verify", Path: anchorPath, Err: errors.Join(configanchor.ErrChanged, errors.New("observation failed"))},
+			wantStatus:  1,
+			wantStderr:  anchorChangedMsg,
+			wantCalls:   1,
+		},
+		"error: session-start keeps the legacy refusal when the anchor also changed": {
+			args:        []string{"session-start"},
+			publishPath: publishHome,
+			publishErr:  errors.Join(wrappedChanged, migrate.ErrLegacy),
+			wantStatus:  1,
+			wantStderr:  "model-gateway: legacy installation detected; keep using the Node plugin.\n",
+			wantCalls:   1,
+		},
+		"error: session-start keeps the publication diagnostic for an unrelated error with the same text": {
+			args:        []string{"session-start"},
+			publishPath: publishHome,
+			publishErr:  &fs.PathError{Op: "verify", Path: anchorPath, Err: errors.New("configuration anchor changed")},
+			wantStatus:  1,
+			wantStderr:  "model-gateway: cannot publish " + publishHome + ".\n",
+			wantCalls:   1,
+		},
+		"error: session-start keeps the publication diagnostic for a bare unrelated error with the same text": {
+			args:       []string{"session-start"},
+			publishErr: errors.New("configuration anchor changed"),
+			wantStatus: 1,
+			wantStderr: "model-gateway: cannot publish.\n",
+			wantCalls:  1,
 		},
 		"error: nil args prints usage and exits two without publishing": {
 			args:       nil,
