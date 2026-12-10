@@ -284,7 +284,11 @@ func TestProviderFactParsers(t *testing.T) {
 			case tt.wantErr == "" && err != nil:
 				t.Errorf("the check refused a valid ledger: %v\nledger:\n%s", err, tt.text)
 			case tt.wantErr != "" && err == nil:
-				t.Errorf("the check accepted a ledger it must refuse (want an error containing %q)\nledger:\n%s", tt.wantErr, tt.text)
+				if tt.wantErrExact {
+					t.Errorf("the check accepted a fixture it must refuse (want exact error %q)\nfixture:\n%s", tt.wantErr, tt.text)
+				} else {
+					t.Errorf("the check accepted a fixture it must refuse (want an error containing %q)\nfixture:\n%s", tt.wantErr, tt.text)
+				}
 			case tt.wantErr != "" && tt.wantErrExact:
 				if diff := gocmp.Diff(tt.wantErr, err.Error()); diff != "" {
 					t.Errorf("unexpected skill literal problems (-want +got):\n%s", diff)
@@ -485,8 +489,9 @@ func hookaTSplitFenced(text string) (prose, blocks []string) {
 // hookaTCodeSpan is a Markdown code span on one line.
 var hookaTCodeSpan = regexp.MustCompile("`([^`]+)`")
 
-// hookaTProxyExecutables lists the bare proxy name and the Go gateway's default
-// proxy path quoted with either $HOME or a tilde.
+// hookaTProxyExecutables lists the bare proxy name and quoted path spellings.
+// The quoted-tilde form is a documentation spelling recognised literally; a shell
+// does not expand its tilde.
 var hookaTProxyExecutables = []string{"claude-code-proxy", `"$HOME/.claude/claude-model-gateway/bin/claude-code-proxy"`, `"~/.claude/claude-model-gateway/bin/claude-code-proxy"`}
 
 // hookaTSkillLiteralProblems reports the Google AI literals a skill does not hold in its code. A
