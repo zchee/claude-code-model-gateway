@@ -22,7 +22,7 @@ Or build from a local checkout:
 make build
 ```
 
-If the Node plugin is already serving, keep it enabled and running. Do not run Go setup or follow a diagnostic telling you to run `migrate`; see [Migrating from the Node Plugin](#migrating-from-the-node-plugin). For a fresh installation, run setup from your project directory:
+If you already use the Node plugin, keep using it. Do not run Go setup on that installation; [migration is unavailable](#migrating-from-the-node-plugin). For a fresh installation, run setup from your project directory:
 
 ```sh
 claude-model-gateway setup
@@ -45,7 +45,7 @@ The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketpla
 - `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when the stable binary is installed, or prints setup instructions when missing.
 - `plugin/skills/model-gateway/SKILL.md`: operator guidance for setup, sign-in, model routing, and troubleshooting.
 
-On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `update.js`; it also publishes `~/.claude/toolshed/registry/model-gateway.json` when it has a valid plugin manifest. On Linux and macOS these operations and offline migration support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
+On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `update.js`; it also publishes `~/.claude/toolshed/registry/model-gateway.json` when it has a valid plugin manifest. On Linux and macOS these operations support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
 
 ## CLI Commands
 
@@ -63,14 +63,14 @@ On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js
 | `context-window` | Show or persist per-backend context windows (`--claude`, `--codex`, `--grok`) and compaction thresholds (`--codex-compact-at`, `--grok-compact-at`). |
 | `env [--write-project \| --write-user \| --remove] [--reconcile]` | Inspect or update Claude Code environment wiring and hooks. |
 | `doctor` | Run full diagnostics across settings, hosts file, catalog age, pins, and processes. |
-| `migrate (--start \| --keep-stopped \| --rollback) [--sessions-closed]` | Perform offline journaled migration from the legacy Node plugin or restore pre-images on rollback. |
+| `migrate (--start \| --keep-stopped \| --rollback) [--sessions-closed]` | Unavailable. Valid invocations exit 1 without changing the installation. |
 | `shadow (preflight \| report)` | Inspect the proposed shadow resources or evaluate an existing evidence file; neither command starts a gateway. |
 | `readiness-gate` | Internal hook command reading JSON hook input on stdin and restoring readiness within bounded deadlines. |
 | `hook session-start` | Internal plugin hook publisher for compatibility launchers and breadcrumb metadata. |
 | `serve-shim` / `serve-worker` | Foreground supervisor and request worker entrypoints. |
 | `version` / `completions` | Print build version or shell completion scripts. |
 
-`remote-control` is intentionally omitted in the Go port; `doctor` and `migrate` check for legacy `/etc/hosts` blocks read-only and instruct the operator to remove them. All subcommands (`hook`, `migrate`, `readiness-gate`, and non-serve handlers) are wired directly into the root CLI; passing `--json` on non-catalog commands routes ordinary log lines to `stderr`.
+`remote-control` is intentionally omitted in the Go port. `doctor` reports legacy `/etc/hosts` blocks without rewriting them. Passing `--json` on commands that support it routes ordinary log lines to `stderr`.
 
 ## Supported Providers and Models
 
@@ -87,7 +87,7 @@ For a provider that needs a dev build of `claude-code-proxy`, `setup` can replac
 
 ## Migrating from the Node Plugin
 
-Switching a working Node installation with `migrate` is unfinished and not supported yet. Keep using the Node plugin: do not disable it, stop its gateway, or run `migrate` on a working installation. See the [open points of the migration command](docs/port/model-gateway-go-port.md#open-points-of-the-migration-command).
+Migration from the Node plugin is unavailable. Keep the Node plugin enabled and its gateway running. `migrate` refuses every mode, including `--rollback`, without reading or changing the installation. If `doctor` reports unfinished, conflicting, or unreadable migration history, leave the files unchanged and inspect the history. The [historical implementation notes](docs/port/model-gateway-go-port.md#open-points-of-the-migration-command) do not describe a supported switch.
 
 ## Shadow Mode
 

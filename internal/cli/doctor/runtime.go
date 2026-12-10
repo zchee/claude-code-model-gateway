@@ -432,16 +432,15 @@ func reportProxyProviders(
 	}
 }
 
-// withoutGoCommands replaces, in a provider description, the stable Go binary's restart and setup sentences with the
-// offline migration runbook: on this install's Node gateway the provider's own sign-in and server help stays, but no
-// line tells the operator to change the Go installation or to restart a gateway that is not the one serving.
+// withoutGoCommands replaces the Go gateway's restart and setup sentences with the migration availability notice.
+// The provider's own sign-in and server guidance remains applicable to the Node gateway.
 func withoutGoCommands(description, stableCmd string) string {
 	command := "`\"" + stableCmd + "\""
 	restart := "restart the gateway: " + command + " stop`, then " + command + " start`."
 	return strings.NewReplacer(
-		", then "+restart, ". "+runbook,
-		" Then "+restart, " "+runbook,
-		"Run "+command+" setup`.", runbook,
+		", then "+restart, ". "+migrationUnavailable,
+		" Then "+restart, " "+migrationUnavailable,
+		"Run "+command+" setup`.", migrationUnavailable,
 	).Replace(description)
 }
 
@@ -649,7 +648,7 @@ func reportCatalogAndDiscoveryCache(
 		logf("discovery cache: the picker rows match the live list, but the stored baseUrl differs from the expected gateway URL. A wired catalog --refresh rewrites this cache only if its computed picker rows differ.")
 	case state != "stale" || expectedBaseURL == legacyBaseURL:
 	case node:
-		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login%s", runbookRemedy)
+		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login%s", nodeRemedy)
 	default:
 		logf("discovery cache: Claude Code cannot refresh this cache under OAuth login; run catalog --refresh from a wired project, then restart the Claude Code session.")
 	}
@@ -794,7 +793,7 @@ func reportLiveShimModelPolicy(
 	}
 	missingCSV, extraCSV := cmp.Or(strings.Join(missing, ", "), "none"), cmp.Or(strings.Join(extra, ", "), "none")
 	if legacy.node {
-		errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s%s", strconv.Quote(missingCSV), strconv.Quote(extraCSV), runbookRemedy)
+		errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s%s", strconv.Quote(missingCSV), strconv.Quote(extraCSV), nodeRemedy)
 		return true
 	}
 	errf("model-gateway: FAIL: live shim model ids differ from policy; missing: %s; extra: %s. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.", missingCSV, extraCSV)

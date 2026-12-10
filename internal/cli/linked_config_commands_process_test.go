@@ -345,6 +345,14 @@ func (f configLinkHome) run(ctx context.Context, args ...string) (int, string, s
 	return code, out.String(), stderr.String()
 }
 
+func (f configLinkHome) runHistoricalMigration(ctx context.Context, args ...string) (int, string, string) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var out, stderr bytes.Buffer
+	code := cli.RunHistoricalMigrationForTest(ctx, args, &out, &stderr, f.process())
+	return code, out.String(), stderr.String()
+}
+
 func (f configLinkHome) call(out, stderr io.Writer) cmdctx.Call {
 	p := f.process()
 	return cmdctx.Call{

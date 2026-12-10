@@ -279,7 +279,7 @@ func TestDoctorFailurePredicates(t *testing.T) {
 // its own record, even though the selected readiness state shows the version mismatch first, also beside another
 // readiness failure; a missing proxy binary (one record: the checks it leaves unprobed are not failures), a proxy
 // models endpoint that is down, missing Codex auth and a listener that does not answer ready each fail with their own
-// record. On the Node listener each of those records carries the one runbook action in its remedy field, and today's
+// record. On the Node listener each of those records advises keeping the Node plugin in its remedy field, and today's
 // readiness messages that advise the stable binary are not printed. On a stale owned supervisor the holds are reported
 // beside its version mismatch with the recovery sentences today's readiness state gives them.
 func TestDoctorLegacyCompatibilityDoesNotHideUpstream(t *testing.T) {

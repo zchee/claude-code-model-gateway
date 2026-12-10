@@ -341,7 +341,7 @@ func fileExistsRegular(path string) bool {
 }
 
 // reportProjectWiringIssues reports wired-but-unregistered and leftover settings. On this install's Node gateway each
-// record quotes its data and directs to the offline migration runbook instead of the Go gateway's ensure.
+// record quotes its data and omits the Go gateway's ensure command.
 func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cwd string, docs []settingsDoc, defaultURL string, pinInputs pins.Inputs, node bool) {
 	ownedMap := pinInputs.Owned()
 	isOwnedPin := func(key, val string) bool {
@@ -392,7 +392,7 @@ func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cw
 					switch {
 					case isRegistered():
 					case node:
-						logf("model-gateway: wired-but-unregistered project in %s%s", strconv.Quote(d.file), runbookRemedy)
+						logf("model-gateway: wired-but-unregistered project in %s%s", strconv.Quote(d.file), nodeRemedy)
 					default:
 						logf("model-gateway: wired-but-unregistered project in %s; run ensure to repair.", d.file)
 					}
@@ -420,7 +420,7 @@ func reportProjectWiringIssues(logf func(string, ...any), store wiring.Store, cw
 		switch aliasesCSV := cmp.Or(strings.Join(aliases, ", "), "none"); {
 		case !found:
 		case node:
-			logf("model-gateway: leftover gateway settings: aliases pinned to %s, no gateway routing in %s%s", strconv.Quote(aliasesCSV), strconv.Quote(d.file), runbookRemedy)
+			logf("model-gateway: leftover gateway settings: aliases pinned to %s, no gateway routing in %s%s", strconv.Quote(aliasesCSV), strconv.Quote(d.file), nodeRemedy)
 		default:
 			logf("model-gateway: leftover gateway settings: aliases pinned to %s, no gateway routing in %s; run ensure to repair.", aliasesCSV, d.file)
 		}
@@ -474,6 +474,11 @@ func modeForBaseURL(base, defaultURL string) string {
 	default:
 		return ""
 	}
+}
+
+// historyUnresolved reports whether doctor must avoid recommending direct settings edits.
+func (v legacyView) historyUnresolved() bool {
+	return v.historyErr != nil || v.history.State == migrate.HistoryUnfinished
 }
 
 func reportWiringAndLegacy(
@@ -578,7 +583,9 @@ func reportWiringAndLegacy(
 		switch {
 		case shadowedFileWiring != nil:
 		case legacy.node:
-			errf("model-gateway: ERROR: wiring is not configured%s", runbookRemedy)
+			errf("model-gateway: ERROR: wiring is not configured%s", nodeRemedy)
+		case legacy.historyUnresolved():
+			errf("model-gateway: ERROR: wiring is not configured%s", historyRemedy)
 		default:
 			errf("model-gateway: ERROR: wiring is not configured. Run /model-gateway:model-gateway, then use its env --write-project command and restart Claude Code.")
 		}
@@ -596,8 +603,12 @@ func reportWiringAndLegacy(
 				shadLoc := wiringLocationLabel(d.source)
 				failed = true
 				if legacy.node && winner.source != "env" {
-					// Two settings files: the conflict is the migration's to resolve, not an env write of the Go gateway.
-					errf("model-gateway: ERROR: effective %s uses %s mode, but shadowed %s uses %s mode%s", strconv.Quote(effLoc), effectiveMode, strconv.Quote(shadLoc), shadowedMode, runbookRemedy)
+					// Do not prescribe a Go settings write for a Node installation.
+					errf("model-gateway: ERROR: effective %s uses %s mode, but shadowed %s uses %s mode%s", strconv.Quote(effLoc), effectiveMode, strconv.Quote(shadLoc), shadowedMode, nodeRemedy)
+					break
+				}
+				if winner.source != "env" && legacy.historyUnresolved() {
+					errf("model-gateway: ERROR: effective %s uses %s mode, but shadowed %s uses %s mode%s", effLoc, effectiveMode, shadLoc, shadowedMode, historyRemedy)
 					break
 				}
 				var resolution string
@@ -634,10 +645,9 @@ func reportWiringAndLegacy(
 	return failed
 }
 
-// emitLegacyDiagnostics reports the Node-managed hosts block and every legacy URL, each file separately with its
-// visibility. On this install's Node gateway a file's record quotes its data and gives one action: before a migration
-// or after a completed rollback the Node CLI's own settings command when its path can be shown, and otherwise the
-// runbook. The process environment's record keeps its shell remedy on every holder.
+// emitLegacyDiagnostics reports the hosts block and each legacy URL with its visibility. Unfinished or unreadable
+// history rules out settings changes regardless of the listener. The process environment's record keeps its shell
+// remedy for every holder.
 func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, store wiring.Store, legacy legacyView) bool {
 	findings, inspectErr := doctordomain.Inspect(resolver, store)
 	var hostsErr *fs.PathError
@@ -666,10 +676,10 @@ func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, s
 		errf("model-gateway: ERROR: cannot read hosts file %s.", hostsErr.Path)
 		failed = true
 	case findings.HasBlock && legacy.node:
-		errf("model-gateway: ERROR: Node-managed hosts block in %s%s", strconv.Quote(findings.HostsFile), runbookRemedy)
+		errf("model-gateway: ERROR: Node-managed hosts block in %s%s", strconv.Quote(findings.HostsFile), nodeRemedy)
 		failed = true
 	case findings.HasBlock:
-		errf("model-gateway: ERROR: Node-managed hosts block in %s; run the Node gateway's remote-control disable --confirm before stopping it, or remove the marked block by hand.", findings.HostsFile)
+		errf("model-gateway: ERROR: Node-managed hosts block in %s; remove the marked block by hand.", findings.HostsFile)
 		failed = true
 	}
 	for _, pe := range wiringErrs {
@@ -699,13 +709,14 @@ func emitLegacyDiagnostics(errf func(string, ...any), resolver paths.Resolver, s
 			scope = "user"
 		}
 		failed = true
-		if !legacy.node {
+		action := migrationUnavailable
+		switch {
+		case legacy.historyUnresolved(), legacy.node && legacy.history.State == migrate.HistoryCommitted:
+			action = keepFilesAdvice
+		case !legacy.node:
 			errf("model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in %s [%s]; use env --write-%s to replace it with the default URL, or env --remove to clear owned wiring. Before migration use the Node CLI after removing the hosts block.", u.File, state, scope)
 			continue
-		}
-		action := "Remove the hosts block first, then follow the offline migration runbook."
-		beforeMigration := legacy.historyErr == nil && (legacy.history.State == migrate.HistoryAbsent || legacy.history.State == migrate.HistoryRolledBack)
-		if beforeMigration && legacy.script != "" {
+		case legacy.beforeMigration() && legacy.script != "":
 			action = "Remove the hosts block first, then run node " + legacy.script + " env --write-" + scope + "."
 		}
 		errf("model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in %s [%s]; remedy: %s", strconv.Quote(u.File), state, action)

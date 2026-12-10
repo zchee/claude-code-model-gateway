@@ -40,7 +40,7 @@ func migrateTRoot(t *testing.T) string {
 	return dir
 }
 
-func TestMigrateRunUsage(t *testing.T) {
+func TestHistoricalMigrateRunUsage(t *testing.T) {
 	tests := map[string]struct {
 		args []string
 	}{
@@ -140,7 +140,7 @@ func TestMigrateRunUsage(t *testing.T) {
 	}
 }
 
-func TestMigrateRunDispatch(t *testing.T) {
+func TestHistoricalMigrateRunDispatch(t *testing.T) {
 	tests := map[string]struct {
 		args               []string
 		initialClosed      bool

@@ -25,7 +25,7 @@ func TestDiscoveryFromUnwiredDirectory(t *testing.T) {
 		ownerNotice   = prefix + "the picker rows match the live list, but the stored baseUrl differs from the expected gateway URL. A wired catalog --refresh rewrites this cache only if its computed picker rows differ."
 		remedyPrefix  = prefix + "Claude Code cannot refresh this cache under OAuth login"
 		refreshRemedy = remedyPrefix + "; run catalog --refresh from a wired project, then restart the Claude Code session."
-		nodeRemedy    = remedyPrefix + "; remedy: Follow the offline migration runbook."
+		nodeRemedy    = remedyPrefix + "; remedy: Migration is unavailable; keep using the Node plugin."
 	)
 	tests := map[string]struct {
 		wiring                                       string

@@ -32,8 +32,13 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
 )
 
-// ErrLegacy indicates that ordinary publication must wait for an offline migration.
-var ErrLegacy = errors.New("legacy installation; run migrate")
+const legacyInstallationReason = "model-gateway: legacy installation detected; keep using the Node plugin"
+
+// LegacyInstallationMessage is the diagnostic for a legacy installation that blocks ordinary publication.
+const LegacyInstallationMessage = legacyInstallationReason + "."
+
+// ErrLegacy indicates that a legacy installation prevents ordinary publication.
+var ErrLegacy = errors.New(legacyInstallationReason)
 
 // Options contains injected absolute paths and the selected end state.
 type Options struct {

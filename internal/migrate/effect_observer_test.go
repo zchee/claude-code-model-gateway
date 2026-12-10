@@ -1758,7 +1758,7 @@ func seamTNoTriggerCommandLine(t *testing.T) {
 			args    []string
 			refused bool
 		}{
-			"error: rollback without a journal is refused":    {args: []string{"--rollback"}, refused: true},
+			"error: public rollback is unavailable":           {args: []string{"--rollback"}, refused: true},
 			"error: --observe is not an option":               {args: []string{"--rollback", "--observe"}},
 			"error: --observer is not an option":              {args: []string{"--observer", "--rollback"}},
 			"error: --effect-observer is not an option":       {args: []string{"--rollback", "--effect-observer"}},
@@ -1796,7 +1796,7 @@ func seamTNoTriggerCommandLine(t *testing.T) {
 					})
 				}
 				got := run(tt.args)
-				want := seamTOutcome{Code: 1, Stderr: "model-gateway: migration refused: no migration journal.\n"}
+				want := seamTOutcome{Code: 1, Stderr: "model-gateway: migration is unavailable; keep using the Node plugin.\n"}
 				if !tt.refused {
 					want = run(baseline)
 					if want.Code != 2 || want.Stderr == "" {

@@ -160,7 +160,7 @@ func configLinkRunMigrationStart(t *testing.T, f configLinkHome, linked bool) {
 		defer configLinkStopMigrationChild(t, f)
 		defer observe()
 
-		code, out, stderr := f.run(t.Context(), "migrate", "--start", "--sessions-closed")
+		code, out, stderr := f.runHistoricalMigration(t.Context(), "--start", "--sessions-closed")
 		observe()
 		if code != 0 {
 			t.Fatalf("migrate --start: exit=%d stdout=%q stderr=%q; want exit 0", code, out, stderr)

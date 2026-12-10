@@ -48,6 +48,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/pickerguard"
@@ -71,11 +72,10 @@ const (
 	proxyExitPollDelay   = 100 * time.Millisecond
 	maxSettingsBytes     = 1 << 20
 
-	disabledMsg   = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-model-gateway in enabledPlugins or unwire with env --remove.\n"
-	stoppedMsg    = "model-gateway is intentionally stopped; run start to resume.\n"
-	legacyHomeMsg = "model-gateway: legacy installation detected; run migrate\n"
-	legacyURLMsg  = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire."
-	unwiredMsg    = "model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user's ChatGPT/Codex models in the /model picker. See the model-gateway skill."
+	disabledMsg  = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-model-gateway in enabledPlugins or unwire with env --remove.\n"
+	stoppedMsg   = "model-gateway is intentionally stopped; run start to resume.\n"
+	legacyURLMsg = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire."
+	unwiredMsg   = "model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user's ChatGPT/Codex models in the /model picker. See the model-gateway skill."
 )
 
 var semverTriplePattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -274,7 +274,7 @@ func runLocked(
 		return 1
 	}
 	if !allowed {
-		_, _ = io.WriteString(errStream, legacyHomeMsg)
+		_, _ = io.WriteString(errStream, migrate.LegacyInstallationMessage+"\n")
 		return 1
 	}
 

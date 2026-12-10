@@ -256,7 +256,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	case legacy.waived:
 		logf("installed Go serving-version comparison: not applicable to legacy-node")
 	case checks != nil && checks.ShimRunning && !checks.ServingVersionMatches && legacy.node:
-		logf("model-gateway: VERSION MISMATCH: CLI %s, serving shim %s%s", strconv.Quote(buildVer), strconv.Quote(servingVersion), runbookRemedy)
+		logf("model-gateway: VERSION MISMATCH: CLI %s, serving shim %s%s", strconv.Quote(buildVer), strconv.Quote(servingVersion), nodeRemedy)
 		// The Node readiness records leave the version to this comparison, so an applicable mismatch fails here.
 		failed = true
 	case checks != nil && checks.ShimRunning && !checks.ServingVersionMatches:
@@ -280,10 +280,11 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 	return 0
 }
 
-// runbook is the one action of a diagnostic about this install's Node gateway, and runbookRemedy its remedy field.
 const (
-	runbook       = "Follow the offline migration runbook."
-	runbookRemedy = "; remedy: " + runbook
+	migrationUnavailable = "Migration is unavailable; keep using the Node plugin."
+	nodeRemedy           = "; remedy: " + migrationUnavailable
+	keepFilesAdvice      = migrationUnavailable + " Leave the files unchanged and inspect the migration history."
+	historyRemedy        = "; remedy: " + keepFilesAdvice
 )
 
 // legacyView is what one sample and the install home's migration history show about this install's Node gateway.
@@ -383,15 +384,15 @@ func reportHistory(logf, errf func(string, ...any), owner ownership.Owner, v leg
 		errf("model-gateway: ERROR: cannot read migration history in %s: %s. Inspect the history before retrying.", strconv.Quote(he.Path), strconv.Quote(historyCause(he)))
 		failed = true
 		if v.node && he.Problem == migrate.HistoryUnreadable {
-			errf("model-gateway: ERROR: legacy-node on :%s while the migration history cannot be read; remedy: Stop the Node gateway by following the offline migration runbook. Inspect the history.", publicPort)
+			errf("model-gateway: ERROR: legacy-node on :%s while the migration history cannot be read%s", publicPort, historyRemedy)
 		}
 	} else {
 		switch {
 		case v.history.State == migrate.HistoryUnfinished && v.history.Torn:
 			// A torn tail is never shown as a terminal phase: the phase is only that of the complete prefix.
-			logf("migration journal: torn tail after a %s prefix, pending %s; resume/rollback before normal writes", v.history.Phase, cmp.Or(v.history.PendingOp, "none"))
+			logf("migration journal: torn tail after a %s prefix, pending %s%s", v.history.Phase, cmp.Or(v.history.PendingOp, "none"), historyRemedy)
 		case v.history.State == migrate.HistoryUnfinished:
-			logf("migration journal: %s, pending %s; resume/rollback before normal writes", v.history.Phase, cmp.Or(v.history.PendingOp, "none"))
+			logf("migration journal: %s, pending %s%s", v.history.Phase, cmp.Or(v.history.PendingOp, "none"), historyRemedy)
 		case v.history.State == migrate.HistoryRolledBack && owner.Class == ownership.Ours:
 			// On the Node gateway the rollback is part of its allowance; elsewhere only this install's supervisor runs
 			// the Go side of the completed rollback.
@@ -400,10 +401,6 @@ func reportHistory(logf, errf func(string, ...any), owner ownership.Owner, v leg
 	}
 
 	if v.node && v.historyErr == nil {
-		stop, splitStop := "Run node "+v.script+" stop.", "run node "+v.script+" stop"
-		if v.script == "" {
-			stop, splitStop = "Stop the Node gateway by following the offline migration runbook.", "stop the Node gateway by following the offline migration runbook"
-		}
 		direction := "forward"
 		if v.history.Phase == "rollback" || v.history.Phase == "rolled-back" {
 			direction = "reverse"
@@ -411,13 +408,13 @@ func reportHistory(logf, errf func(string, ...any), owner ownership.Owner, v leg
 		unfinished, committed := v.history.State == migrate.HistoryUnfinished, v.history.State == migrate.HistoryCommitted
 		switch {
 		case unfinished && !v.split:
-			errf("model-gateway: ERROR: legacy-node blocks unfinished migration; stop with Node CLI, then resume or roll back; remedy: %s", stop)
+			errf("model-gateway: ERROR: legacy-node blocks unfinished migration%s", historyRemedy)
 		case committed && !v.split:
-			errf("model-gateway: ERROR: legacy-node unexpected after Go commit; stop with Node CLI and inspect cutover; remedy: %s", stop)
+			errf("model-gateway: ERROR: legacy-node unexpected after Go commit%s", historyRemedy)
 		case unfinished:
-			errf("model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (%s); %s, then resume or roll back", direction, splitStop)
+			errf("model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (%s)%s", direction, historyRemedy)
 		case committed:
-			errf("model-gateway: ERROR: legacy-node conflicts with the Go commit; %s and inspect cutover", splitStop)
+			errf("model-gateway: ERROR: legacy-node conflicts with the Go commit%s", historyRemedy)
 		}
 		if unfinished || committed {
 			failed = true
@@ -426,9 +423,9 @@ func reportHistory(logf, errf func(string, ...any), owner ownership.Owner, v leg
 
 	if v.waived {
 		if v.history.State == migrate.HistoryRolledBack {
-			logf("legacy-node; rollback complete; use offline runbook to migrate again")
+			logf("legacy-node; rollback complete; %s", migrationUnavailable)
 		} else {
-			logf("legacy-node; use the offline migration runbook")
+			logf("legacy-node; %s", migrationUnavailable)
 		}
 	}
 	return failed
@@ -446,10 +443,9 @@ func historyCause(he *migrate.HistoryError) string {
 	return cmp.Or(err.Error(), "unknown error")
 }
 
-// reportNodeReadiness reports each failing Codex check and each active upstream hold of a sample of this install's
-// Node gateway with the runbook as its action, and whether any failed. A missing proxy binary is the one category
-// record then: the models endpoint and the sign-in were not probed, and the shim is not judged beside it. The serving
-// version is judged with the comparisons, not here.
+// reportNodeReadiness reports whether a Codex check or upstream hold failed on this install's Node gateway and emits
+// a line for each failure. If the proxy binary is missing, the models endpoint, sign-in and shim are not judged here.
+// The serving version is judged with the comparisons.
 func reportNodeReadiness(errf func(string, ...any), codex readiness.CodexReadiness) bool {
 	c := codex.Checks
 	if c == nil {
@@ -467,16 +463,16 @@ func reportNodeReadiness(errf func(string, ...any), codex readiness.CodexReadine
 		{"shim-down", c.ProxyBinary && !c.ShimRunning},
 	} {
 		if check.failing {
-			errf("model-gateway: ERROR: Codex %s on this legacy-node listener%s", check.category, runbookRemedy)
+			errf("model-gateway: ERROR: Codex %s on this legacy-node listener%s", check.category, nodeRemedy)
 			failed = true
 		}
 	}
 	if b := codex.UpstreamBlocked; b != nil {
-		errf("model-gateway: ERROR: Codex upstream-blocked (HTTP %d since %s): %s%s", b.StatusCode, strconv.Quote(b.ObservedAt), strconv.Quote(b.Evidence), runbookRemedy)
+		errf("model-gateway: ERROR: Codex upstream-blocked (HTTP %d since %s): %s%s", b.StatusCode, strconv.Quote(b.ObservedAt), strconv.Quote(b.Evidence), nodeRemedy)
 		failed = true
 	}
 	if u := codex.UpstreamUnavailable; u != nil {
-		errf("model-gateway: ERROR: Codex upstream-unavailable (HTTP %d since %s); dispatch holds until %s%s", u.StatusCode, strconv.Quote(u.ObservedAt), strconv.Quote(u.ExpiresAt), runbookRemedy)
+		errf("model-gateway: ERROR: Codex upstream-unavailable (HTTP %d since %s); dispatch holds until %s%s", u.StatusCode, strconv.Quote(u.ObservedAt), strconv.Quote(u.ExpiresAt), nodeRemedy)
 		failed = true
 	}
 	return failed

@@ -31,6 +31,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
@@ -158,7 +159,7 @@ const cpeTVersion = "1.2.3"
 
 // cpeTRefusal is the refusal WithEligibleHome reports for a home whose history or legacy installation forbids
 // publication.
-const cpeTRefusal = "legacy installation detected; run migrate"
+const cpeTRefusal = "model-gateway: legacy installation detected; keep using the Node plugin."
 
 // cpeTHistory is the published migration history placed in one state directory.
 type cpeTHistory int
@@ -862,7 +863,10 @@ func TestCommandPublisherEligibility(t *testing.T) {
 // cpeTCheckRefusal fails unless err is the refusal of an ineligible home.
 func cpeTCheckRefusal(t *testing.T, call string, err error) {
 	t.Helper()
-	if err == nil || !strings.Contains(err.Error(), cpeTRefusal) {
-		t.Errorf("%s = %v; want %q", call, err, cpeTRefusal)
+	if !errors.Is(err, migrate.ErrLegacy) {
+		t.Fatalf("%s = %v; want migrate.ErrLegacy", call, err)
+	}
+	if diff := gocmp.Diff(cpeTRefusal, err.Error()); diff != "" {
+		t.Errorf("%s error mismatch (-want +got):\n%s", call, diff)
 	}
 }

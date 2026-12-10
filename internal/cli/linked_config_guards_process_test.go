@@ -23,6 +23,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -211,8 +212,19 @@ func TestConfigLinkDoctorReadsJournal(t *testing.T) {
 			j := f.seedJournal(t, false, false)
 			before := configLinkSnapshot(t, j.dir)
 			code, out, stderr := f.run(t.Context(), "doctor")
-			if code != controlCode || !strings.Contains(out, "migration journal: forward, pending install; resume/rollback before normal writes\n") || strings.Contains(stderr, "cannot read migration history") {
-				t.Errorf("doctor exit=%d stdout=%q stderr=%q; want exit 1 for a down/uninstalled runtime with readable forward/install history on stdout", code, out, stderr)
+			const journalHead = "migration journal:"
+			const journalLine = "migration journal: forward, pending install; remedy: Migration is unavailable; keep using the Node plugin. Leave the files unchanged and inspect the migration history."
+			var journals []string
+			for line := range strings.SplitSeq(out, "\n") {
+				if strings.Contains(line, journalHead) {
+					journals = append(journals, line)
+				}
+			}
+			if diff := gocmp.Diff([]string{journalLine}, journals); diff != "" {
+				t.Errorf("doctor stdout journal findings (-want +got):\n%s", diff)
+			}
+			if code != controlCode || strings.Contains(stderr, journalHead) || strings.Contains(stderr, "cannot read migration history") {
+				t.Errorf("doctor exit=%d stderr=%q; want exit %d and no journal findings on stderr", code, stderr, controlCode)
 			}
 			configLinkAssertDown(t, f)
 			configLinkAbsent(t, filepath.Join(f.gateway, "bin", "claude-code-proxy"))
@@ -311,7 +323,7 @@ func TestConfigLinkDescendantJournalRefusals(t *testing.T) {
 					linked := topology.linked
 					f := newConfigLinkHome(t, linked)
 					j := f.seedJournal(t, true, false)
-					code, out, stderr := f.run(t.Context(), "migrate", "--keep-stopped")
+					code, out, stderr := f.runHistoricalMigration(t.Context(), "--keep-stopped")
 					configLinkSuccess(t, code, out, stderr)
 					if out != "migration committed: keep-stopped\n" {
 						t.Fatalf("ordinary history control stdout=%q", out)
@@ -321,7 +333,7 @@ func TestConfigLinkDescendantJournalRefusals(t *testing.T) {
 					configLinkMove(t, leaf, moved)
 					configLinkSymlink(t, moved, leaf)
 					before := configLinkSnapshot(t, f.base)
-					code, out, stderr = f.run(t.Context(), "migrate", "--keep-stopped")
+					code, out, stderr = f.runHistoricalMigration(t.Context(), "--keep-stopped")
 					configLinkUnchanged(t, f.base, before)
 					if code != 1 || out != "" || stderr != "model-gateway: migration refused: journal is inconsistent.\n" {
 						t.Errorf("migration exit=%d stdout=%q stderr=%q; want journal inconsistency refusal", code, out, stderr)
@@ -488,13 +500,88 @@ func TestConfigLinkUntrustedHome(t *testing.T) {
 	}
 }
 
+func TestConfigLinkPublicMigrationLeavesFilesUnchanged(t *testing.T) {
+	tests := map[string]struct {
+		args     []string
+		populate bool
+		mutate   bool
+	}{
+		"error: start with neither gateway directory":                         {args: []string{"--start"}},
+		"error: keep-stopped with unreadable settings":                        {args: []string{"--sessions-closed", "--keep-stopped"}, populate: true},
+		"error: rollback with an existing journal":                            {args: []string{"--rollback", "--sessions-closed"}, populate: true},
+		"success: snapshot detects ambient writes despite a matching refusal": {args: []string{"--rollback", "--sessions-closed"}, populate: true, mutate: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newConfigLinkHome(t, true)
+			var j configLinkJournal
+			if tt.populate {
+				j = f.seedJournal(t, true, true)
+				configLinkWrite(t, filepath.Join(f.physical, "claude-model-gateway", "canary"), "Go state unchanged", 0o600)
+				configLinkWrite(t, f.localSettings(), "{}\n", 0o600)
+			}
+			f.env["MODEL_GATEWAY_SHADOW"] = ""
+			f.env["MODEL_GATEWAY_STATE_DIR"] = f.logicalGateway()
+			for key, val := range f.env {
+				t.Setenv(key, val)
+			}
+			t.Chdir(f.project)
+
+			// The snapshot detects persistent fixture mutations, not filesystem reads or transient locks.
+			before := configLinkSnapshot(t, f.base)
+			if tt.populate {
+				configLinkChmod(t, j.physicalSettings, 0o200)
+			}
+			got := observeMigrateDispatch(f.process(), false, func(stdin io.Reader, stdout, stderr io.Writer, p cli.Process) int {
+				if tt.mutate {
+					p.Lookup("MODEL_GATEWAY_SHADOW")
+					home, err := os.UserHomeDir()
+					if err != nil || home != f.home {
+						t.Fatalf("ambient home = %q, %v; want fixture home %q", home, err, f.home)
+					}
+					configLinkWrite(t, filepath.Join(home, "home-mutation"), "absolute", 0o600)
+					configLinkWrite(t, "cwd-mutation", "relative", 0o600)
+					_, _ = io.WriteString(stderr, migrateRefusal)
+					return 1
+				}
+				argv := append([]string{"model-gateway", "migrate"}, tt.args...)
+				return cli.RunProcessContext(t.Context(), argv, stdin, stdout, stderr, p)
+			})
+			want := migrateDispatchResult{Code: 1, Stderr: migrateRefusal, Calls: []string{"Lookup(MODEL_GATEWAY_SHADOW)"}}
+			if diff := gocmp.Diff(want, got); diff != "" {
+				t.Errorf("public migration mismatch (-want +got):\n%s", diff)
+			}
+			if tt.populate {
+				info, err := os.Lstat(j.physicalSettings)
+				if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o200 {
+					t.Fatalf("settings target not preserved as unreadable: info=%v err=%v", info, err)
+				}
+				configLinkChmod(t, j.physicalSettings, before[j.physicalSettings].mode.Perm())
+			}
+			if tt.mutate {
+				after := configLinkSnapshot(t, f.base)
+				for path, want := range map[string]string{
+					filepath.Join(f.home, "home-mutation"):   "absolute",
+					filepath.Join(f.project, "cwd-mutation"): "relative",
+				} {
+					if _, existed := before[path]; existed || after[path].data != want {
+						t.Errorf("snapshot did not detect mutation of %s: existed before=%t, after=%q", path, existed, after[path].data)
+					}
+				}
+				return
+			}
+			configLinkUnchanged(t, f.base, before)
+		})
+	}
+}
+
 func TestConfigLinkMigrationPreflight(t *testing.T) {
 	for name, topology := range configLinkTopologies(false, false) {
 		t.Run(name, func(t *testing.T) {
 			f := newConfigLinkHome(t, topology.linked)
 			f.legacyInstall(t, false)
 			before := configLinkSnapshot(t, f.base)
-			code, out, stderr := f.run(t.Context(), "migrate", "--keep-stopped")
+			code, out, stderr := f.runHistoricalMigration(t.Context(), "--keep-stopped")
 			want := "model-gateway: migration refused: legacy plugin is not explicitly disabled in " + filepath.Join(f.config, "settings.json") + ".\n"
 			if code != 1 || out != "" || stderr != want {
 				t.Errorf("migration exit=%d stdout=%q stderr=%q; want refusal at legacy disablement preflight", code, out, stderr)
@@ -537,7 +624,7 @@ func TestConfigLinkMigrationRootGuard(t *testing.T) {
 				f.gateway = filepath.Join(physicalHome, ".claude", "model-gateway")
 			}
 			before := configLinkSnapshot(t, f.base)
-			code, out, stderr := f.run(t.Context(), "migrate", "--keep-stopped")
+			code, out, stderr := f.runHistoricalMigration(t.Context(), "--keep-stopped")
 			if code != 1 || out != "" || stderr != "model-gateway: migration refused: "+want+".\n" {
 				t.Errorf("migration exit=%d stdout=%q stderr=%q; want %q", code, out, stderr, want)
 			}
@@ -559,7 +646,7 @@ func TestConfigLinkKeepStopped(t *testing.T) {
 			if tt.groupWritableHome {
 				configLinkChmod(t, f.home, 0o770)
 			}
-			code, out, stderr := f.run(t.Context(), "migrate", "--keep-stopped", "--sessions-closed")
+			code, out, stderr := f.runHistoricalMigration(t.Context(), "--keep-stopped", "--sessions-closed")
 			configLinkSuccess(t, code, out, stderr)
 			configLinkNoServeInvocations(t, f, "commit")
 			if out != "migration committed: keep-stopped\n" {
@@ -583,7 +670,7 @@ func TestConfigLinkKeepStopped(t *testing.T) {
 			if state, err := migrate.InspectJournal([]byte(manifest), []byte(events)); err != nil || state.Phase != "committed" || state.EndState != "keep-stopped" || state.Torn {
 				t.Errorf("keep-stopped journal state=%+v err=%v", state, err)
 			}
-			code, out, stderr = f.run(t.Context(), "migrate", "--keep-stopped", "--sessions-closed")
+			code, out, stderr = f.runHistoricalMigration(t.Context(), "--keep-stopped", "--sessions-closed")
 			configLinkSuccess(t, code, out, stderr)
 			configLinkNoServeInvocations(t, f, "replay")
 			if out != "migration committed: keep-stopped\n" {
@@ -682,7 +769,7 @@ func TestConfigLinkRollback(t *testing.T) {
 				configLinkWrite(t, filepath.Join(f.env["PATH"], name), "#!/bin/sh\nprintf 'ran\\n' > "+configLinkQuote(receipt)+"\nexit 19\n", 0o700)
 				defer configLinkAbsent(t, receipt)
 			}
-			code, out, stderr := f.run(t.Context(), "migrate", "--rollback", "--sessions-closed")
+			code, out, stderr := f.runHistoricalMigration(t.Context(), "--rollback", "--sessions-closed")
 			wantNotice := "migration preserved edits: " + filepath.Join(f.config, "settings.json") + "\n"
 			if code != 0 || stderr != wantNotice {
 				t.Fatalf("rollback exit=%d stdout=%q stderr=%q; want exit 0, stderr=%q", code, out, stderr, wantNotice)
@@ -792,7 +879,7 @@ func TestConfigLinkReverseBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	var out, stderr bytes.Buffer
-	code := cli.RunProcessContext(ctx, []string{"model-gateway", "migrate", "--rollback"}, strings.NewReader(""), &out, &stderr, p)
+	code := cli.RunHistoricalMigrationForTest(ctx, []string{"--rollback"}, &out, &stderr, p)
 	if reached {
 		configLinkUnchanged(t, f.base, boundary)
 	}

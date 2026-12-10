@@ -121,14 +121,14 @@ const (
 // The records the doctor contract spells out for a proven legacy Node listener and for the journal, without prefix or
 // final full stop.
 const (
-	docLstTNodeNoJournal     = "legacy-node; use the offline migration runbook"
-	docLstTNodeUnfinished    = "legacy-node blocks unfinished migration; stop with Node CLI, then resume or roll back"
-	docLstTNodeCommitted     = "legacy-node unexpected after Go commit; stop with Node CLI and inspect cutover"
-	docLstTNodeRolledBack    = "legacy-node; rollback complete; use offline runbook to migrate again"
+	docLstTNodeNoJournal     = "legacy-node; " + docLstTRemedyText
+	docLstTNodeUnfinished    = "legacy-node blocks unfinished migration"
+	docLstTNodeCommitted     = "legacy-node unexpected after Go commit"
+	docLstTNodeRolledBack    = "legacy-node; rollback complete; " + docLstTRemedyText
 	docLstTVersionNA         = "installed Go serving-version comparison: not applicable to legacy-node"
 	docLstTPolicyNA          = "live shim model ids: not applicable to legacy-node"
-	docLstTJournalForward    = "migration journal: forward, pending install; resume/rollback before normal writes"
-	docLstTJournalReverse    = "migration journal: rollback, pending restore; resume/rollback before normal writes"
+	docLstTJournalForward    = "migration journal: forward, pending install" + docLstTRemedy + docLstTKeepFilesAdvice
+	docLstTJournalReverse    = "migration journal: rollback, pending restore" + docLstTRemedy + docLstTKeepFilesAdvice
 	docLstTJournalRolledBack = "migration journal: rolled back"
 )
 
@@ -1528,9 +1528,10 @@ func docLstTOpaqueUnavailable(line string) bool {
 
 // The separator and the one action of every Node-path diagnostic that ends in a remedy.
 const (
-	docLstTRemedy      = "; remedy: "
-	docLstTRunbook     = "Follow the offline migration runbook."
-	docLstTErrorPrefix = "model-gateway: ERROR: "
+	docLstTRemedy          = "; remedy: "
+	docLstTRemedyText      = "Migration is unavailable; keep using the Node plugin."
+	docLstTKeepFilesAdvice = docLstTRemedyText + " Leave the files unchanged and inspect the migration history."
+	docLstTErrorPrefix     = "model-gateway: ERROR: "
 )
 
 // The four literal stems of a claim that a legacy Node listener is incompatible with the migration history. Every
@@ -1621,11 +1622,6 @@ func (x docLstTFacts) node() bool {
 // script is the legacy install's own entry point, the script the proven Node listener runs.
 func (x docLstTFacts) script() string { return filepath.Join(x.gatewayHome, "bin", "model-gateway.js") }
 
-// nodeCommand is the Node CLI command that runs args, as a remedy action.
-func (x docLstTFacts) nodeCommand(args string) string {
-	return "Run node " + docLstTShellQuote(x.script()) + " " + args + "."
-}
-
 // serving is the serving version the listing's health document reports, as doctor names it.
 func (x docLstTFacts) serving() string {
 	switch x.health {
@@ -1641,7 +1637,7 @@ func (x docLstTFacts) serving() string {
 // the stable binary's ensure.
 func (x docLstTFacts) versionRecord() string {
 	if x.node() {
-		return docLstTHeadVersion + "CLI " + docLstTQ(docCliTVersion) + ", serving shim " + docLstTQ(x.serving()) + docLstTRemedy + docLstTRunbook
+		return docLstTHeadVersion + "CLI " + docLstTQ(docCliTVersion) + ", serving shim " + docLstTQ(x.serving()) + docLstTRemedy + docLstTRemedyText
 	}
 	return docLstTHeadVersion + "CLI " + docCliTVersion + ", serving shim " + x.serving() + ". Run " + docLstTQ(x.stableCmd) + " ensure to replace the stale supervisor."
 }
@@ -1681,7 +1677,7 @@ func (x docLstTFacts) policyDifference() (missing, extra string) {
 func (x docLstTFacts) policyFailRecord() string {
 	missing, extra := x.policyDifference()
 	if x.node() {
-		return docLstTHeadPolicyFail + " missing: " + docLstTQ(missing) + "; extra: " + docLstTQ(extra) + docLstTRemedy + docLstTRunbook
+		return docLstTHeadPolicyFail + " missing: " + docLstTQ(missing) + "; extra: " + docLstTQ(extra) + docLstTRemedy + docLstTRemedyText
 	}
 	return docLstTHeadPolicyFail + " missing: " + missing + "; extra: " + extra + ". Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers."
 }
@@ -1700,18 +1696,20 @@ func (x docLstTFacts) incompatibility() string {
 		return ""
 	}
 	unfinished := x.journal == docLstTForward || x.journal == docLstTReverse
-	shell := docLstTShellQuote(x.script())
+	var finding string
 	switch {
 	case x.kind == docLstTNodeSplit && unfinished:
-		return docLstTStemSplitUnfinished + " (" + x.direction() + "); run node " + shell + " stop, then resume or roll back"
+		finding = docLstTStemSplitUnfinished + " (" + x.direction() + ")"
 	case x.kind == docLstTNodeSplit && x.journal == docLstTCommitted:
-		return docLstTStemSplitCommitted + "; run node " + shell + " stop and inspect cutover"
+		finding = docLstTStemSplitCommitted
 	case unfinished:
-		return docLstTErrorPrefix + docLstTNodeUnfinished + docLstTRemedy + x.nodeCommand("stop")
+		finding = docLstTErrorPrefix + docLstTNodeUnfinished
 	case x.journal == docLstTCommitted:
-		return docLstTErrorPrefix + docLstTNodeCommitted + docLstTRemedy + x.nodeCommand("stop")
+		finding = docLstTErrorPrefix + docLstTNodeCommitted
+	default:
+		return ""
 	}
-	return ""
+	return finding + docLstTRemedy + docLstTKeepFilesAdvice
 }
 
 // incompatibilityFamilies are the four stems: each holds the expected record once when it starts with that stem, and
@@ -1744,7 +1742,7 @@ func (x docLstTFacts) historyPath() (string, bool) {
 // companionRecord is the Node listener's additional record beside the shared one when the migration root is
 // unreadable.
 func (x docLstTFacts) companionRecord() string {
-	return docLstTHeadCompanion + x.publicPort + " while the migration history cannot be read" + docLstTRemedy + "Stop the Node gateway by following the offline migration runbook. Inspect the history."
+	return docLstTHeadCompanion + x.publicPort + " while the migration history cannot be read" + docLstTRemedy + docLstTKeepFilesAdvice
 }
 
 // historyFamilies are the shared history record, exactly once with the fixture's path and a nonempty opaque cause when
@@ -1852,7 +1850,7 @@ var (
 )
 
 // modeRecord is the record of the conflict m. The process environment's keeps its shell correction on every holder;
-// between two settings files it is, on a Node listener, the quoted locations with the runbook, and on any other holder
+// between two settings files it is, on a Node listener, the quoted locations with the Node advice, and on any other holder
 // today's line with the continuation of its winner.
 func (x docLstTFacts) modeRecord(m docLstTModeConflict) string {
 	conflict := " uses " + m.effectiveMode + " mode, but shadowed "
@@ -1860,7 +1858,7 @@ func (x docLstTFacts) modeRecord(m docLstTModeConflict) string {
 	case m.effective == docLstTSourceProcessEnv:
 		return docLstTHeadMode + m.effective + conflict + m.shadowed + " uses " + m.shadowedMode + " mode. Process env wins. Update or remove its ANTHROPIC_BASE_URL before changing settings. Restart Claude Code."
 	case x.node():
-		return docLstTHeadMode + docLstTQ(m.effective) + conflict + docLstTQ(m.shadowed) + " uses " + m.shadowedMode + " mode" + docLstTRemedy + docLstTRunbook
+		return docLstTHeadMode + docLstTQ(m.effective) + conflict + docLstTQ(m.shadowed) + " uses " + m.shadowedMode + " mode" + docLstTRemedy + docLstTRemedyText
 	case m.effective == "project settings.local.json":
 		return docLstTHeadMode + m.effective + conflict + m.shadowed + " uses " + m.shadowedMode + " mode. Project settings.local.json wins. Make the modes agree with env --write-project or remove ANTHROPIC_BASE_URL from " + m.shadowed + ". Restart Claude Code."
 	}
@@ -1910,8 +1908,8 @@ func (x docLstTFacts) wiringFamilies(c docLstTCell) []docLstTFamily {
 	unwired := "model-gateway: ERROR: wiring is not configured. Run /model-gateway:model-gateway, then use its env --write-project command and restart Claude Code."
 	hosts := docCliTHostsBlockRemedy(x.hostsFile)
 	if x.node() {
-		unwired = docLstTHeadUnwired + docLstTRemedy + docLstTRunbook
-		hosts = docLstTHeadHosts + docLstTQ(x.hostsFile) + docLstTRemedy + docLstTRunbook
+		unwired = docLstTHeadUnwired + docLstTRemedy + docLstTRemedyText
+		hosts = docLstTHeadHosts + docLstTQ(x.hostsFile) + docLstTRemedy + docLstTRemedyText
 	}
 	mode := ""
 	if c.mode != (docLstTModeConflict{}) {
@@ -1932,7 +1930,7 @@ func (x docLstTFacts) wiringFamilies(c docLstTCell) []docLstTFamily {
 
 // urlRecord is a legacy URL finding. The process environment's (a finding with no file) keeps its shell remedy on
 // every holder. A file's is, on a Node listener before a migration (no journal or a completed rollback)
-// with the Node settings command of its scope, in any other history with the runbook, and on any other holder
+// with the Node settings command of its scope, in other history with read-only advice, and on any other holder
 // today's line.
 func (x docLstTFacts) urlRecord(u docLstTURL) string {
 	if u.file == "" {
@@ -1941,7 +1939,7 @@ func (x docLstTFacts) urlRecord(u docLstTURL) string {
 	if !x.node() {
 		return docCliTLegacyFileRemedy(u.file, u.visibility, u.scope)
 	}
-	action := "Remove the hosts block first, then follow the offline migration runbook."
+	action := docLstTKeepFilesAdvice
 	if x.journal == docLstTNoJournal || x.journal == docLstTRolledBack {
 		action = "Remove the hosts block first, then run node " + docLstTShellQuote(x.script()) + " env --write-" + u.scope + "."
 	}
@@ -1957,14 +1955,14 @@ func (x docLstTFacts) codexRecords(c docLstTCell) []string {
 	var out []string
 	for _, category := range docLstTCategories {
 		if slices.Contains(c.categories, category) {
-			out = append(out, docLstTCategoryHead(category)+" on this legacy-node listener"+docLstTRemedy+docLstTRunbook)
+			out = append(out, docLstTCategoryHead(category)+" on this legacy-node listener"+docLstTRemedy+docLstTRemedyText)
 		}
 	}
 	switch x.hold {
 	case "blocked":
-		out = append(out, docLstTHeadBlocked+" (HTTP 403 since "+docLstTQ(x.holdObserved)+"): "+docLstTQ(docLstTBlockEvidence)+docLstTRemedy+docLstTRunbook)
+		out = append(out, docLstTHeadBlocked+" (HTTP 403 since "+docLstTQ(x.holdObserved)+"): "+docLstTQ(docLstTBlockEvidence)+docLstTRemedy+docLstTRemedyText)
 	case "unavailable":
-		out = append(out, docLstTHeadUnavailable+" (HTTP 503 since "+docLstTQ(x.holdObserved)+"); dispatch holds until "+docLstTQ(x.holdExpires)+docLstTRemedy+docLstTRunbook)
+		out = append(out, docLstTHeadUnavailable+" (HTTP 503 since "+docLstTQ(x.holdObserved)+"); dispatch holds until "+docLstTQ(x.holdExpires)+docLstTRemedy+docLstTRemedyText)
 	}
 	return out
 }
@@ -1974,7 +1972,7 @@ func (x docLstTFacts) leftoverRecord() string {
 	if x.leftoverFile == "" {
 		return ""
 	}
-	return docLstTHeadLeftover + " " + docLstTQ(x.aliasesCSV) + ", no gateway routing in " + docLstTQ(x.leftoverFile) + docLstTRemedy + docLstTRunbook
+	return docLstTHeadLeftover + " " + docLstTQ(x.aliasesCSV) + ", no gateway routing in " + docLstTQ(x.leftoverFile) + docLstTRemedy + docLstTRemedyText
 }
 
 // nodeAdviceFamilies are the Node listener's own records: every line that starts with "model-gateway: ERROR: Codex "
@@ -1995,9 +1993,9 @@ func (x docLstTFacts) nodeAdviceFamilies(c docLstTCell) []docLstTFamily {
 	leftover := x.leftoverRecord()
 	return []docLstTFamily{
 		docLstTExact("codex readiness and holds", docLstTHeadCodex, docLstTErr, len(codex), codex...),
-		docLstTOneIf(!c.unwired, "unregistered wiring", docLstTHeadUnregistered, docLstTLog, docLstTHeadUnregistered+" "+docLstTQ(x.localSettings)+docLstTRemedy+docLstTRunbook),
+		docLstTOneIf(!c.unwired, "unregistered wiring", docLstTHeadUnregistered, docLstTLog, docLstTHeadUnregistered+" "+docLstTQ(x.localSettings)+docLstTRemedy+docLstTRemedyText),
 		docLstTOneIf(leftover != "", "leftover settings", docLstTHeadLeftover, docLstTLog, leftover),
-		docLstTExact("discovery cache instruction", docLstTHeadDiscovery, docLstTLog, docLstTAnyCount, docLstTHeadDiscovery+docLstTRemedy+docLstTRunbook),
+		docLstTExact("discovery cache instruction", docLstTHeadDiscovery, docLstTLog, docLstTAnyCount, docLstTHeadDiscovery+docLstTRemedy+docLstTRemedyText),
 	}
 }
 
@@ -2237,7 +2235,7 @@ func TestDoctorLegacyNodeDiagnosticText(t *testing.T) {
 		scene docLstTScene
 		want  docLstTCell
 	}{
-		"success: legacy node with no journal names the offline runbook and waives the two go comparisons": {
+		"success: legacy node with no journal advises keeping the Node plugin and waives the two go comparisons": {
 			scene: docLstTSceneOf(docLstTNodeSame, docLstTNoJournal),
 			want:  docLstTCell{code: 0, node: true, waived: true},
 		},
@@ -2253,7 +2251,7 @@ func TestDoctorLegacyNodeDiagnosticText(t *testing.T) {
 			scene: docLstTSceneOf(docLstTNodeSame, docLstTCommitted),
 			want:  docLstTCell{code: 1, node: true, versionFail: true, policyFail: true},
 		},
-		"success: legacy node after a completed rollback names the runbook and waives the two go comparisons": {
+		"success: legacy node after a completed rollback advises keeping the Node plugin and waives the two go comparisons": {
 			scene: docLstTSceneOf(docLstTNodeSame, docLstTRolledBack),
 			want:  docLstTCell{code: 0, node: true, waived: true},
 		},
@@ -2651,14 +2649,16 @@ const (
 	docLstTCtlHistory  = `model-gateway: ERROR: cannot read migration history in "/fixture/migration/20261128T060000.000000001Z": "manifest truncated". Inspect the history before retrying.`
 	docLstTCtlRootH    = `model-gateway: ERROR: cannot read migration history in "/fixture/migration": "not a directory". Inspect the history before retrying.`
 	docLstTCtlBlocked  = `model-gateway: ERROR: Codex upstream-blocked (HTTP 403 since "2026-12-03T00:00:00.000Z"): "organization disabled"; remedy: `
-	docLstTCtlSplitFwd = `model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (forward); run node "/fixture/bin/model-gateway.js" stop, then resume or roll back`
-	docLstTCtlSplitCom = `model-gateway: ERROR: legacy-node conflicts with the Go commit; run node "/fixture/bin/model-gateway.js" stop and inspect cutover`
-	docLstTCtlSameCom  = `model-gateway: ERROR: legacy-node unexpected after Go commit; stop with Node CLI and inspect cutover; remedy: Run node "/fixture/bin/model-gateway.js" stop.`
-	docLstTCtlSameFwd  = `model-gateway: ERROR: legacy-node blocks unfinished migration; stop with Node CLI, then resume or roll back; remedy: Run node "/fixture/bin/model-gateway.js" stop.`
+	docLstTCtlSplitFwd = `model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (forward); remedy: ` + docLstTKeepFilesAdvice
+	docLstTCtlSplitRev = `model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (reverse); remedy: ` + docLstTKeepFilesAdvice
+	docLstTCtlSplitCom = `model-gateway: ERROR: legacy-node conflicts with the Go commit; remedy: ` + docLstTKeepFilesAdvice
+	docLstTCtlSameCom  = `model-gateway: ERROR: legacy-node unexpected after Go commit; remedy: ` + docLstTKeepFilesAdvice
+	docLstTCtlSameFwd  = `model-gateway: ERROR: legacy-node blocks unfinished migration; remedy: ` + docLstTKeepFilesAdvice
+	docLstTCtlRootNode = `model-gateway: ERROR: legacy-node on :18764 while the migration history cannot be read; remedy: ` + docLstTKeepFilesAdvice
 	docLstTCtlTopical  = "legacy-node information after Go commit: follow the offline migration runbook."
-	docLstTCtlMode     = `model-gateway: ERROR: effective "project settings.local.json" uses default mode, but shadowed "user settings.json" uses legacy mode; remedy: Follow the offline migration runbook.`
-	docLstTCtlUnreg    = `model-gateway: wired-but-unregistered project in "/fixture/.claude/settings.local.json"; remedy: Follow the offline migration runbook.`
-	docLstTCtlLeftover = `model-gateway: leftover gateway settings: aliases pinned to "none", no gateway routing in "/fixture/.claude/settings.json"; remedy: Follow the offline migration runbook.`
+	docLstTCtlMode     = `model-gateway: ERROR: effective "project settings.local.json" uses default mode, but shadowed "user settings.json" uses legacy mode; remedy: Migration is unavailable; keep using the Node plugin.`
+	docLstTCtlUnreg    = `model-gateway: wired-but-unregistered project in "/fixture/.claude/settings.local.json"; remedy: Migration is unavailable; keep using the Node plugin.`
+	docLstTCtlLeftover = `model-gateway: leftover gateway settings: aliases pinned to "none", no gateway routing in "/fixture/.claude/settings.json"; remedy: Migration is unavailable; keep using the Node plugin.`
 	docLstTCtlProcMode = `model-gateway: ERROR: effective process env ANTHROPIC_BASE_URL uses default mode, but shadowed project settings.local.json uses legacy mode. Process env wins. Update or remove its ANTHROPIC_BASE_URL before changing settings. Restart Claude Code.`
 	docLstTCtlIdentity = `public listener on :18764: legacy-node (PID 4242)`
 )
@@ -2759,19 +2759,19 @@ func TestDoctorRowOracleControls(t *testing.T) {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: stems,
 			errs: []string{docLstTCtlSameFwd, "model-gateway: ERROR: legacy-node blocks unfinished migration"},
 		},
-		"error: the same-listener unfinished record with a runbook remedy instead of the stop command is rejected": {
+		"error: the same-listener unfinished record with old stop and resume instructions is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: stems,
-			errs: []string{"model-gateway: ERROR: legacy-node blocks unfinished migration; stop with Node CLI, then resume or roll back; remedy: Follow the offline migration runbook."},
+			errs: []string{"model-gateway: ERROR: legacy-node blocks unfinished migration; stop with Node CLI, then resume or roll back; remedy: Migration is unavailable; keep using the Node plugin."},
 		},
 		"success: the split unfinished forward record is accepted": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTForward), expect: stems,
 			errs: []string{docLstTCtlSplitFwd}, accept: true,
 		},
-		"error: the split unfinished record without its stop command is rejected": {
+		"error: the split unfinished record without read-only advice is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTForward), expect: stems,
 			errs: []string{"model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (forward)"},
 		},
-		"error: the split unfinished record with a final full stop is rejected": {
+		"error: the split unfinished record with an extra full stop is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTForward), expect: stems,
 			errs: []string{docLstTCtlSplitFwd + "."},
 		},
@@ -2785,11 +2785,11 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"error: a wrong-direction split record beside the right one is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTForward), expect: stems,
-			errs: []string{docLstTCtlSplitFwd, `model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (reverse); run node "/fixture/bin/model-gateway.js" stop, then resume or roll back`},
+			errs: []string{docLstTCtlSplitFwd, docLstTCtlSplitRev},
 		},
 		"success: the split unfinished reverse record of the contract is accepted": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTReverse), expect: stems,
-			errs: []string{`model-gateway: ERROR: legacy-node is incompatible with the unfinished migration (reverse); run node "/fixture/bin/model-gateway.js" stop, then resume or roll back`}, accept: true,
+			errs: []string{docLstTCtlSplitRev}, accept: true,
 		},
 		"error: the forward direction on a reversing journal is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTReverse), expect: stems,
@@ -2804,7 +2804,7 @@ func TestDoctorRowOracleControls(t *testing.T) {
 			errs: []string{"model-gateway: ERROR: legacy-node conflicts with the Go commit"},
 			log:  []string{docLstTCtlTopical},
 		},
-		"error: the split committed record with a final full stop is rejected": {
+		"error: the split committed record with an extra full stop is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSplit, docLstTCommitted), expect: stems,
 			errs: []string{docLstTCtlSplitCom + "."},
 		},
@@ -2822,8 +2822,14 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 
 		// One complete action in the remedy field of a readiness category.
-		"success: the runbook action of a readiness category is accepted": {
-			facts: nodeNone, expect: category, errs: []string{docLstTCtlCategory + "Follow the offline migration runbook."}, accept: true,
+		"success: safe advice for a readiness category is accepted": {
+			facts: nodeNone, expect: category, errs: []string{docLstTCtlCategory + "Migration is unavailable; keep using the Node plugin."}, accept: true,
+		},
+		"error: the old migration runbook direction is rejected": {
+			facts: nodeNone, expect: category, errs: []string{docLstTCtlCategory + "Follow the offline migration runbook."},
+		},
+		"error: advice must not add a recovery-version command": {
+			facts: nodeNone, expect: category, errs: []string{docLstTCtlCategory + "Migration is unavailable; keep using the Node plugin. Run a recovery version to roll back."},
 		},
 		"error: a category action that only says the legacy entry exists is rejected": {
 			facts: nodeNone, expect: category, errs: []string{docLstTCtlCategory + "Legacy entry /fixture/bin/model-gateway.js exists."},
@@ -2890,15 +2896,15 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"error: a node readiness record of a category that is not a failing check is rejected": {
 			facts: nodeNone, expect: category,
-			errs: []string{docLstTCtlCategory + "Follow the offline migration runbook.", "model-gateway: ERROR: Codex serving-version-mismatch on this legacy-node listener; remedy: Follow the offline migration runbook."},
+			errs: []string{docLstTCtlCategory + "Migration is unavailable; keep using the Node plugin.", "model-gateway: ERROR: Codex serving-version-mismatch on this legacy-node listener; remedy: Migration is unavailable; keep using the Node plugin."},
 		},
 		"error: a valid category record beside a malformed duplicate is rejected": {
 			facts: nodeNone, expect: category,
-			errs: []string{docLstTCtlCategory + "Follow the offline migration runbook.", docLstTCtlCategory + "Follow the offline migration runbook; then ensure."},
+			errs: []string{docLstTCtlCategory + "Migration is unavailable; keep using the Node plugin.", docLstTCtlCategory + "Follow the offline migration runbook; then ensure."},
 		},
 		"success: facts and provider lines outside the reserved heads are not read as actions": {
 			facts: nodeNone, expect: category,
-			errs: []string{docLstTCtlCategory + "Follow the offline migration runbook."},
+			errs: []string{docLstTCtlCategory + "Migration is unavailable; keep using the Node plugin."},
 			log: []string{
 				"codex auth: MISSING",
 				"Codex readiness: auth-missing",
@@ -2914,31 +2920,31 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 
 		// Holds, hosts, wiring and settings findings on the Node listener.
-		"success: the node upstream block record with the runbook is accepted": {
-			facts: blocked, expect: advice(docLstTCell{}, "codex readiness and holds"), errs: []string{docLstTCtlBlocked + "Follow the offline migration runbook."}, accept: true,
+		"success: the node upstream block record with Node advice is accepted": {
+			facts: blocked, expect: advice(docLstTCell{}, "codex readiness and holds"), errs: []string{docLstTCtlBlocked + "Migration is unavailable; keep using the Node plugin."}, accept: true,
 		},
 		"error: the node setup command is not an alternate upstream block action": {
 			facts: blocked, expect: advice(docLstTCell{}, "codex readiness and holds"), errs: []string{docLstTCtlBlocked + "Run node " + docLstTCtlScript + " setup."},
 		},
 		"error: an action inside the quoted block evidence followed by go advice is rejected": {
 			facts: blocked, expect: advice(docLstTCell{}, "codex readiness and holds"),
-			errs: []string{`model-gateway: ERROR: Codex upstream-blocked (HTTP 403 since "2026-12-03T00:00:00.000Z"): "organization disabled; remedy: Follow the offline migration runbook."; then ensure`},
+			errs: []string{`model-gateway: ERROR: Codex upstream-blocked (HTTP 403 since "2026-12-03T00:00:00.000Z"): "organization disabled; remedy: Migration is unavailable; keep using the Node plugin."; then ensure`},
 		},
 		"error: an upstream block record that loses its remedy is rejected": {
 			facts: blocked, expect: advice(docLstTCell{}, "codex readiness and holds"), errs: []string{`model-gateway: ERROR: Codex upstream-blocked (HTTP 403 since "2026-12-03T00:00:00.000Z"): "organization disabled"`},
 		},
-		"success: the node upstream unavailability record with the runbook is accepted": {
+		"success: the node upstream unavailability record with Node advice is accepted": {
 			facts: unavailable, expect: advice(docLstTCell{}, "codex readiness and holds"),
-			errs:   []string{`model-gateway: ERROR: Codex upstream-unavailable (HTTP 503 since "2026-12-05T10:00:00.000Z"); dispatch holds until "2026-12-05T10:00:30.000Z"; remedy: Follow the offline migration runbook.`},
+			errs:   []string{`model-gateway: ERROR: Codex upstream-unavailable (HTTP 503 since "2026-12-05T10:00:00.000Z"); dispatch holds until "2026-12-05T10:00:30.000Z"; remedy: Migration is unavailable; keep using the Node plugin.`},
 			accept: true,
 		},
 		"error: an upstream unavailability record with other times is rejected": {
 			facts: unavailable, expect: advice(docLstTCell{}, "codex readiness and holds"),
-			errs: []string{`model-gateway: ERROR: Codex upstream-unavailable (HTTP 503 since "2026-12-05T10:00:01.000Z"); dispatch holds until "2026-12-05T10:00:30.000Z"; remedy: Follow the offline migration runbook.`},
+			errs: []string{`model-gateway: ERROR: Codex upstream-unavailable (HTTP 503 since "2026-12-05T10:00:01.000Z"); dispatch holds until "2026-12-05T10:00:30.000Z"; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
-		"success: the node hosts record with the runbook is accepted": {
+		"success: the node hosts record with Node advice is accepted": {
 			facts: nodeNone, expect: wiring(docLstTCell{hostsBlock: true}, "hosts block"),
-			errs: []string{`model-gateway: ERROR: Node-managed hosts block in "/fixture/hosts"; remedy: Follow the offline migration runbook.`}, accept: true,
+			errs: []string{`model-gateway: ERROR: Node-managed hosts block in "/fixture/hosts"; remedy: Migration is unavailable; keep using the Node plugin.`}, accept: true,
 		},
 		"error: the node remote-control command is not an alternate hosts action": {
 			facts: nodeNone, expect: wiring(docLstTCell{hostsBlock: true}, "hosts block"),
@@ -2948,9 +2954,9 @@ func TestDoctorRowOracleControls(t *testing.T) {
 			facts: nodeNone, expect: wiring(docLstTCell{hostsBlock: true}, "hosts block"),
 			errs: []string{docCliTHostsBlockRemedy("/fixture/hosts")},
 		},
-		"success: the node unwired record with the runbook is accepted": {
+		"success: the node unwired record with Node advice is accepted": {
 			facts: nodeNone, expect: wiring(docLstTCell{unwired: true}, "unwired"),
-			errs: []string{"model-gateway: ERROR: wiring is not configured; remedy: Follow the offline migration runbook."}, accept: true,
+			errs: []string{"model-gateway: ERROR: wiring is not configured; remedy: Migration is unavailable; keep using the Node plugin."}, accept: true,
 		},
 		"error: today's unwired record with its env write on the node listener is rejected": {
 			facts: nodeNone, expect: wiring(docLstTCell{unwired: true}, "unwired"),
@@ -2969,14 +2975,14 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"error: a mode conflict record with the two locations exchanged is rejected": {
 			facts: nodeNone, expect: fileMode,
-			errs: []string{`model-gateway: ERROR: effective "user settings.json" uses legacy mode, but shadowed "project settings.local.json" uses default mode; remedy: Follow the offline migration runbook.`},
+			errs: []string{`model-gateway: ERROR: effective "user settings.json" uses legacy mode, but shadowed "project settings.local.json" uses default mode; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"success: the process-winner shell correction is accepted on the node listener": {
 			facts: nodeNone, expect: processMode, errs: []string{docLstTCtlProcMode}, accept: true,
 		},
 		"error: a runbook record instead of the process-winner shell correction is rejected": {
 			facts: nodeNone, expect: processMode,
-			errs: []string{`model-gateway: ERROR: effective "process env ANTHROPIC_BASE_URL" uses default mode, but shadowed "project settings.local.json" uses legacy mode; remedy: Follow the offline migration runbook.`},
+			errs: []string{`model-gateway: ERROR: effective "process env ANTHROPIC_BASE_URL" uses default mode, but shadowed "project settings.local.json" uses legacy mode; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"error: a malformed effective record after the process-winner shell correction is rejected": {
 			facts: nodeNone, expect: processMode,
@@ -3014,23 +3020,23 @@ func TestDoctorRowOracleControls(t *testing.T) {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTRolledBack), expect: projectURL,
 			errs: []string{docLstTCtlURL + "Remove the hosts block first, then run node " + docLstTCtlScript + " env --write-project."}, accept: true,
 		},
-		"success: a file URL after a go commit gives the runbook alternative": {
+		"success: a file URL after a go commit advises leaving files unchanged and inspecting history": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTCommitted), expect: projectURL,
-			errs: []string{docLstTCtlURL + "Remove the hosts block first, then follow the offline migration runbook."}, accept: true,
+			errs: []string{docLstTCtlURL + docLstTKeepFilesAdvice}, accept: true,
 		},
 		"error: the node settings command after a go commit is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTCommitted), expect: projectURL,
 			errs: []string{docLstTCtlURL + "Remove the hosts block first, then run node " + docLstTCtlScript + " env --write-project."},
 		},
-		"success: a file URL with an unreadable history gives the runbook alternative": {
+		"success: a file URL with an unreadable history advises leaving files unchanged and inspecting history": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTUnreadable), expect: projectURL,
-			errs: []string{docLstTCtlURL + "Remove the hosts block first, then follow the offline migration runbook."}, accept: true,
+			errs: []string{docLstTCtlURL + docLstTKeepFilesAdvice}, accept: true,
 		},
 		"success: the process environment URL keeps its shell remedy on the node listener": {
 			facts: nodeNone, expect: processURL, errs: []string{docCliTLegacyProcessRemedy}, accept: true,
 		},
 		"error: a runbook action on the process environment URL is rejected": {
-			facts: nodeNone, expect: processURL, errs: []string{"model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in process env; remedy: Follow the offline migration runbook."},
+			facts: nodeNone, expect: processURL, errs: []string{"model-gateway: ERROR: legacy ANTHROPIC_BASE_URL in process env; remedy: Migration is unavailable; keep using the Node plugin."},
 		},
 		"error: the process environment URL does not stand in for a file URL finding": {
 			facts: nodeNone, expect: projectURL, errs: []string{docCliTLegacyProcessRemedy},
@@ -3089,7 +3095,7 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"error: a version verdict on a waived node listener is rejected": {
 			facts: nodeNone, expect: comparisons(docLstTCell{waived: true}),
-			log: []string{docLstTNodeNoJournal, docLstTVersionNA, docLstTPolicyNA, `model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Follow the offline migration runbook.`},
+			log: []string{docLstTNodeNoJournal, docLstTVersionNA, docLstTPolicyNA, `model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"error: the old pre-migration policy note on a waived node listener is rejected": {
 			facts: nodeNone, expect: comparisons(docLstTCell{waived: true}),
@@ -3105,24 +3111,24 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"success: the node version and policy failures are accepted": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: comparisons(docLstTCell{versionFail: true, policyFail: true}),
-			log:    []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Follow the offline migration runbook.`},
-			errs:   []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Follow the offline migration runbook.`},
+			log:    []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Migration is unavailable; keep using the Node plugin.`},
+			errs:   []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Migration is unavailable; keep using the Node plugin.`},
 			accept: true,
 		},
 		"error: a waiver on a node listener that keeps its comparisons is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: comparisons(docLstTCell{versionFail: true, policyFail: true}),
-			log:  []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Follow the offline migration runbook.`, docLstTVersionNA},
-			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Follow the offline migration runbook.`},
+			log:  []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Migration is unavailable; keep using the Node plugin.`, docLstTVersionNA},
+			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"error: a node policy failure with missing and extra exchanged is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: comparisons(docLstTCell{versionFail: true, policyFail: true}),
-			log:  []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Follow the offline migration runbook.`},
-			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; extra: "claude-gpt-6-astra[1m]"; remedy: Follow the offline migration runbook.`},
+			log:  []string{`model-gateway: VERSION MISMATCH: CLI "1.2.3", serving shim "0.56.3"; remedy: Migration is unavailable; keep using the Node plugin.`},
+			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; extra: "claude-gpt-6-astra[1m]"; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"error: today's version record with the stable ensure on the node listener is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTForward), expect: comparisons(docLstTCell{versionFail: true, policyFail: true}),
 			log:  []string{`model-gateway: VERSION MISMATCH: CLI 1.2.3, serving shim 0.56.3. Run "/fixture/bin/model-gateway" ensure to replace the stale supervisor.`},
-			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Follow the offline migration runbook.`},
+			errs: []string{`model-gateway: FAIL: live shim model ids differ from policy; missing: "claude-gpt-6-astra[1m]"; extra: "claude-gpt-6-astra, claude-legacy/pre-migration-only[1m]"; remedy: Migration is unavailable; keep using the Node plugin.`},
 		},
 		"success: the same-listener node identity is accepted": {
 			facts: nodeNone, expect: holder, log: []string{docLstTCtlIdentity}, accept: true,
@@ -3195,12 +3201,12 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"success: a node listener with an unreadable migration root gets the shared record and its companion": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTUnreadable), expect: history,
-			errs:   []string{docLstTCtlRootH, "model-gateway: ERROR: legacy-node on :18764 while the migration history cannot be read; remedy: Stop the Node gateway by following the offline migration runbook. Inspect the history."},
+			errs:   []string{docLstTCtlRootH, docLstTCtlRootNode},
 			accept: true,
 		},
 		"error: the node companion without the shared record is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTUnreadable), expect: history,
-			errs: []string{"model-gateway: ERROR: legacy-node on :18764 while the migration history cannot be read; remedy: Stop the Node gateway by following the offline migration runbook. Inspect the history."},
+			errs: []string{docLstTCtlRootNode},
 		},
 		"error: a direct node stop command in the companion is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTUnreadable), expect: history,
@@ -3208,7 +3214,7 @@ func TestDoctorRowOracleControls(t *testing.T) {
 		},
 		"error: the node companion on a corrupt manifest is rejected": {
 			facts: docLstTControlFacts(docLstTNodeSame, docLstTInvalid), expect: history,
-			errs: []string{docLstTCtlHistory, "model-gateway: ERROR: legacy-node on :18764 while the migration history cannot be read; remedy: Stop the Node gateway by following the offline migration runbook. Inspect the history."},
+			errs: []string{docLstTCtlHistory, docLstTCtlRootNode},
 		},
 		"success: the pin inventory failure with its registry path and an opaque cause is accepted": {
 			facts: ownedReady, expect: pinInventory,

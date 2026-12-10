@@ -27,7 +27,7 @@ import (
 )
 
 func docCliTHostsBlockRemedy(hostsFile string) string {
-	return "model-gateway: ERROR: Node-managed hosts block in " + hostsFile + "; run the Node gateway's remote-control disable --confirm before stopping it, or remove the marked block by hand."
+	return "model-gateway: ERROR: Node-managed hosts block in " + hostsFile + "; remove the marked block by hand."
 }
 
 func docCliTLegacyFileRemedy(file, state, scope string) string {
@@ -192,6 +192,7 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 			}
 
 			res := docLstTResult{code: code, log: f.log.String(), errs: f.errs.String()}
+			e := docLstTExpect{code: tt.wantCode}.with(docLstTLog, tt.wantLogLines...)
 			errLines := res.lines(docLstTErr)
 			last := -1
 			for _, want := range wantErrLines {
@@ -204,8 +205,10 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 				default:
 					last = i
 				}
+				if strings.HasPrefix(want, docLstTHeadHosts) {
+					e = e.also(docLstTExact("managed hosts finding", docLstTHeadHosts, docLstTErr, 1, want))
+				}
 			}
-			e := docLstTExpect{code: tt.wantCode}.with(docLstTLog, tt.wantLogLines...)
 			for _, head := range forbidErrHeads {
 				e = e.also(docLstTNone("finding "+strconv.Quote(head), head, docLstTErr))
 			}
@@ -223,8 +226,8 @@ func TestDoctorLegacyMatrix(t *testing.T) {
 // the port as a real process, against each migration history. Only a proven legacy Node listener changes doctor's
 // result: sampled on the very port it holds (the worker port unset or equal to the public port), with no journal or
 // after a completed rollback, it waives the two installed-Go comparisons and only those two; in every other cell it
-// keeps every predicate and adds its legacy diagnostic, every failing line given for it carries a command running its
-// entry point or the offline migration runbook by name, and no line advises a Go-writing command; where both
+// keeps every predicate and adds its legacy diagnostic. Its remedies keep the Node plugin in use or direct the
+// operator to inspect conflicting history without changing files; no line advises a Go-writing command. Where both
 // comparisons are not applicable neither gives a verdict, PASS or FAIL. An owned supervisor, another install, an unidentified holder, an
 // inconclusive sample and a vacant port are judged as today, with today's remedies: the source's failure conditions,
 // the legacy findings and the journal diagnostics decide. An unfinished journal is reported with its phase whatever
@@ -468,6 +471,154 @@ func TestDoctorListenerJournalApplicability(t *testing.T) {
 				return
 			}
 			w.checkCell(t, res, tt.want)
+		})
+	}
+}
+
+func TestDoctorLegacyURLAdviceWithoutListener(t *testing.T) {
+	tests := map[string]struct {
+		journal           docLstTJournal
+		source            string
+		invalidWorkerPort bool
+		keepFiles         bool
+	}{
+		"error: unfinished history protects project settings on a vacant port": {
+			journal: docLstTForward, source: "project", keepFiles: true,
+		},
+		"error: unfinished history protects project settings when the status sample fails": {
+			journal: docLstTForward, source: "project", invalidWorkerPort: true, keepFiles: true,
+		},
+		"error: unreadable history protects user settings on a vacant port": {
+			journal: docLstTUnreadable, source: "user", keepFiles: true,
+		},
+		"error: absent history keeps the ordinary project settings remedy": {
+			journal: docLstTNoJournal, source: "project",
+		},
+		"error: unfinished history keeps the shell remedy for a process URL": {
+			journal: docLstTForward, source: "env",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			w := docLstTArrange(t, docLstTSceneOf(docLstTVacant, tt.journal))
+			if tt.invalidWorkerPort {
+				w.f.env["CODEX_GATEWAY_WORKER_PORT"] = "65536"
+			}
+
+			wantURL := docCliTLegacyProcessRemedy
+			if tt.source == "env" {
+				w.f.env["ANTHROPIC_BASE_URL"] = docCliTLegacyURL
+			} else {
+				settings := w.f.localSettingsPath()
+				if tt.source == "user" {
+					// Remove the fixture's higher-precedence URL so user settings are effective.
+					docCliTWriteFile(t, settings, "{}\n", 0o600)
+					settings = w.f.userSettingsPath()
+				}
+				docCliTWriteFile(t, settings, docCliTSettingsJSON(docCliTLegacyURL), 0o600)
+				if tt.keepFiles {
+					wantURL = docLstTHeadURL + docLstTQ(settings) + " [effective]" + docLstTRemedy + docLstTKeepFilesAdvice
+				} else {
+					wantURL = docCliTLegacyFileRemedy(settings, "effective", tt.source)
+				}
+			}
+
+			res, ok := w.run(t)
+			if !ok {
+				return
+			}
+			e := docLstTExpect{code: 1}.also(docLstTExact("legacy URL", docLstTHeadURL, docLstTErr, 1, wantURL))
+			e = e.also(w.facts().historyFamilies()...)
+			if tt.keepFiles && tt.journal == docLstTForward {
+				e = e.with(docLstTLog, docLstTJournalForward)
+			}
+			if tt.invalidWorkerPort {
+				e = e.with(docLstTErr, "model-gateway: model-gateway: CODEX_GATEWAY_WORKER_PORT is not a valid port")
+			}
+			docLstTAssert(t, res, e)
+
+			if tt.journal != docLstTNoJournal {
+				for _, stream := range [...]docLstTStream{docLstTLog, docLstTErr} {
+					for _, line := range res.lines(stream) {
+						if strings.Contains(line, "env --write-") || strings.Contains(line, "env --remove") {
+							t.Errorf("%s advises a settings change while migration history is unresolved: %q", stream, line)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorWiringAdviceWithoutListener(t *testing.T) {
+	tests := map[string]struct {
+		journal  docLstTJournal
+		conflict bool
+	}{
+		"error: unfinished history protects both files in a mode conflict": {
+			journal: docLstTForward, conflict: true,
+		},
+		"error: unreadable history protects unconfigured wiring": {
+			journal: docLstTUnreadable,
+		},
+		"error: absent history keeps the ordinary mode conflict remedy": {
+			journal: docLstTNoJournal, conflict: true,
+		},
+		"error: absent history keeps the ordinary unconfigured wiring remedy": {
+			journal: docLstTNoJournal,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			w := docLstTArrange(t, docLstTSceneOf(docLstTVacant, tt.journal))
+			protect := tt.journal != docLstTNoJournal
+			var wantMode, wantURL, wantUnwired string
+			if tt.conflict {
+				settings := w.f.userSettingsPath()
+				docCliTWriteFile(t, settings, docCliTSettingsJSON(docCliTLegacyURL), 0o600)
+				if protect {
+					wantMode = docLstTHeadMode + "project settings.local.json uses default mode, but shadowed user settings.json uses legacy mode" + docLstTRemedy + docLstTKeepFilesAdvice
+					wantURL = docLstTHeadURL + docLstTQ(settings) + " [shadowed]" + docLstTRemedy + docLstTKeepFilesAdvice
+				} else {
+					wantMode = w.facts().modeRecord(docLstTFileWinsMode)
+					wantURL = docCliTLegacyFileRemedy(settings, "shadowed", "user")
+				}
+			} else {
+				docCliTWriteFile(t, w.f.localSettingsPath(), "{}\n", 0o600)
+				if protect {
+					wantUnwired = docLstTHeadUnwired + docLstTRemedy + docLstTKeepFilesAdvice
+				} else {
+					wantUnwired = docLstTHeadUnwired + ". Run /model-gateway:model-gateway, then use its env --write-project command and restart Claude Code."
+				}
+			}
+
+			res, ok := w.run(t)
+			if !ok {
+				return
+			}
+			e := docLstTExpect{code: 1}.also(w.facts().historyFamilies()...).also(
+				docLstTOneIf(tt.conflict, "mode conflict", docLstTHeadMode, docLstTErr, wantMode),
+				docLstTOneIf(tt.conflict, "legacy URL", docLstTHeadURL, docLstTErr, wantURL),
+				docLstTOneIf(!tt.conflict, "unconfigured wiring", docLstTHeadUnwired, docLstTErr, wantUnwired),
+			)
+			docLstTAssert(t, res, e)
+
+			if tt.conflict {
+				lines := res.lines(docLstTErr)
+				mode, legacyURL := slices.Index(lines, wantMode), slices.Index(lines, wantURL)
+				if mode >= 0 && legacyURL >= 0 && mode >= legacyURL {
+					t.Errorf("mode conflict must precede the legacy URL finding:\n%s", res.errs)
+				}
+			}
+			if protect {
+				for _, stream := range [...]docLstTStream{docLstTLog, docLstTErr} {
+					for _, line := range res.lines(stream) {
+						if strings.Contains(line, "env --write-") || strings.Contains(line, "env --remove") || strings.Contains(line, "remove ANTHROPIC_BASE_URL from ") {
+							t.Errorf("%s advises a settings change while migration history is unresolved: %q", stream, line)
+						}
+					}
+				}
+			}
 		})
 	}
 }

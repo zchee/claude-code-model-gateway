@@ -82,9 +82,8 @@ func hookMigrateTNewWorld(t *testing.T) *hookMigrateTWorld {
 	}
 }
 
-func (w *hookMigrateTWorld) run(argv ...string) (int, string, string) {
-	var stdout, stderr bytes.Buffer
-	proc := cli.Process{
+func (w *hookMigrateTWorld) process() cli.Process {
+	return cli.Process{
 		Lookup: func(name string) (string, bool) {
 			v, ok := w.env[name]
 			return v, ok
@@ -100,7 +99,18 @@ func (w *hookMigrateTWorld) run(argv ...string) (int, string, string) {
 		Cwd:        func() (string, error) { return w.project, nil },
 		Executable: func() (string, error) { return w.exe, nil },
 	}
-	code := cli.RunProcess(argv, strings.NewReader(""), &stdout, &stderr, proc)
+}
+
+func (w *hookMigrateTWorld) run(argv ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	code := cli.RunProcess(argv, strings.NewReader(""), &stdout, &stderr, w.process())
+	return code, stdout.String(), stderr.String()
+}
+
+func (w *hookMigrateTWorld) runHistoricalMigration(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := cli.RunHistoricalMigrationForTest(t.Context(), args, &stdout, &stderr, w.process())
 	return code, stdout.String(), stderr.String()
 }
 
@@ -253,7 +263,7 @@ func TestHookSessionStartCLI(t *testing.T) {
 				}
 			},
 		},
-		"error: uncommitted legacy home refuses with migrate guidance": {
+		"error: uncommitted legacy home advises keeping the Node plugin": {
 			argv: []string{"model-gateway", "hook", "session-start"},
 			setup: func(t *testing.T, w *hookMigrateTWorld) {
 				t.Helper()
@@ -264,7 +274,7 @@ func TestHookSessionStartCLI(t *testing.T) {
 				if code != 1 {
 					t.Errorf("exit code = %d, want 1", code)
 				}
-				if diff := gocmp.Diff("model-gateway: legacy installation; run migrate.\n", stderr); diff != "" {
+				if diff := gocmp.Diff("model-gateway: legacy installation detected; keep using the Node plugin.\n", stderr); diff != "" {
 					t.Errorf("stderr mismatch (-want +got):\n%s", diff)
 				}
 				if stdout != "" {
@@ -392,7 +402,7 @@ func TestMigrateCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		code, _, stderr := w.run("model-gateway", "migrate", "--keep-stopped")
+		code, _, stderr := w.runHistoricalMigration(t, "--keep-stopped")
 		if code == 0 {
 			t.Fatalf("expected non-zero refusal exit with managed hosts block, stderr=%q", stderr)
 		}
@@ -487,7 +497,7 @@ func TestMigrateCLI(t *testing.T) {
 `
 		hookMigrateTWriteFile(t, userSettingsPath, []byte(beforeSettings), 0o600)
 
-		code, stdout, stderr := w.run("model-gateway", "migrate", "--keep-stopped")
+		code, stdout, stderr := w.runHistoricalMigration(t, "--keep-stopped")
 		if code != 0 {
 			t.Fatalf("migrate --keep-stopped failed (code=%d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 		}
@@ -565,7 +575,7 @@ func TestMigrateCLI(t *testing.T) {
 			t.Errorf("journal missing done commit event:\n%s", string(eventsRaw))
 		}
 
-		rbCode, rbStdout, rbStderr := w.run("model-gateway", "migrate", "--rollback")
+		rbCode, rbStdout, rbStderr := w.runHistoricalMigration(t, "--rollback")
 		if rbCode != 0 {
 			t.Fatalf("migrate --rollback failed (code=%d)\nstdout:\n%s\nstderr:\n%s", rbCode, rbStdout, rbStderr)
 		}

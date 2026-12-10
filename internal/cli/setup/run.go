@@ -36,6 +36,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/pins"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
@@ -99,7 +100,7 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 		return 1
 	}
 	if !eligible {
-		writePrefixedError(errOut, errors.New("model-gateway: legacy installation detected; run migrate"))
+		writePrefixedText(errOut, migrate.LegacyInstallationMessage)
 		return 1
 	}
 	if cfg.stateDir == anchor.GatewayPath() && anchor.Gateway() == nil {

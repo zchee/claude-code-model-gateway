@@ -1,4 +1,4 @@
-# On a legacy home without committed migration, env mutating operations refuse without writing and say "run migrate".
+# On a legacy home without committed migration, mutating env operations refuse without writing and advise keeping the Node plugin.
 
 write-template ${HOME}/.claude/plugins/installed_plugins.json legacy_registry.json
 write-template ${PROJECT}/.claude/settings.local.json initial_local.json
@@ -8,34 +8,37 @@ snap pre ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${
 
 ! model-gateway env --write-project
 want-exit 1
-! stdout .
-stderr '^model-gateway: legacy installation detected; run migrate$'
+cmp stdout $WORK/empty.stdout
+cmp stderr $WORK/legacy.stderr
 snap-check pre
 
 ! model-gateway env --write-user
 want-exit 1
-! stdout .
-stderr '^model-gateway: legacy installation detected; run migrate$'
+cmp stdout $WORK/empty.stdout
+cmp stderr $WORK/legacy.stderr
 snap-check pre
 
 ! model-gateway env --write-user --reconcile
 want-exit 1
-! stdout .
-stderr '^model-gateway: legacy installation detected; run migrate$'
+cmp stdout $WORK/empty.stdout
+cmp stderr $WORK/legacy.stderr
 snap-check pre
 
 ! model-gateway env --remove
 want-exit 1
-! stdout .
-stderr '^model-gateway: legacy installation detected; run migrate$'
+cmp stdout $WORK/empty.stdout
+cmp stderr $WORK/legacy.stderr
 snap-check pre
 
 ! model-gateway env --remove --write-user
 want-exit 1
-! stdout .
-stderr '^model-gateway: legacy installation detected; run migrate$'
+cmp stdout $WORK/empty.stdout
+cmp stderr $WORK/legacy.stderr
 snap-check pre
 
+-- empty.stdout --
+-- legacy.stderr --
+model-gateway: legacy installation detected; keep using the Node plugin.
 -- legacy_registry.json --
 {"plugins":{"model-gateway@eigenwise-toolshed":[{"version":"0.52.0","scope":"user","installPath":"/installs/0.52.0"}]}}
 -- initial_local.json --

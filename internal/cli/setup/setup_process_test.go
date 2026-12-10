@@ -46,6 +46,7 @@ func TestSetupLegacyPreflight(t *testing.T) {
 	tests := map[string]struct {
 		prepare   func(t *testing.T, f *setupCliTFixture)
 		wantErr   string
+		exactErr  bool
 		wantPass  bool
 		wantNoDir bool
 	}{
@@ -53,7 +54,8 @@ func TestSetupLegacyPreflight(t *testing.T) {
 			prepare: func(t *testing.T, f *setupCliTFixture) {
 				f.writeLegacyRegistry(t)
 			},
-			wantErr:   "model-gateway: legacy installation detected; run migrate\n",
+			wantErr:   "model-gateway: legacy installation detected; keep using the Node plugin.\n",
+			exactErr:  true,
 			wantNoDir: true,
 		},
 		"success: legacy URL alone without legacy installation passes preflight": {
@@ -116,7 +118,14 @@ func TestSetupLegacyPreflight(t *testing.T) {
 			if diff := gocmp.Diff("", f.log.String()); diff != "" {
 				t.Errorf("stdout log must stay empty on preflight refusal (-want +got):\n%s", diff)
 			}
-			if !strings.HasPrefix(f.errs.String(), tt.wantErr) {
+			if diff := gocmp.Diff("", f.output.String()); diff != "" {
+				t.Errorf("stdout output must stay empty on preflight refusal (-want +got):\n%s", diff)
+			}
+			if tt.exactErr {
+				if diff := gocmp.Diff(tt.wantErr, f.errs.String()); diff != "" {
+					t.Errorf("stderr mismatch (-want +got):\n%s", diff)
+				}
+			} else if !strings.HasPrefix(f.errs.String(), tt.wantErr) {
 				t.Errorf("stderr = %q; want prefix %q", f.errs.String(), tt.wantErr)
 			}
 			if staged.Load() || started.Load() {

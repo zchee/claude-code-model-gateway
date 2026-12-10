@@ -24,6 +24,12 @@ jobs:
       TMPDIR: /tmp
       APPROVED_SHA: ${{ inputs.approved_sha }}
     steps:
+      - name: Refuse unavailable migration rehearsal
+        id: availability
+        shell: bash
+        run: |
+          printf '%s\n' 'Migration rehearsal cannot run because the public migrate command is unavailable.' >&2
+          exit 1
       - name: Prepare fallback status marker
         shell: bash
         run: |
@@ -155,7 +161,7 @@ jobs:
           rm -rf -- "$obs"
           mv -T -- "$evidence" "$upload/verified"
       - name: Upload fallback rehearsal status
-        if: ${{ always() && (job.status != 'success' || cancelled() || steps.promote.outcome != 'success') }}
+        if: ${{ always() && steps.availability.outcome == 'success' && (job.status != 'success' || cancelled() || steps.promote.outcome != 'success') }}
         uses: actions/upload-artifact@v7
         with:
           name: migration-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}

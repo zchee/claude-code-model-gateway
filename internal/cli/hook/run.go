@@ -41,7 +41,7 @@ func Run(ctx context.Context, args []string, publish func(context.Context) (stri
 		return 0
 	}
 	if errors.Is(err, migrate.ErrLegacy) {
-		_, _ = io.WriteString(stderr, "model-gateway: legacy installation; run migrate.\n")
+		_, _ = io.WriteString(stderr, migrate.LegacyInstallationMessage+"\n")
 		return 1
 	}
 	if path == "" {

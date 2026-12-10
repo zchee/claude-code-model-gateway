@@ -73,8 +73,8 @@ type Process struct {
 	Exit func(int)
 	// ObserveWorkerStartFence, when non-nil, observes worker start-fence phases for serve-shim.
 	ObserveWorkerStartFence func(serveshim.WorkerStartFencePhase, int)
-	// ObserveMigration, when non-nil, receives every checkpoint of a migrate run in each of its modes. Only code sets
-	// it; no option, environment variable or configuration does.
+	// ObserveMigration receives checkpoints from the historical migration engine when set by code.
+	// The public migrate command does not use it.
 	ObserveMigration engmigrate.EffectObserver
 }
 
@@ -393,7 +393,7 @@ func newRoot(name string, commands []sourceCommand, p Process) *cobra.Command {
 		}
 		root.AddCommand(cmd)
 	}
-	root.AddCommand(version.NewCommand(), completions.NewCommand(), newHookCommand(p), newMigrateCommand(p))
+	root.AddCommand(version.NewCommand(), completions.NewCommand(), newHookCommand(p), newMigrateCommand())
 	return root
 }
 

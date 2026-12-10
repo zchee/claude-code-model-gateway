@@ -37,7 +37,7 @@ import (
 
 const (
 	envCLITRestartLine   = "new Claude Code sessions now use this wiring. Restart Claude Code, then open /model to see the Codex rows.\n"
-	envCLITLegacyRefusal = "model-gateway: legacy installation detected; run migrate\n"
+	envCLITLegacyRefusal = "model-gateway: legacy installation detected; keep using the Node plugin.\n"
 
 	envCLITJournalOlder  = "20261101T000000.000000001Z"
 	envCLITJournalLatest = "20261128T060000.000000001Z"

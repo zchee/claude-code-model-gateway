@@ -499,11 +499,11 @@ func TestEnsureLegacyInstallAndURL(t *testing.T) {
 	}{
 		"error: uncommitted legacy install refuses in plain ensure with empty stdout": {
 			quiet:   false,
-			wantErr: "model-gateway: legacy installation detected; run migrate\n",
+			wantErr: "model-gateway: legacy installation detected; keep using the Node plugin.\n",
 		},
 		"error: uncommitted legacy install refuses in quiet ensure with empty stdout": {
 			quiet:   true,
-			wantErr: "model-gateway: legacy installation detected; run migrate\n",
+			wantErr: "model-gateway: legacy installation detected; keep using the Node plugin.\n",
 		},
 	}
 

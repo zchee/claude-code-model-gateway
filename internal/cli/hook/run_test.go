@@ -49,14 +49,14 @@ func TestHookRun(t *testing.T) {
 			args:       []string{"session-start"},
 			publishErr: migrate.ErrLegacy,
 			wantStatus: 1,
-			wantStderr: "model-gateway: legacy installation; run migrate.\n",
+			wantStderr: "model-gateway: legacy installation detected; keep using the Node plugin.\n",
 			wantCalls:  1,
 		},
 		"error: session-start refuses wrapped ErrLegacy and exits one": {
 			args:       []string{"session-start"},
 			publishErr: fmt.Errorf("check: %w", migrate.ErrLegacy),
 			wantStatus: 1,
-			wantStderr: "model-gateway: legacy installation; run migrate.\n",
+			wantStderr: "model-gateway: legacy installation detected; keep using the Node plugin.\n",
 			wantCalls:  1,
 		},
 		"error: session-start reports failing path without leaking lock error": {

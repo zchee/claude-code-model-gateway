@@ -57,7 +57,7 @@ const (
 type legacyInstallationError struct{}
 
 func (legacyInstallationError) Error() string {
-	return "model-gateway: legacy installation detected; run migrate"
+	return migrate.LegacyInstallationMessage
 }
 
 func (legacyInstallationError) Unwrap() error { return migrate.ErrLegacy }
