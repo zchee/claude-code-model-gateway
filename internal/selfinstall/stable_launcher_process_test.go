@@ -281,24 +281,34 @@ func slTRunRecord(t *testing.T, sb slTSandbox, script string, args []string, std
 	return out
 }
 
-// slTRegistrationObserver observes the real launcher's registration without replacing the signal callback.
+// slTRegistrationObserver observes the launchers' direct process.on calls without replacing the signal callback.
 const slTRegistrationObserver = `'use strict';
 const fs = require('node:fs');
 const signal = %q;
 const fd = %d;
 const marker = Buffer.from('registered:' + signal + '\n');
+const onDescriptor = Object.getOwnPropertyDescriptor(process, 'on');
 const on = process.on;
-process.on = function (event, listener) {
+function observeRegistration(event, listener) {
   const result = Reflect.apply(on, this, arguments);
   if (this === process && event === signal && process.listeners(event).includes(listener)) {
-    process.on = on;
+    if (onDescriptor === undefined) {
+      delete process.on;
+    } else {
+      Object.defineProperty(process, 'on', onDescriptor);
+    }
     if (fs.writeSync(fd, marker, 0, marker.length) !== marker.length) {
       throw new Error('short write of launcher registration marker');
     }
     fs.closeSync(fd);
   }
   return result;
-};
+}
+Object.defineProperty(process, 'on', {
+  configurable: onDescriptor?.configurable ?? true,
+  writable: true,
+  value: observeRegistration,
+});
 `
 
 func slTReadChildReady(stdout *bufio.Reader) error {

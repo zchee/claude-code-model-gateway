@@ -34,10 +34,11 @@ func TestLauncherForwardReadiness(t *testing.T) {
 	const ready = "ready\n"
 	const marker = "registered:SIGTERM\n"
 	type outcome struct {
-		Authorized   bool
-		Error        string
-		GateWrites   []string
-		MarkerUnread int
+		Authorized            bool
+		Error                 string
+		GateWrites            []string
+		MarkerUnreadAtRelease int
+		MarkerUnread          int
 	}
 	tests := map[string]struct {
 		child, registration string
@@ -47,7 +48,7 @@ func TestLauncherForwardReadiness(t *testing.T) {
 	}{
 		"success: gated readiness authorizes the requested signal after release": {
 			child: ready, registration: marker, gated: true,
-			want: outcome{Authorized: true, GateWrites: []string{"R"}},
+			want: outcome{Authorized: true, GateWrites: []string{"R"}, MarkerUnreadAtRelease: len(marker)},
 		},
 		"success: ungated readiness also authorizes only after registration": {
 			child: ready, registration: marker,
@@ -85,6 +86,7 @@ func TestLauncherForwardReadiness(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			var got outcome
+			registration := strings.NewReader(tt.registration)
 			var gate io.Writer
 			if tt.gated {
 				gate = slTGateWrite(func(p []byte) (int, error) {
@@ -92,10 +94,10 @@ func TestLauncherForwardReadiness(t *testing.T) {
 					if tt.shortWrite || tt.gateErr != nil {
 						return 0, tt.gateErr
 					}
+					got.MarkerUnreadAtRelease = registration.Len()
 					return len(p), nil
 				})
 			}
-			registration := strings.NewReader(tt.registration)
 			err := slTForwardReady(bufio.NewReader(strings.NewReader(tt.child)), registration, gate, "SIGTERM")
 			got.Authorized = err == nil
 			if err != nil {
