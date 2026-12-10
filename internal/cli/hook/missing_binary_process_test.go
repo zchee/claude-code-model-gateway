@@ -39,7 +39,7 @@ import (
 )
 
 // hookaTColdLine is the one SessionStart object the wrapper prints without a stable binary.
-const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup."}}` + "\n"
+const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built."}}` + "\n"
 
 // hookaTSandboxDir names every row's sandbox root below its temporary directory. A
 // space and an apostrophe in every fixture path break unquoted or re-quoted paths.

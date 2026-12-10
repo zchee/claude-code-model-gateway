@@ -337,7 +337,7 @@ func TestColdInstallPath(t *testing.T) {
 		}
 		return stdout
 	}()
-	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup."}}`
+	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built."}}`
 	if diff := gocmp.Diff(wantSessionStartJSON, strings.TrimSuffix(hookOut, "\n")); diff != "" {
 		t.Fatalf("cold session-start.sh output mismatch (-want +got):\n%s", diff)
 	}

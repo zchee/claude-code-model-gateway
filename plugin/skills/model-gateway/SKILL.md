@@ -113,7 +113,7 @@ picker cache: wiring and new model rows still need a full restart of Claude Code
 
 The plugin's hook only publishes files. The shell wrapper requires a clean absolute `HOME` and a regular
 executable at the expected path. Otherwise it prints one JSON notice and exits 0:
-`Model Gateway binary is missing. Build claude-model-gateway from a local checkout, then run claude-model-gateway setup.`
+`Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built.`
 If the home uses Node, keep using Node rather than following the fresh-install guidance. When the wrapper runs
 the Go hook, it checks eligibility, creates missing compatibility launchers and publishes the Sidequest
 breadcrumb when it has a valid `model-gateway` manifest matching the running version. Matching launchers and
