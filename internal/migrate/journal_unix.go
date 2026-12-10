@@ -78,16 +78,16 @@ func openAnchoredMigrationRoot(anchor *configanchor.Anchor) (*migrationRoot, boo
 	if err := anchor.Check(); err != nil {
 		return nil, false, err
 	}
-	state := anchor.Gateway()
+	state := anchor.LegacyGateway()
 	if state == nil {
 		return nil, false, nil
 	}
 	fd := int(state.Fd())
 	defer runtime.KeepAlive(state)
-	if err := checkOwned(fd, anchor.GatewayPath(), unix.S_IFDIR, 0, 0); err != nil {
+	if err := checkOwned(fd, anchor.LegacyGatewayPath(), unix.S_IFDIR, 0, 0); err != nil {
 		return nil, false, err
 	}
-	return openMigrationRootAt(fd, anchor.GatewayPath())
+	return openMigrationRootAt(fd, anchor.LegacyGatewayPath())
 }
 
 func openMigrationRootAt(state int, stateDir string) (*migrationRoot, bool, error) {

@@ -107,7 +107,7 @@ func scanHistory(stateDir string, scopes ...*migrationStorage) (historySummary, 
 	} else {
 		root, found, err = openAnchoredMigrationRoot(storage.anchor)
 		if found {
-			storage.dirs[rootPath] = &migrationDirectory{file: root.dir, parent: storage.anchor.Gateway(), name: migrationDirName}
+			storage.dirs[rootPath] = &migrationDirectory{file: root.dir, parent: storage.anchor.LegacyGateway(), name: migrationDirName}
 			err = storage.check()
 		}
 	}

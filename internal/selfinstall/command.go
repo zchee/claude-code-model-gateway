@@ -18,11 +18,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -69,6 +71,8 @@ var (
 
 type homeLockKey struct{}
 
+type beforeLauncherCreateKey struct{}
+
 // prefixedPathError formats a fixed diagnostic prefix followed directly by the failing path while preserving the
 // underlying *fs.PathError in its unwrap chain.
 type prefixedPathError struct {
@@ -87,14 +91,15 @@ func (e *prefixedPathError) Error() string {
 // Unwrap returns the wrapped *fs.PathError.
 func (e *prefixedPathError) Unwrap() error { return e.err }
 
-// Eligible returns the validated journal predicate for the stable home without writing anything.
+// Eligible checks legacy history, registries and launchers without writing anything.
 func Eligible(resolver paths.Resolver) (bool, error) {
 	anchor, err := observeHome(resolver)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = anchor.Close() }()
-	return eligibleAt(context.Background(), resolver, anchor)
+	allowed, _, err := eligibleAt(context.Background(), resolver, anchor)
+	return allowed, err
 }
 
 // EligibleIn checks a scoped observation when the caller will continue using it.
@@ -104,7 +109,8 @@ func EligibleIn(ctx context.Context, resolver paths.Resolver) (bool, error) {
 		return false, err
 	}
 	if anchor := configanchor.From(ctx, gatewayHome); anchor != nil {
-		return eligibleAt(ctx, resolver, anchor)
+		allowed, _, err := eligibleAt(ctx, resolver, anchor)
+		return allowed, err
 	}
 	return Eligible(resolver)
 }
@@ -141,33 +147,39 @@ func InitializeHome(ctx context.Context, anchor *configanchor.Anchor) (err error
 	return anchor.Initialize()
 }
 
-func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanchor.Anchor) (bool, error) {
-	gatewayHome := anchor.GatewayPath()
-	allowedIfLegacy, err := migrate.AnchoredPublisherAllowed(ctx, anchor, true)
+func historyPermitsPublication(ctx context.Context, anchor *configanchor.Anchor) (bool, error) {
+	allowed, err := migrate.HistoryPermitsPublication(ctx, anchor)
 	if err != nil {
-		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
+		return false, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
 	}
-	if allowedIfLegacy {
-		return true, nil
+	return allowed, nil
+}
+
+func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanchor.Anchor) (bool, []registryObservation, error) {
+	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil || !allowed {
+		return false, nil, err
 	}
-	allowedIfFresh, err := migrate.AnchoredPublisherAllowed(ctx, anchor, false)
-	if err != nil {
-		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
-	}
-	if !allowedIfFresh {
-		return false, nil
-	}
-	legacy, legacyErr := detectLegacyInstallation(resolver, gatewayHome)
+	registries, registryLegacy, registryErr := observeRegistries(ctx, resolver)
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	// Resolving the legacy registries can invoke a collaborator. Decide on
-	// history again before trusting the result, even if H, C and G did not move.
-	allowed, err := migrate.AnchoredPublisherAllowed(ctx, anchor, legacy)
-	if err != nil {
-		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: err}
+	if err := anchor.Check(); err != nil {
+		return false, nil, err
 	}
-	return allowed && legacyErr == nil, legacyErr
+	launcherLegacy, launcherErr := inspectLegacyLaunchers(anchor)
+	// Resolving registries can invoke collaborators; decide on history again
+	// before authorizing the operation, even when both directory bindings match.
+	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil || !allowed {
+		return false, nil, err
+	}
+	if err := anchor.Check(); err != nil {
+		return false, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	err := cmp.Or(registryErr, launcherErr)
+	return err == nil && !registryLegacy && !launcherLegacy, registries, err
 }
 
 // WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
@@ -187,7 +199,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		}
 		defer func() { _ = anchor.Close() }()
 	}
-	allowed, err := eligibleAt(ctx, resolver, anchor)
+	allowed, _, err := eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return err
 	}
@@ -201,7 +213,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if err != nil {
 		return err
 	}
-	lock, err := acquireHomeLock(home, gatewayHome, anchor)
+	lock, err := acquireHomeLock(home, anchor.LegacyGatewayPath(), anchor)
 	if err != nil {
 		return err
 	}
@@ -213,7 +225,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		}
 	}()
 
-	allowed, err = eligibleAt(ctx, resolver, anchor)
+	allowed, registries, err := eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return err
 	}
@@ -226,6 +238,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if operation == nil {
 		return errors.New("model-gateway: missing operation")
 	}
+	lock.registries = registries
 	ctx = configanchor.With(ctx, anchor)
 	err = operation(context.WithValue(ctx, homeLockKey{}, lock))
 	if errors.Is(err, errPublicationLockNotHeld) || errors.Is(err, configanchor.ErrChanged) {
@@ -240,27 +253,19 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 // validatePublicationLock confirms ctx holds an active home publication lock for the resolved home and gateway home.
 func validatePublicationLock(ctx context.Context, resolver paths.Resolver, p Publication) (*homeLock, string, error) {
 	lock, ok := ctx.Value(homeLockKey{}).(*homeLock)
-	if !ok || lock == nil {
+	if !ok || lock == nil || lock.anchor == nil {
 		return nil, "", errPublicationLockNotHeld
 	}
 	home, err := resolver.HomeDir()
 	if err != nil {
 		return nil, "", errPublicationLockNotHeld
 	}
-	gatewayHome, err := resolver.GatewayHome()
-	if err != nil {
+	gatewayHome := lock.anchor.LegacyGatewayPath()
+	if p.Home != home || !revalidateHomeLock(lock, home, gatewayHome) {
 		return nil, "", errPublicationLockNotHeld
 	}
-	if p.Home != home || gatewayHome != filepath.Join(home, ".claude", "model-gateway") {
-		return nil, "", errPublicationLockNotHeld
-	}
-	if !revalidateHomeLock(lock, home, gatewayHome) {
-		return nil, "", errPublicationLockNotHeld
-	}
-	if anchor := configanchor.From(ctx, gatewayHome); anchor != nil {
-		if err := anchor.Check(); err != nil {
-			return nil, "", publishFailure(filepath.Join(gatewayHome, commandLauncherName), err)
-		}
+	if err := lock.anchor.Check(); err != nil {
+		return nil, "", publishFailure(filepath.Join(gatewayHome, commandLauncherName), err)
 	}
 	return lock, gatewayHome, nil
 }
@@ -276,79 +281,114 @@ func PublishCommand(ctx context.Context, resolver paths.Resolver, p Publication)
 	if err != nil {
 		return publishFailure(target, err)
 	}
-	if len(images) == 0 || images[0].Path != target {
-		return publishFailure(target, errors.New("unexpected command launcher image"))
+	if len(images) < 2 || images[0].Path != target || images[1].Path != filepath.Join(gatewayHome, updateLauncherName) {
+		return publishFailure(target, errors.New("unexpected launcher images"))
 	}
-	return publishImagesAt(lock, gatewayHome, images[:1])
+	_, err = publishImagesAt(ctx, lock, resolver, images[:2], 1)
+	return err
 }
 
-// detectLegacyInstallation inspects every configured plugin registry and both launcher paths at gatewayHome after
-// migration history is confirmed absent.
-func detectLegacyInstallation(resolver paths.Resolver, gatewayHome string) (bool, error) {
-	registries, err := resolver.PluginRegistryPaths()
-	if err != nil {
-		return false, err
+type registryObservation struct {
+	path   string
+	info   fs.FileInfo
+	digest [sha256.Size]byte
+}
+
+func observeRegistries(ctx context.Context, resolver paths.Resolver) ([]registryObservation, bool, error) {
+	registries, err := resolver.WithContext(ctx).PluginRegistryPaths()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, ctxErr
 	}
+	if err != nil {
+		return nil, false, err
+	}
+	observed := make([]registryObservation, 0, len(registries))
 	hasLegacy := false
-	for _, regPath := range registries {
-		data, found, err := readBoundedRegular(regPath, registryReadLimit)
-		if err != nil {
-			return false, ensurePathError("verify", regPath, err)
+	for _, path := range registries {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
-		if !found {
+		data, info, err := readBoundedRegularAt(nil, path, registryReadLimit)
+		if err != nil {
+			return nil, false, ensurePathError("verify", path, err)
+		}
+		entry := registryObservation{path: path, info: info}
+		if info != nil {
+			legacy, err := inspectRegistryJSON(data)
+			if err != nil {
+				return nil, false, &fs.PathError{Op: "verify", Path: path, Err: err}
+			}
+			hasLegacy = hasLegacy || legacy
+			entry.digest = sha256.Sum256(data)
+		}
+		observed = append(observed, entry)
+	}
+	return observed, hasLegacy, nil
+}
+
+func checkRegistries(ctx context.Context, observed []registryObservation) error {
+	for _, entry := range observed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, info, err := readBoundedRegularAt(nil, entry.path, registryReadLimit)
+		if err != nil {
+			return ensurePathError("verify", entry.path, err)
+		}
+		if info == nil && entry.info == nil {
 			continue
 		}
-		entryLegacy, err := inspectRegistryJSON(data)
-		if err != nil {
-			return false, &fs.PathError{Op: "verify", Path: regPath, Err: err}
+		if info == nil || entry.info == nil || !os.SameFile(info, entry.info) ||
+			info.Mode() != entry.info.Mode() || sha256.Sum256(data) != entry.digest {
+			return &fs.PathError{Op: "verify", Path: entry.path, Err: configanchor.ErrChanged}
 		}
-		if entryLegacy {
+	}
+	return ctx.Err()
+}
+
+func inspectLegacyLaunchers(anchor *configanchor.Anchor) (bool, error) {
+	if anchor.LegacyGateway() == nil {
+		return false, nil
+	}
+	home := filepath.Dir(filepath.Dir(anchor.LegacyGatewayPath()))
+	images, err := PublisherFiles(Publication{Home: home, Version: "0.0.0"})
+	if err != nil {
+		return false, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
+	}
+	hasLegacy := false
+	for _, img := range images {
+		if _, err := inspectLauncher(anchor.LegacyGateway(), img); err != nil {
+			if !errors.Is(err, errLegacyInstallation) {
+				return false, err
+			}
 			hasLegacy = true
 		}
-	}
-
-	home := filepath.Dir(filepath.Dir(gatewayHome))
-	if !filepath.IsAbs(home) || filepath.Clean(home) != home {
-		home = "/"
-	}
-	goImages, err := PublisherFiles(Publication{Home: home, Version: "0.0.0"})
-	if err != nil || len(goImages) < 2 {
-		return false, &fs.PathError{Op: "verify", Path: gatewayHome, Err: cmp.Or(err, errors.New("missing renderer images"))}
-	}
-	launcherLegacy, err := inspectLauncher(filepath.Join(gatewayHome, commandLauncherName), goImages[0].Data, nodeCommandLauncherImage)
-	if err != nil {
-		return false, err
-	}
-	if launcherLegacy {
-		hasLegacy = true
-	}
-	updaterLegacy, err := inspectLauncher(filepath.Join(gatewayHome, updateLauncherName), goImages[1].Data, nodeUpdateLauncherImage)
-	if err != nil {
-		return false, err
-	}
-	if updaterLegacy {
-		hasLegacy = true
 	}
 	return hasLegacy, nil
 }
 
-// inspectLauncher reads a present launcher image without following symlinks and classifies it against the Go and
-// pinned Node images for its role.
-func inspectLauncher(path string, goImage, nodeImage []byte) (bool, error) {
-	data, found, err := readBoundedRegular(path, launcherReadLimit)
+// inspectLauncher accepts only absence or the exact trusted Go image for the requested role.
+func inspectLauncher(parent *os.File, img Image) (bool, error) {
+	data, info, err := readBoundedRegularAt(parent, img.Path, launcherReadLimit)
 	if err != nil {
-		return false, ensurePathError("verify", path, err)
+		return false, ensurePathError("verify", img.Path, err)
 	}
-	if !found {
+	if info == nil {
 		return false, nil
+	}
+	nodeImage := nodeCommandLauncherImage
+	if filepath.Base(img.Path) == updateLauncherName {
+		nodeImage = nodeUpdateLauncherImage
 	}
 	switch {
-	case bytes.Equal(data, goImage):
-		return false, nil
 	case bytes.Equal(data, nodeImage):
-		return true, nil
+		return false, errLegacyInstallation
+	case !bytes.Equal(data, img.Data):
+		return false, &fs.PathError{Op: "verify", Path: img.Path, Err: errors.New("unrecognized launcher image")}
+	case info.Mode() != img.Mode:
+		return false, &fs.PathError{Op: "verify", Path: img.Path, Err: fs.ErrPermission}
 	default:
-		return false, &fs.PathError{Op: "verify", Path: path, Err: errors.New("unrecognized launcher image")}
+		return true, nil
 	}
 }
 

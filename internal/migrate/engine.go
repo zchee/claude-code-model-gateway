@@ -29,6 +29,7 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
 )
 
@@ -148,7 +149,7 @@ func validateCommon(o Options, fx Effects, errOut io.Writer) bool {
 		writeRefusal(errOut, "migration requires the normal state directory")
 		return false
 	}
-	if o.StateDir != filepath.Join(o.Home, ".claude", "model-gateway") {
+	if o.StateDir != filepath.Join(o.Home, ".claude", paths.LegacyGatewayDirName) {
 		writeRefusal(errOut, "migration requires the normal state directory")
 		return false
 	}
@@ -180,8 +181,8 @@ func writeRollbackInstructions(out io.Writer, firstLine, projectDir, oldCLI stri
 	)
 }
 
-// launcherImage and updaterImage mirror internal/selfinstall/publication.go without importing selfinstall,
-// avoiding an import cycle with selfinstall's command eligibility consumer.
+// launcherImage and updaterImage freeze the pre-split in-place format for the isolated migration engine fixtures.
+// Live publication does not use them for recognition.
 const launcherImage = `#!/usr/bin/env node
 'use strict';
 const { spawn } = require('node:child_process');

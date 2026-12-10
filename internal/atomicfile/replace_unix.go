@@ -235,6 +235,11 @@ func (w writer) replace(root *directory, base string, data []byte, mode fs.FileM
 				return err
 			}
 		}
+		if w.beforeCommit != nil {
+			if err := w.beforeCommit(); err != nil {
+				return err
+			}
+		}
 		if w.guard != nil {
 			if err := w.guard(); err != nil {
 				return err

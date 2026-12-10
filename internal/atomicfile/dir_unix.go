@@ -264,14 +264,19 @@ func (d *Dir) WriteFile(name string, data []byte, mode fs.FileMode, opts ...Writ
 
 // CreateExclusive publishes a single named entry with the creation and cleanup
 // guarantees of [CreateExclusive], including its [StageCleanupError].
-func (d *Dir) CreateExclusive(name string, data []byte, mode fs.FileMode) error {
+// Guarded, BeforeCommit and BeforeExclusiveLink may be supplied; staging stays in the destination directory.
+func (d *Dir) CreateExclusive(name string, data []byte, mode fs.FileMode, opts ...WriteOption) error {
 	if d.root.handle == nil {
 		return fs.ErrClosed
 	}
 	if !validWriteBase(name) {
 		return &DestinationError{name}
 	}
-	return newWriter().createExclusiveAt(&d.root, name, data, mode)
+	w := newWriter(opts...)
+	if w.privateStaging || w.stage != nil {
+		return fs.ErrInvalid
+	}
+	return w.createExclusiveAt(&d.root, name, data, mode)
 }
 
 // Remove unlinks the entry name, one path component, relative to the held directory. A symbolic link is removed

@@ -33,7 +33,7 @@ import (
 
 // publishBreadcrumbAt verifies or creates <home>/.claude/toolshed/registry without following symlinks, inspects any
 // existing regular breadcrumb file, preserves future-schema breadcrumbs untouched, and otherwise writes img atomically.
-func publishBreadcrumbAt(lock *homeLock, img Image) (written bool, reason string, err error) {
+func publishBreadcrumbAt(lock *homeLock, img Image, verifySettled func() error) (written bool, reason string, err error) {
 	if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
 		return false, "", errPublicationLockNotHeld
 	}
@@ -94,7 +94,7 @@ func publishBreadcrumbAt(lock *homeLock, img Image) (written bool, reason string
 		return false, "", err
 	}
 	defer func() { _ = dir.Close() }()
-	if err := dir.WriteFile(base, img.Data, img.Mode, atomicfile.Guarded(guard)); err != nil {
+	if err := dir.WriteFile(base, img.Data, img.Mode, atomicfile.Guarded(guard), atomicfile.BeforeCommit(verifySettled)); err != nil {
 		return false, "", err
 	}
 	if err := guard(); err != nil {

@@ -74,7 +74,7 @@ type migrationStorageKey struct{}
 // It does not open or authorize a directory based on the supplied string.
 func HeldJournal(ctx context.Context, journal string) *os.File {
 	s, _ := ctx.Value(migrationStorageKey{}).(*migrationStorage)
-	if s != nil && filepath.Dir(journal) == filepath.Join(s.anchor.GatewayPath(), migrationDirName) {
+	if s != nil && filepath.Dir(journal) == filepath.Join(s.anchor.LegacyGatewayPath(), migrationDirName) {
 		if b := s.dirs[journal]; b != nil {
 			return b.file
 		}
@@ -99,7 +99,7 @@ func HeldInstallParents(ctx context.Context, source, stable, journal string) (af
 		return nil, nil, nil, err
 	}
 	j = HeldJournal(ctx, journal)
-	binDir := filepath.Join(s.anchor.GatewayPath(), "bin")
+	binDir := filepath.Join(s.anchor.LegacyGatewayPath(), "bin")
 	afterDir := filepath.Join(journal, "after")
 	if j == nil || stable != filepath.Join(binDir, "model-gateway") || filepath.Dir(source) != afterDir || filepath.Clean(source) != source {
 		return nil, nil, nil, fs.ErrInvalid
@@ -170,7 +170,7 @@ func (s *migrationStorage) check() error {
 		return s.lost
 	}
 	if err := s.anchor.Check(); err != nil {
-		return s.mappingLost(s.anchor.GatewayPath(), err)
+		return s.mappingLost(s.anchor.LegacyGatewayPath(), err)
 	}
 	for path, d := range s.dirs {
 		if d.parent != nil {
@@ -285,7 +285,7 @@ func (s *migrationStorage) guardEffects(fx Effects) Effects {
 }
 
 func (s *migrationStorage) protectedDirectory(path string) bool {
-	config := filepath.Dir(s.anchor.GatewayPath())
+	config := filepath.Dir(s.anchor.LegacyGatewayPath())
 	return path == config || strings.HasPrefix(path, config+"/")
 }
 
@@ -300,10 +300,10 @@ func (s *migrationStorage) walkDirectory(path string, create bool) (*os.File, er
 	if d := s.dirs[path]; d != nil {
 		return d.file, nil
 	}
-	config := filepath.Dir(s.anchor.GatewayPath())
-	if path == config || path == s.anchor.GatewayPath() {
-		if s.anchor.Gateway() == nil && create {
-			if err := s.anchor.Initialize(); err != nil {
+	config := filepath.Dir(s.anchor.LegacyGatewayPath())
+	if path == config || path == s.anchor.LegacyGatewayPath() {
+		if s.anchor.LegacyGateway() == nil && create {
+			if err := s.anchor.InitializeLegacyGateway(); err != nil {
 				return nil, err
 			}
 		}
@@ -311,12 +311,12 @@ func (s *migrationStorage) walkDirectory(path string, create bool) (*os.File, er
 		if path == config {
 			dir = s.anchor.Config()
 		} else {
-			dir = s.anchor.Gateway()
+			dir = s.anchor.LegacyGateway()
 		}
 		if dir == nil {
 			return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
 		}
-		if path == s.anchor.GatewayPath() {
+		if path == s.anchor.LegacyGatewayPath() {
 			if err := checkOwned(int(dir.Fd()), path, unix.S_IFDIR, 0, 0); err != nil {
 				return nil, err
 			}

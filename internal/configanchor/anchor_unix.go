@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -39,16 +41,26 @@ type hop struct {
 	id   identity
 }
 
+type gatewayChild struct {
+	file *os.File // nil records observed absence
+	id   identity
+}
+
+func (c gatewayChild) matches(other gatewayChild) bool {
+	return (c.file == nil) == (other.file == nil) && c.id == other.id
+}
+
 type observation struct {
-	home, config, gateway, link *os.File
-	homeRoute, targetRoute      []hop
-	configID, gatewayID, linkID identity
-	missingHome, target, raw    string
+	home, config, link       *os.File
+	goGateway, legacyGateway gatewayChild
+	homeRoute, targetRoute   []hop
+	configID, linkID         identity
+	missingHome, target, raw string
 }
 
 func (o *observation) close() error {
 	var err error
-	for _, f := range []*os.File{o.gateway, o.config, o.link, o.home} {
+	for _, f := range []*os.File{o.goGateway.file, o.legacyGateway.file, o.config, o.link, o.home} {
 		if f != nil {
 			err = errors.Join(err, f.Close())
 		}
@@ -58,7 +70,8 @@ func (o *observation) close() error {
 
 func (o *observation) matches(expected *observation) bool {
 	return slices.Equal(o.homeRoute, expected.homeRoute) && slices.Equal(o.targetRoute, expected.targetRoute) &&
-		o.configID == expected.configID && o.gatewayID == expected.gatewayID && o.linkID == expected.linkID &&
+		o.configID == expected.configID && o.linkID == expected.linkID &&
+		o.goGateway.matches(expected.goGateway) && o.legacyGateway.matches(expected.legacyGateway) &&
 		o.missingHome == expected.missingHome && o.target == expected.target && o.raw == expected.raw
 }
 
@@ -102,6 +115,7 @@ func (a *Anchor) CheckWorkerBirths() error {
 	if err := a.Check(); err != nil {
 		return err
 	}
+	// Read only the active Go state, which still uses the shared layout.
 	parent := a.Gateway()
 	if parent == nil {
 		return nil
@@ -412,26 +426,39 @@ func observe(homePath string) (o observation, err error) {
 		}
 		o.configID = id(held)
 	}
-	gatewayPath := filepath.Join(configPath, gatewayName)
-	before, err = statAt(o.config, gatewayName)
-	if errors.Is(err, unix.ENOENT) {
-		complete = true
-		return o, nil
+	for _, child := range [...]struct {
+		name string
+		dest *gatewayChild
+	}{
+		{paths.GoGatewayDirName, &o.goGateway},
+		{paths.LegacyGatewayDirName, &o.legacyGateway},
+	} {
+		if err := o.observeChild(configPath, child.name, child.dest); err != nil {
+			return o, err
+		}
 	}
-	if err != nil {
-		return o, failure(gatewayPath, err)
-	}
-	var held unix.Stat_t
-	o.gateway, held, err = openDir(o.config, gatewayName, gatewayPath, before)
-	if err != nil {
-		return o, err
-	}
-	if o.link != nil && !trusted(held, true) {
-		return o, failure(gatewayPath, errTrust)
-	}
-	o.gatewayID = id(held)
 	complete = true
 	return o, nil
+}
+
+func (o *observation) observeChild(configPath, name string, dest *gatewayChild) error {
+	path := filepath.Join(configPath, name)
+	before, err := statAt(o.config, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return failure(path, err)
+	}
+	file, held, err := openDir(o.config, name, path, before)
+	if err != nil {
+		return err
+	}
+	if o.link != nil && !trusted(held, true) {
+		return errors.Join(failure(path, errTrust), file.Close())
+	}
+	*dest = gatewayChild{file: file, id: id(held)}
+	return nil
 }
 
 // Observe records the topology below an explicit home without creating or locking anything.
@@ -538,61 +565,72 @@ func (a *Anchor) UnlockHome() error {
 	return nil
 }
 
-// Initialize creates missing normal directories through the already locked home
-// and retained configuration directory. It never adopts a concurrent creation.
-func (a *Anchor) Initialize() error {
+// Initialize creates only the missing active-state directory in the shared layout.
+func (a *Anchor) Initialize() error { return a.InitializeLegacyGateway() }
+
+// InitializeGoGateway creates the Go-only directory when absent, under the held home flock.
+func (a *Anchor) InitializeGoGateway() error {
+	return a.initializeChild(paths.GoGatewayDirName, &a.current.goGateway)
+}
+
+// InitializeLegacyGateway creates the compatibility directory when absent, under the held home flock.
+func (a *Anchor) InitializeLegacyGateway() error {
+	return a.initializeChild(paths.LegacyGatewayDirName, &a.current.legacyGateway)
+}
+
+func (a *Anchor) initializeChild(name string, dest *gatewayChild) error {
 	if !a.locked {
 		return failure(a.homePath, errTrust)
 	}
 	if err := a.Check(); err != nil {
 		return err
 	}
+	configPath := filepath.Join(a.homePath, configName)
 	if a.Config() == nil {
-		if err := a.create(a.Home(), configName, &a.current.config, &a.current.configID); err != nil {
+		f, id, err := a.create(a.Home(), configName, configPath)
+		if err != nil {
 			return err
 		}
+		a.current.config, a.current.configID = f, id
 	}
-	if a.Gateway() == nil {
+	if dest.file == nil {
 		if a.safeMode {
 			st, err := stat(a.Config())
 			if err != nil || !trusted(st, true) {
-				return failure(filepath.Join(a.homePath, configName), errors.Join(errTrust, err))
+				return a.Refuse(configPath, errors.Join(errTrust, err))
 			}
 		}
-		if err := a.create(a.Config(), gatewayName, &a.current.gateway, &a.current.gatewayID); err != nil {
+		f, id, err := a.create(a.Config(), name, filepath.Join(configPath, name))
+		if err != nil {
 			return err
 		}
+		*dest = gatewayChild{file: f, id: id}
 	}
 	return a.Check()
 }
 
-func (a *Anchor) create(parent *os.File, name string, dest **os.File, destID *identity) error {
+func (a *Anchor) create(parent *os.File, name, path string) (*os.File, identity, error) {
 	if err := a.Check(); err != nil {
-		return err
-	}
-	path := a.GatewayPath()
-	if name == configName {
-		path = filepath.Dir(path)
+		return nil, identity{}, err
 	}
 	if err := retryErr(func() error { return unix.Mkdirat(int(parent.Fd()), name, 0o700) }); err != nil {
 		if errors.Is(err, unix.EEXIST) {
-			err = errors.Join(ErrChanged, err)
+			return nil, identity{}, a.Refuse(path, err)
 		}
-		return failure(path, err)
+		return nil, identity{}, failure(path, err)
 	}
 	before, err := statAt(parent, name)
 	if err != nil {
-		return failure(path, errors.Join(ErrChanged, err))
+		return nil, identity{}, a.Refuse(path, err)
 	}
 	f, held, err := openDir(parent, name, path, before)
 	if err != nil {
-		return failure(path, errors.Join(ErrChanged, err))
+		return nil, identity{}, a.Refuse(path, err)
 	}
-	if !trusted(held, true) || held.Mode&0o777 != 0o700 {
-		return errors.Join(failure(path, errTrust), f.Close())
+	if !trusted(held, true) || held.Mode&0o7777 != 0o700 {
+		return nil, identity{}, a.Refuse(path, errors.Join(errTrust, f.Close()))
 	}
-	*dest, *destID = f, id(held)
-	return a.Check()
+	return f, id(held), nil
 }
 
 // Close releases any home flock and closes the retained descriptors.

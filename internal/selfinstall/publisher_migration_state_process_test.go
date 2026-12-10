@@ -36,6 +36,31 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
+// cpeTCheckDiagnostic checks the typed path and requires the diagnostic prefix followed by the full path.
+func cpeTCheckDiagnostic(t *testing.T, call string, err error, phrase, want string, competitors ...string) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s = nil; want %q followed by %s", call, phrase, want)
+		return
+	}
+	cpeTCheckPath(t, call, err, want, competitors...)
+	text, found := err.Error(), false
+	for rest := text; ; {
+		_, after, ok := strings.Cut(rest, phrase+want)
+		if !ok {
+			break
+		}
+		if after == "" || strings.HasPrefix(after, ": ") {
+			found = true
+			break
+		}
+		rest = after
+	}
+	if !found {
+		t.Errorf("%s error %q; want %q followed by exactly %s, then the end or \": \"", call, text, phrase, want)
+	}
+}
+
 // pmsTOutcome is what a migration-state row expects from Eligible, WithEligibleHome and PublishCommand.
 type pmsTOutcome int
 
@@ -133,14 +158,14 @@ func TestPublisherMigrationState(t *testing.T) {
 			setup:   func(*testing.T, *cpeTHome) {},
 			outcome: pmsTPublishes,
 		},
-		"success: latest committed journal after older rollback allows publication beside legacy registry entry": {
+		"error: latest committed journal after older rollback does not override Node evidence": {
 			setup: func(t *testing.T, h *cpeTHome) {
 				cpeTJournal(t, h.gatewayHome, cpeTOlder, cpeTKeepManifest, cpeTRolledBackEvents())
 				cpeTJournal(t, h.gatewayHome, cpeTLatest, cpeTKeepManifest, cpeTEvents(cpeTKeepForward...))
 				h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: cpeTRegistryLegacy})
 				h.place(t, h.launcher, cpeTNodeCommand)
 			},
-			outcome: pmsTPublishes,
+			outcome: pmsTRefused,
 		},
 		"success: uninstalled Go plugin publication beside an existing breadcrumb leaves the breadcrumb untouched": {
 			setup: func(t *testing.T, h *cpeTHome) {

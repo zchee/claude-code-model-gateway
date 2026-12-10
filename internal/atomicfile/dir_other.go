@@ -67,7 +67,7 @@ func (d *Dir) RewriteFileChecked(name string, data []byte, _ func() error) error
 func (d *Dir) RewriteFile(name string, data []byte) error { return fs.ErrClosed }
 
 // CreateExclusive returns fs.ErrClosed because no Dir can be opened on this platform.
-func (d *Dir) CreateExclusive(name string, data []byte, mode fs.FileMode) error { return fs.ErrClosed }
+func (d *Dir) CreateExclusive(string, []byte, fs.FileMode, ...WriteOption) error { return fs.ErrClosed }
 
 // Remove returns fs.ErrClosed because no Dir can be opened on this platform.
 func (d *Dir) Remove(name string) error { return fs.ErrClosed }

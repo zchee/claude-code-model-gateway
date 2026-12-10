@@ -259,8 +259,9 @@ const (
 	cpeTGoCommandAltered
 	// cpeTUnknown is a launcher that neither publisher ever wrote.
 	cpeTUnknown
-	// cpeTLinkToGoCommand is a symbolic link to a regular file elsewhere holding the Go command launcher.
+	// The role-specific links target valid renderer bytes of their respective roles.
 	cpeTLinkToGoCommand
+	cpeTLinkToGoUpdater
 	// cpeTDirectory is an empty directory.
 	cpeTDirectory
 )
@@ -277,7 +278,12 @@ type cpeTHome struct {
 
 func cpeTNewHome(t *testing.T) *cpeTHome {
 	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
+	return cpeTNewHomeAt(t, t.TempDir())
+}
+
+func cpeTNewHomeAt(t *testing.T, dir string) *cpeTHome {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,9 +379,13 @@ func (h *cpeTHome) place(t *testing.T, path string, kind cpeTImage) {
 	case cpeTAbsent:
 	case cpeTDirectory:
 		sinsTMkdir(t, path, 0o700)
-	case cpeTLinkToGoCommand:
+	case cpeTLinkToGoCommand, cpeTLinkToGoUpdater:
 		elsewhere := filepath.Join(h.root, "elsewhere", filepath.Base(path))
-		sinsTWrite(t, elsewhere, h.imageBytes(t, cpeTGoCommand), 0o600)
+		image := cpeTGoCommand
+		if kind == cpeTLinkToGoUpdater {
+			image = cpeTGoUpdater
+		}
+		sinsTWrite(t, elsewhere, h.imageBytes(t, image), 0o600)
 		sinsTMkdir(t, filepath.Dir(path), 0o700)
 		if err := os.Symlink(elsewhere, path); err != nil {
 			t.Fatal(err)
@@ -440,33 +450,6 @@ func (h *cpeTHome) checkInput(t *testing.T, call string, err error, role string)
 // itself and its ancestors.
 func (h *cpeTHome) competitors() []string {
 	return []string{h.home, h.gatewayHome, h.cacheRegistry, h.configRegistry, h.launcher, h.updater, h.stateOverride}
-}
-
-// cpeTCheckDiagnostic checks a busy, cannot-lock or cannot-publish error as cpeTCheckPath does, and also requires its
-// text to hold phrase immediately followed by the whole of want, which the end of the text or the ": " before a cause
-// follows. A longer path that merely starts with want does not satisfy it.
-func cpeTCheckDiagnostic(t *testing.T, call string, err error, phrase, want string, competitors ...string) {
-	t.Helper()
-	if err == nil {
-		t.Errorf("%s = nil; want %q followed by %s", call, phrase, want)
-		return
-	}
-	cpeTCheckPath(t, call, err, want, competitors...)
-	text, found := err.Error(), false
-	for rest := text; ; {
-		_, after, ok := strings.Cut(rest, phrase+want)
-		if !ok {
-			break
-		}
-		if after == "" || strings.HasPrefix(after, ": ") {
-			found = true
-			break
-		}
-		rest = after
-	}
-	if !found {
-		t.Errorf("%s error %q; want %q followed by exactly %s, then the end or \": \"", call, text, phrase, want)
-	}
 }
 
 // cpeTCheckPath fails unless the outermost *fs.PathError in the chain of a non-nil err, the one errors.As finds first,
@@ -627,21 +610,17 @@ func TestCommandPublisherEligibility(t *testing.T) {
 		"success: rolled-back history refuses without any legacy evidence": {
 			normal: cpeTRolledBack,
 		},
-		// Catches a predicate that classifies the legacy installation after a commit.
-		"success: committed history allows beside an unreadable legacy-only registry": {
-			normal: cpeTCommitted, config: cpeTRegistry{directory: true}, want: true,
+		"error: committed history does not excuse an unreadable registry": {
+			normal: cpeTCommitted, config: cpeTRegistry{directory: true}, wantErr: cpeTInputConfig,
 		},
-		// Catches a predicate that lets a retained legacy installation override a commit.
-		"success: committed history allows beside a legacy entry and both Node launchers": {
-			normal: cpeTCommitted, cache: cpeTRegistry{data: cpeTRegistryLegacy}, launcher: cpeTNodeCommand, updater: cpeTNodeUpdater, want: true,
+		"error: committed history does not override a legacy entry and both Node launchers": {
+			normal: cpeTCommitted, cache: cpeTRegistry{data: cpeTRegistryLegacy}, launcher: cpeTNodeCommand, updater: cpeTNodeUpdater,
 		},
-		// Catches a predicate that validates registries after a commit.
-		"success: committed history allows beside a malformed registry": {
-			normal: cpeTCommitted, cache: cpeTRegistry{data: cpeTRegistryTruncated}, want: true,
+		"error: committed history does not excuse a malformed registry": {
+			normal: cpeTCommitted, cache: cpeTRegistry{data: cpeTRegistryTruncated}, wantErr: cpeTInputCache,
 		},
-		// Catches a predicate that compares launchers after a commit; the target is validated by the publisher.
-		"success: committed history allows beside an altered command launcher": {
-			normal: cpeTCommitted, launcher: cpeTGoCommandAltered, want: true,
+		"error: committed history does not excuse an altered command launcher": {
+			normal: cpeTCommitted, launcher: cpeTGoCommandAltered, wantErr: cpeTInputLauncher,
 		},
 
 		// The normal gateway home decides, never the state override.

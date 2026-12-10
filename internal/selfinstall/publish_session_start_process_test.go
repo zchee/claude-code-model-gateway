@@ -252,34 +252,26 @@ func TestPublishSessionStart(t *testing.T) {
 		cpeTUnchanged(t, "uncommitted legacy home refusal", h.root, before)
 	})
 
-	t.Run("success: publishes after committed migration", func(t *testing.T) {
+	t.Run("error: a committed journal does not authorize replacing a Node launcher", func(t *testing.T) {
 		h := cpeTNewHome(t)
 		cpeTPlaceHistory(t, h.gatewayHome, cpeTCommitted)
 		h.placeRegistry(t, h.cacheRegistry, cpeTRegistry{data: cpeTRegistryLegacy})
 		h.place(t, h.launcher, cpeTNodeCommand)
 		p := h.pluginPublication(t)
 		resolver := h.resolver()
+		cpeTAge(t, h.root)
+		before := cpeTTree(t, h.root)
 
-		var res SessionStartResult
-		if err := cpeTWithEligibleHomeCall(t, t.Context(), resolver, func(ctx context.Context) error {
-			var perr error
-			res, perr = sinsTPublishSessionStartCall(t, ctx, resolver, p)
-			return perr
-		}); err != nil {
-			t.Fatalf("PublishSessionStart() after committed migration = %v; want nil", err)
+		ran := false
+		err := cpeTWithEligibleHomeCall(t, t.Context(), resolver, func(ctx context.Context) error {
+			ran = true
+			_, err := sinsTPublishSessionStartCall(t, ctx, resolver, p)
+			return err
+		})
+		cpeTUnchanged(t, "refusal after a historical commit", h.root, before)
+		if ran || !errors.Is(err, migrate.ErrLegacy) {
+			t.Errorf("publication ran = %v, err = %v; want no operation and ErrLegacy", ran, err)
 		}
-
-		wantResult := SessionStartResult{
-			BreadcrumbPath:    h.breadcrumb,
-			BreadcrumbWritten: true,
-			BreadcrumbReason:  "",
-		}
-		if diff := gocmp.Diff(wantResult, res); diff != "" {
-			t.Errorf("result (-want +got):\n%s", diff)
-		}
-		sinsTAssertSchemaV1Breadcrumb(t, h, p, h.breadcrumb)
-		sinsTAssertRegistryDirOnly(t, filepath.Dir(h.breadcrumb), "model-gateway.json")
-		sinsTAssertPublishedLaunchers(t, h, p)
 	})
 
 	t.Run("error: refuses symlinked breadcrumb file or registry directory fail-closed", func(t *testing.T) {

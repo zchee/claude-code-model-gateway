@@ -17,20 +17,21 @@
 package selfinstall
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 type homeLock struct {
@@ -41,44 +42,83 @@ type homeLock struct {
 	gatewayHome string
 	id          identity
 	released    atomic.Bool
+	registries  []registryObservation // Evidence admitted under this flock.
 }
 
-// readBoundedRegular opens path without following a final symlink or blocking on a FIFO, verifies it is a regular
-// file, and reads at most limit bytes. ENOENT returns found=false and a nil error.
-func readBoundedRegular(path string, limit int64) (data []byte, found bool, err error) {
-	fd, err := retryEINTR(func() (int, error) {
-		return unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	})
-	if errors.Is(err, unix.ENOENT) {
-		return nil, false, nil
+// readBoundedRegular opens a diagnostic path without following its final entry.
+func readBoundedRegular(path string, limit int64) ([]byte, bool, error) {
+	data, info, err := readBoundedRegularAt(nil, path, limit)
+	return data, info != nil, err
+}
+
+// readBoundedRegularAt uses path only for diagnostics when parent is supplied.
+// A nil file info without an error means the named entry was observed absent.
+func readBoundedRegularAt(parent *os.File, path string, limit int64) ([]byte, fs.FileInfo, error) {
+	dirfd, name := unix.AT_FDCWD, path
+	if parent != nil {
+		dirfd, name = int(parent.Fd()), filepath.Base(path)
+		defer runtime.KeepAlive(parent)
+	}
+	statNamed := func() (unix.Stat_t, error) {
+		var st unix.Stat_t
+		_, err := retryEINTR(func() (int, error) { return 0, unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW) })
+		return st, err
+	}
+	before, err := statNamed()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, false, &fs.PathError{Op: "open", Path: path, Err: err}
+		return nil, nil, &fs.PathError{Op: "stat", Path: path, Err: err}
 	}
-	var st unix.Stat_t
-	if _, err := retryEINTR(func() (int, error) { return 0, unix.Fstat(fd, &st) }); err != nil {
-		return nil, false, errors.Join(&fs.PathError{Op: "stat", Path: path, Err: err}, unix.Close(fd))
+	if fileType(&before) != unix.S_IFREG || before.Nlink == 0 {
+		return nil, nil, &fs.PathError{Op: "verify", Path: path, Err: errors.New("not a linked regular file")}
 	}
-	if fileType(&st) != unix.S_IFREG {
-		return nil, false, errors.Join(&fs.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode %#o)", st.Mode)}, unix.Close(fd))
+	if parent != nil {
+		if err := checkOwned(&before, path, "launcher", unix.S_IFREG); err != nil {
+			return nil, nil, &fs.PathError{Op: "verify", Path: path, Err: err}
+		}
+	}
+	fd, err := retryEINTR(func() (int, error) {
+		return unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+	})
+	if err != nil {
+		return nil, nil, &fs.PathError{Op: "open", Path: path, Err: err}
 	}
 	if err := unix.SetNonblock(fd, false); err != nil {
-		return nil, false, errors.Join(&fs.PathError{Op: "fcntl", Path: path, Err: err}, unix.Close(fd))
+		return nil, nil, errors.Join(&fs.PathError{Op: "fcntl", Path: path, Err: err}, unix.Close(fd))
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer func() { _ = file.Close() }()
 
-	if st.Size > limit {
-		return nil, false, &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("file exceeds %d bytes", limit)}
+	matches := func(st unix.Stat_t, err error) error {
+		if err != nil || identityOf(&st) != identityOf(&before) || st.Mode != before.Mode ||
+			st.Uid != before.Uid || st.Nlink == 0 || st.Size != before.Size || st.Ctim != before.Ctim || st.Mtim != before.Mtim {
+			return &fs.PathError{Op: "verify", Path: path, Err: errors.Join(configanchor.ErrChanged, err)}
+		}
+		return nil
 	}
-	data, err = io.ReadAll(io.LimitReader(file, limit+1))
+	if err := matches(fstatFile(file)); err != nil {
+		return nil, nil, err
+	}
+	if before.Size > limit {
+		return nil, nil, &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("file exceeds %d bytes", limit)}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
-		return nil, false, &fs.PathError{Op: "read", Path: path, Err: err}
+		return nil, nil, &fs.PathError{Op: "read", Path: path, Err: err}
 	}
 	if int64(len(data)) > limit {
-		return nil, false, &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("file exceeds %d bytes", limit)}
+		return nil, nil, &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("file exceeds %d bytes", limit)}
 	}
-	return data, true, nil
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := matches(statNamed()); err != nil {
+		return nil, nil, err
+	}
+	return data, info, nil
 }
 
 // acquireHomeLock opens the existing user home directory without following a symlink, verifies ownership and
@@ -164,102 +204,140 @@ func revalidateHomeLock(lock *homeLock, home, gatewayHome string) bool {
 	return lock.anchor.HomeMatches()
 }
 
-// publishImagesAt verifies or atomically writes each launcher image inside gatewayHome and syncs gatewayHome once
-// when any file is written, while the home publication lock remains held.
-func publishImagesAt(lock *homeLock, gatewayHome string, images []Image) error {
-	if len(images) == 0 {
-		return nil
+// publishImagesAt classifies both launchers before creating either requested image.
+// The returned check revalidates the settled inputs before a breadcrumb commit.
+func publishImagesAt(ctx context.Context, lock *homeLock, resolver paths.Resolver, images []Image, count int) (func() error, error) {
+	registryPaths, lookupErr := resolver.WithContext(ctx).PluginRegistryPaths()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if err := lock.anchor.Initialize(); err != nil {
-		return publishFailure(images[0].Path, err)
+	anchor := lock.anchor
+	// The resolver can call external code. Read history after it returns and
+	// before creating anything, even when the directory is still the same inode.
+	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil {
+		return nil, err
+	} else if !allowed {
+		return nil, errLegacyInstallation
 	}
-	gateway := lock.anchor.Gateway()
-	dir, err := atomicfile.DupDir(gateway)
-	if err != nil {
-		return publishFailure(images[0].Path, err)
+	if lookupErr != nil {
+		return nil, lookupErr
 	}
-	defer func() { _ = dir.Close() }()
-
-	dirInfo, err := dir.Stat()
-	if err != nil {
-		return publishFailure(images[0].Path, err)
-	}
-	dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
-	if !ok || !dirInfo.IsDir() || dirStat.Uid != uint32(os.Geteuid()) || dirStat.Mode&0o022 != 0 {
-		return publishFailure(images[0].Path, fs.ErrPermission)
-	}
-
-	var pending []Image
-	for _, img := range images {
-		if filepath.Dir(img.Path) != gatewayHome {
-			return publishFailure(img.Path, errors.New("unexpected launcher directory"))
+	registries := lock.registries
+	for i, entry := range registries {
+		if i >= len(registryPaths) || registryPaths[i] != entry.path {
+			return nil, &fs.PathError{Op: "verify registry path", Path: entry.path, Err: configanchor.ErrChanged}
 		}
-		unchanged, err := commandLauncherMatches(dir, img.Path, filepath.Base(img.Path), img.Data, img.Mode)
+	}
+	if len(registryPaths) > len(registries) {
+		return nil, &fs.PathError{Op: "verify registry path", Path: registryPaths[len(registries)], Err: configanchor.ErrChanged}
+	}
+	if err := checkRegistries(ctx, registries); err != nil {
+		return nil, err
+	}
+	guard := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := anchor.Check(); err != nil {
+			return err
+		}
+		st, err := fstatFile(anchor.LegacyGateway())
 		if err != nil {
-			return publishFailure(img.Path, err)
+			return err
 		}
-		if !unchanged {
+		return checkOwned(&st, lock.gatewayHome, "launcher directory", unix.S_IFDIR)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := anchor.InitializeLegacyGateway(); err != nil {
+		return nil, publishFailure(images[0].Path, err)
+	}
+	if err := guard(); err != nil {
+		return nil, publishFailure(images[0].Path, err)
+	}
+	gateway := anchor.LegacyGateway()
+	var pending []Image
+	for i, img := range images {
+		if filepath.Dir(img.Path) != lock.gatewayHome {
+			return nil, publishFailure(img.Path, errors.New("unexpected launcher directory"))
+		}
+		found, err := inspectLauncher(gateway, img)
+		if err != nil {
+			return nil, publishFailure(img.Path, err)
+		}
+		if !found && i < count {
 			pending = append(pending, img)
 		}
 	}
-	if !revalidateHomeLock(lock, lock.home, lock.gatewayHome) {
-		return errPublicationLockNotHeld
-	}
-	if len(pending) == 0 {
-		return nil
-	}
-	for _, img := range pending {
-		if err := lock.anchor.Check(); err != nil {
-			return publishFailure(img.Path, err)
-		}
-		if err := dir.WriteFile(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(lock.anchor.Check)); err != nil {
-			return publishFailure(img.Path, err)
+	if len(pending) != 0 {
+		if err := createLaunchers(ctx, gateway, pending, guard); err != nil {
+			return nil, err
 		}
 	}
-	target := pending[len(pending)-1].Path
-	if err := lock.anchor.Check(); err != nil {
-		return publishFailure(target, err)
+	verifySettled := func() error {
+		if err := checkRegistries(ctx, registries); err != nil {
+			return err
+		}
+		for i, img := range images {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := checkLauncher(gateway, img, i < count); err != nil {
+				return err
+			}
+		}
+		return guard()
 	}
-	if err := gateway.Sync(); err != nil {
-		return publishFailure(target, err)
+	if err := verifySettled(); err != nil {
+		return nil, err
+	}
+	return verifySettled, nil
+}
+
+func checkLauncher(gateway *os.File, img Image, required bool) error {
+	found, err := inspectLauncher(gateway, img)
+	if err == nil && !found && required {
+		err = fs.ErrNotExist
+	}
+	if err != nil {
+		return publishFailure(img.Path, err)
 	}
 	return nil
 }
 
-// commandLauncherMatches reports whether base in dir is already an owned regular file with the exact mode and bytes.
-func commandLauncherMatches(dir *atomicfile.Dir, _, base string, data []byte, mode fs.FileMode) (bool, error) {
-	f, err := dir.OpenRegular(base)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
+func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, guard func() error) error {
+	dir, err := atomicfile.DupDir(gateway)
 	if err != nil {
-		return false, err
+		return publishFailure(pending[0].Path, err)
 	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return false, err
+	defer func() { _ = dir.Close() }()
+	for _, img := range pending {
+		hook, _ := ctx.Value(beforeLauncherCreateKey{}).(func(string))
+		beforeLink := func() {
+			if hook != nil {
+				call := hook
+				hook = nil // A retried syscall must not invoke the hook again.
+				call(img.Path)
+			}
+		}
+		err := dir.CreateExclusive(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(guard), atomicfile.BeforeExclusiveLink(beforeLink))
+		if errors.Is(err, fs.ErrExist) {
+			if _, cleanupFailed := errors.AsType[*atomicfile.StageCleanupError](err); cleanupFailed {
+				return publishFailure(img.Path, err)
+			}
+			if err := checkLauncher(gateway, img, true); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return publishFailure(img.Path, err)
+		}
+		if err := gateway.Sync(); err != nil {
+			return publishFailure(img.Path, err)
+		}
+		if err := guard(); err != nil {
+			return publishFailure(img.Path, err)
+		}
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uint32(os.Geteuid()) {
-		return false, fs.ErrPermission
-	}
-	if info.Mode() != mode || info.Size() != int64(len(data)) {
-		return false, nil
-	}
-	existing, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
-	if err != nil {
-		return false, err
-	}
-	if !bytes.Equal(existing, data) {
-		return false, nil
-	}
-	current, err := dir.OpenRegular(base)
-	if err != nil {
-		return false, nil
-	}
-	defer func() { _ = current.Close() }()
-	currentInfo, err := current.Stat()
-	return err == nil && os.SameFile(info, currentInfo), nil
+	return nil
 }

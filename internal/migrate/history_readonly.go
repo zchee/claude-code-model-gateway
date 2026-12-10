@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // HistoryState is what a readable migration history shows about the latest published journal.
@@ -104,7 +105,7 @@ func ReadNormalHistory(ctx context.Context, home, stateDir string) (History, err
 	if err := ctx.Err(); err != nil {
 		return History{}, err
 	}
-	if stateDir != filepath.Join(home, ".claude", "model-gateway") {
+	if stateDir != filepath.Join(home, ".claude", paths.LegacyGatewayDirName) {
 		return ReadHistory(ctx, stateDir)
 	}
 	anchor, err := configanchor.Observe(home)
@@ -115,9 +116,10 @@ func ReadNormalHistory(ctx context.Context, home, stateDir string) (History, err
 	return readHistory(ctx, stateDir, anchor)
 }
 
-// AnchoredPublisherAllowed classifies the same history as doctor through a borrowed observation.
-func AnchoredPublisherAllowed(ctx context.Context, anchor *configanchor.Anchor, legacy bool) (bool, error) {
-	h, err := readHistory(ctx, anchor.GatewayPath(), anchor)
+// HistoryPermitsPublication reports whether observed legacy history supplies no veto on publication.
+// A committed history does not authorize publication over other evidence of a Node installation.
+func HistoryPermitsPublication(ctx context.Context, anchor *configanchor.Anchor) (bool, error) {
+	h, err := readHistory(ctx, anchor.LegacyGatewayPath(), anchor)
 	if historyErr, ok := errors.AsType[*HistoryError](err); ok {
 		switch {
 		case historyErr.Problem == HistoryAmbiguous:
@@ -128,7 +130,7 @@ func AnchoredPublisherAllowed(ctx context.Context, anchor *configanchor.Anchor, 
 			return false, historyErr.Err
 		}
 	}
-	return err == nil && (h.State == HistoryCommitted || (h.State == HistoryAbsent && !legacy)), err
+	return err == nil && (h.State == HistoryCommitted || h.State == HistoryAbsent), err
 }
 
 func readHistory(ctx context.Context, home string, anchor *configanchor.Anchor) (result History, err error) {

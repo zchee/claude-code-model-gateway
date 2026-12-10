@@ -22,6 +22,6 @@ import (
 )
 
 // publishBreadcrumbAt returns errors.ErrUnsupported on non-Unix platforms.
-func publishBreadcrumbAt(_ *homeLock, img Image) (bool, string, error) {
+func publishBreadcrumbAt(_ *homeLock, img Image, _ func() error) (bool, string, error) {
 	return false, "", &fs.PathError{Op: "publish", Path: img.Path, Err: errors.ErrUnsupported}
 }

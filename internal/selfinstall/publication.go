@@ -24,6 +24,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // Publication identifies the home, release and optional installed Go plugin manifest.
@@ -146,7 +147,7 @@ func PublisherFiles(p Publication) ([]Image, error) {
 		}
 	}
 
-	dir := filepath.Join(p.Home, ".claude", "model-gateway")
+	dir := filepath.Join(p.Home, ".claude", paths.LegacyGatewayDirName)
 	images := []Image{
 		{Path: filepath.Join(dir, "model-gateway.js"), Data: []byte(launcherImage), Mode: publishedMode},
 		{Path: filepath.Join(dir, "update.js"), Data: []byte(updaterImage), Mode: publishedMode},

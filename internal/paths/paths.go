@@ -75,9 +75,24 @@ func (r Resolver) ClaudeConfigDir() (string, error) {
 	return r.childPath(config.ClaudeConfig.Get(r.env), r.HomeDir, ".claude")
 }
 
-// GatewayHome returns the stable install directory, independent of Claude and state overrides.
-func (r Resolver) GatewayHome() (string, error) {
-	return r.childPath("", r.HomeDir, ".claude", "model-gateway")
+const (
+	// GoGatewayDirName is the Go-only directory component below the home configuration.
+	GoGatewayDirName = "claude-model-gateway"
+	// LegacyGatewayDirName is the compatibility directory component below the home configuration.
+	LegacyGatewayDirName = "model-gateway"
+)
+
+// GatewayHome returns the stable install directory, which still uses the shared layout.
+func (r Resolver) GatewayHome() (string, error) { return r.LegacyGatewayHome() }
+
+// GoGatewayHome returns the Go-only directory, independent of Claude and state overrides.
+func (r Resolver) GoGatewayHome() (string, error) {
+	return r.childPath("", r.HomeDir, ".claude", GoGatewayDirName)
+}
+
+// LegacyGatewayHome returns the compatibility directory, independent of Claude and state overrides.
+func (r Resolver) LegacyGatewayHome() (string, error) {
+	return r.childPath("", r.HomeDir, ".claude", LegacyGatewayDirName)
 }
 
 // StateDir returns MODEL_GATEWAY_STATE_DIR or the gateway home.

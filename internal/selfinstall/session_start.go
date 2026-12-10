@@ -50,14 +50,15 @@ func PublishSessionStart(ctx context.Context, resolver paths.Resolver, p Publica
 	if len(images) < 2 || images[0].Path != cmdTarget || images[1].Path != updTarget {
 		return SessionStartResult{}, publishFailure(cmdTarget, errors.New("unexpected launcher images"))
 	}
-	if err := publishImagesAt(lock, gatewayHome, images[:2]); err != nil {
+	verifySettled, err := publishImagesAt(ctx, lock, resolver, images[:2], 2)
+	if err != nil {
 		return SessionStartResult{}, err
 	}
 	if len(images) < 3 {
 		return SessionStartResult{}, nil
 	}
 	breadcrumb := images[2]
-	written, reason, err := publishBreadcrumbAt(lock, breadcrumb)
+	written, reason, err := publishBreadcrumbAt(lock, breadcrumb, verifySettled)
 	if err != nil {
 		return SessionStartResult{}, err
 	}

@@ -22,8 +22,9 @@ import (
 )
 
 type observation struct {
-	home, config, gateway, link *os.File
-	target                      string
+	home, config, link       *os.File
+	goGateway, legacyGateway struct{ file *os.File }
+	target                   string
 }
 
 // Observe is unsupported without descriptor-relative access and link pinning.
@@ -52,6 +53,12 @@ func (*Anchor) UnlockHome() error { return errors.ErrUnsupported }
 
 // Initialize is unsupported on this platform.
 func (*Anchor) Initialize() error { return errors.ErrUnsupported }
+
+// InitializeGoGateway is unsupported on this platform.
+func (*Anchor) InitializeGoGateway() error { return errors.ErrUnsupported }
+
+// InitializeLegacyGateway is unsupported on this platform.
+func (*Anchor) InitializeLegacyGateway() error { return errors.ErrUnsupported }
 
 // Close has nothing to release on this platform.
 func (*Anchor) Close() error { return nil }

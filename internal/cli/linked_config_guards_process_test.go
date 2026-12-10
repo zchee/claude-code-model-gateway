@@ -364,9 +364,6 @@ func TestConfigLinkSetupDescendants(t *testing.T) {
 				t.Run(topologyName, func(t *testing.T) {
 					linked := topology.linked
 					f := newConfigLinkHome(t, linked)
-					if tt.leaf == "model-gateway" {
-						f.seedJournal(t, true, false)
-					}
 					var started bool
 					code, out, stderr := configLinkSetup(t, f, false, nil, &started)
 					configLinkSuccess(t, code, out, stderr)

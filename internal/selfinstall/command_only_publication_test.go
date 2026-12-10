@@ -18,22 +18,16 @@ package selfinstall
 
 import (
 	"context"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"testing"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
 )
-
-// cpeTPublishFailure starts the one diagnostic of a failed command-only publication; the target path follows it, and
-// its *fs.PathError reports that target.
-const cpeTPublishFailure = "cannot publish model-gateway command launcher at "
 
 // cpeTAged is the modification time every fixture entry is given before a row observes it, so that a rewrite with
 // the same bytes within the file system's coarse timestamp tick still shows.
@@ -64,10 +58,7 @@ const (
 	// cpeTKept finds the whole tree as it was: the target's inode, mode, bytes and modification time, and the entries
 	// and modification time of its directory.
 	cpeTKept
-	// cpeTReplaced finds a new inode at the target holding the renderer's bytes and mode, while the prior inode, held
-	// open, keeps its own mode and bytes.
-	cpeTReplaced
-	// cpeTRefused finds the publication diagnostic reporting the target and the whole tree as it was.
+	// cpeTRefused finds the error and the whole tree as it was.
 	cpeTRefused
 )
 
@@ -80,14 +71,16 @@ func TestCommandOnlyPublication(t *testing.T) {
 		mode     fs.FileMode
 		// sentinels places the updater, the breadcrumb, the stable binary, the catalog, the settings, a hook and both
 		// registries, none of which a command-only publication may change.
-		sentinels bool
+		sentinels     bool
+		nodeSentinels bool
 		// stray places a regular file holding the Go command image beside the target, as an interrupted publication
 		// might leave under another name.
 		stray bool
 		// pluginRoot publishes with an installed plugin root and its manifest, for which the renderer adds a breadcrumb.
 		pluginRoot bool
-		// unreadableRegistry places a directory at the config registry path: legacy-only evidence a commit ignores.
-		unreadableRegistry bool
+		// wantInput names the input a refusal should report, when applicable.
+		wantInput  string
+		wantLegacy bool
 		// rerun publishes a second time after the first and expects the second to change nothing.
 		rerun bool
 		want  cpeTOutcome
@@ -115,25 +108,20 @@ func TestCommandOnlyPublication(t *testing.T) {
 		"success: a rerun after a completed publication changes nothing": {
 			rerun: true, want: cpeTCreated,
 		},
-		// Catches a target left at mode 0644 or at the prior inode, and a prior inode whose mode or bytes changed.
-		"success: identical bytes with mode 0644 end as a new private file": {
-			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o644, want: cpeTReplaced,
+		"error: identical bytes with mode 0644 are not repaired": {
+			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o644, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
-		// Catches a target that keeps its executable bit or its inode because the bytes are equal.
-		"success: identical bytes with mode 0700 end as a new private file": {
-			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o700, want: cpeTReplaced,
+		"error: identical bytes with mode 0700 are not repaired": {
+			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o700, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
-		// Catches a read-only prior file left at the target, and a prior inode whose mode or bytes changed.
-		"success: identical bytes with mode 0400 end as a new private file": {
-			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o400, want: cpeTReplaced,
+		"error: identical bytes with mode 0400 are not repaired": {
+			history: cpeTCommitted, launcher: cpeTGoCommand, mode: 0o400, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
-		// Catches a target left at the prior inode, and a prior inode whose bytes changed.
-		"success: the Node command launcher is replaced after a commit": {
-			history: cpeTCommitted, launcher: cpeTNodeCommand, want: cpeTReplaced,
+		"error: a Node command launcher is not replaced after a commit": {
+			history: cpeTCommitted, launcher: cpeTNodeCommand, want: cpeTRefused, wantLegacy: true,
 		},
-		// Catches a prefix of the image taken for a completed publication.
-		"success: partial Go bytes left by an interrupted publication are replaced": {
-			history: cpeTCommitted, launcher: cpeTGoCommandPart, want: cpeTReplaced,
+		"error: partial Go bytes left by an interrupted publication are not replaced": {
+			history: cpeTCommitted, launcher: cpeTGoCommandPart, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
 		// Catches a publication judged complete from a file other than the target.
 		"success: a stray copy beside an absent target is not a completed publication": {
@@ -141,20 +129,21 @@ func TestCommandOnlyPublication(t *testing.T) {
 		},
 		// Catches an entry added or removed, or a recorded mode, bytes, inode or modification time that changed, anywhere
 		// but at the command launcher and the directories above it; the existing consumer inputs are among them.
-		"success: the updater, the breadcrumb and other gateway files stay as they were": {
+		"success: command-only publication preserves files in a populated home": {
 			history: cpeTCommitted, sentinels: true, want: cpeTCreated,
+		},
+		"error: the Node updater and registry entries veto command-only publication without changing other files": {
+			history: cpeTCommitted, sentinels: true, nodeSentinels: true, want: cpeTRefused, wantLegacy: true,
 		},
 		// Catches a publication after which any other image the renderer returns is present.
 		"success: a publication naming a plugin root changes only the command launcher": {
 			history: cpeTCommitted, pluginRoot: true, want: cpeTCreated,
 		},
-		// Catches a target validation skipped because a commit authorized publication, and a link followed.
-		"error: a symlinked target is refused beside an unreadable legacy-only registry": {
-			history: cpeTCommitted, unreadableRegistry: true, launcher: cpeTLinkToGoCommand, want: cpeTRefused,
+		"error: a symlinked target is refused after a commit": {
+			history: cpeTCommitted, launcher: cpeTLinkToGoCommand, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
-		// Catches a directory at the target removed or published into.
 		"error: a directory at the target is refused": {
-			history: cpeTCommitted, launcher: cpeTDirectory, want: cpeTRefused,
+			history: cpeTCommitted, launcher: cpeTDirectory, want: cpeTRefused, wantInput: cpeTInputLauncher,
 		},
 	}
 	for name, tt := range tests {
@@ -171,11 +160,14 @@ func TestCommandOnlyPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tt.unreadableRegistry {
-				h.placeRegistry(t, h.configRegistry, cpeTRegistry{directory: true})
-			}
 			if tt.sentinels {
-				h.place(t, h.updater, cpeTNodeUpdater)
+				updater := cpeTGoUpdater
+				registry := cpeTRegistry{data: `{"plugins":{}}`}
+				if tt.nodeSentinels {
+					updater = cpeTNodeUpdater
+					registry.data = cpeTRegistryLegacy
+				}
+				h.place(t, h.updater, updater)
 				sinsTWrite(t, h.breadcrumb, []byte(`{"schemaVersion":1,"name":"model-gateway"}`+"\n"), 0o600)
 				sinsTWrite(t, filepath.Join(h.gatewayHome, "bin", "model-gateway"), []byte("stable sentinel\n"), 0o755)
 				sinsTWrite(t, filepath.Join(h.gatewayHome, "catalog.json"), []byte("{}\n"), 0o600)
@@ -183,9 +175,8 @@ func TestCommandOnlyPublication(t *testing.T) {
 				sinsTWrite(t, hook, []byte("#!/bin/sh\necho hook sentinel\n"), 0o700)
 				sinsTWrite(t, filepath.Join(h.home, ".claude", "settings.json"),
 					[]byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"`+hook+`"}]}]}}`+"\n"), 0o600)
-				// A commit ignores the registries, so legacy entries in both stay what they are.
-				h.placeRegistry(t, h.cacheRegistry, cpeTRegistry{data: cpeTRegistryLegacy})
-				h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: cpeTRegistryLegacy})
+				h.placeRegistry(t, h.cacheRegistry, registry)
+				h.placeRegistry(t, h.configRegistry, registry)
 			}
 			stray := filepath.Join(h.gatewayHome, ".model-gateway.js.interrupted")
 			if tt.stray {
@@ -201,16 +192,6 @@ func TestCommandOnlyPublication(t *testing.T) {
 			}
 			cpeTAge(t, h.root)
 
-			// The prior target stays open, so that what became of its inode can be observed after a replacement.
-			var prior *os.File
-			var priorData []byte
-			if info, err := os.Lstat(h.launcher); err == nil && info.Mode().IsRegular() {
-				priorData = h.imageBytes(t, tt.launcher)
-				if prior, err = os.OpenFile(h.launcher, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err != nil {
-					t.Fatalf("fixture: open the prior target: %v", err)
-				}
-				defer func() { _ = prior.Close() }()
-			}
 			before := cpeTTree(t, h.root)
 			resolver := h.resolver()
 			publish := func() error {
@@ -221,8 +202,15 @@ func TestCommandOnlyPublication(t *testing.T) {
 
 			err := publish()
 			if tt.want == cpeTRefused {
-				cpeTCheckDiagnostic(t, "publication", err, cpeTPublishFailure, h.launcher, h.competitors()...)
 				cpeTUnchanged(t, "a refused publication", h.root, before)
+				switch {
+				case err == nil:
+					t.Error("publication succeeded; want a refusal")
+				case tt.wantLegacy:
+					cpeTCheckRefusal(t, "publication", err)
+				case tt.wantInput != "":
+					h.checkInput(t, "publication", err, tt.wantInput)
+				}
 				return
 			}
 			if err != nil {
@@ -270,23 +258,6 @@ func TestCommandOnlyPublication(t *testing.T) {
 				mayChange = nil
 				if diff := gocmp.Diff(before[target], got); diff != "" {
 					t.Errorf("an equal target changed (-before +after):\n%s", diff)
-				}
-			case cpeTReplaced:
-				old := before[target]
-				if got.Dev == old.Dev && got.Inode == old.Inode {
-					t.Errorf("the target keeps inode %d; want a new file renamed over it", got.Inode)
-				}
-				// The prior inode was neither chmodded nor rewritten.
-				info, err := prior.Stat()
-				if err != nil {
-					t.Fatal(err)
-				}
-				data, err := io.ReadAll(io.NewSectionReader(prior, 0, info.Size()+1))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if info.Mode() != old.Mode || string(data) != string(priorData) {
-					t.Errorf("the prior inode now has mode %v and %d bytes; want its own mode %v and %d bytes unchanged", info.Mode(), len(data), old.Mode, len(priorData))
 				}
 			}
 

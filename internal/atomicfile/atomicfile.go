@@ -124,12 +124,25 @@ type writer struct {
 	// [ReplaceSettingsInfoChecked].
 	settingsVeto func(parent fs.FileInfo, leaf string, current fs.FileInfo) error
 	guard        func() error
+	beforeCommit func() error
 }
 
 // Guarded checks an operation's retained bindings before staging, publication,
 // and optional cleanup. Failed publication cleans up only a verified owned sibling.
 func Guarded(check func() error) WriteOption {
 	return func(w *writer) { w.guard = check }
+}
+
+// BeforeCommit checks an additional condition after staging, before the final
+// binding and stage identity checks and each attempt to publish the staged file.
+func BeforeCommit(check func() error) WriteOption {
+	return func(w *writer) { w.beforeCommit = check }
+}
+
+// BeforeExclusiveLink runs immediately before linking a staged file in [Dir.CreateExclusive],
+// after its final binding and stage identity checks. It does not run on the earlier existence check.
+func BeforeExclusiveLink(run func()) WriteOption {
+	return func(w *writer) { w.beforeLink = run }
 }
 
 // noteStaged records path as a staged sibling of role that the replacement named, when the writer

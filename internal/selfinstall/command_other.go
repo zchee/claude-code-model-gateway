@@ -17,17 +17,28 @@
 package selfinstall
 
 import (
+	"context"
 	"errors"
 	"io/fs"
+	"os"
 
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
-type homeLock struct{}
+type homeLock struct {
+	anchor     *configanchor.Anchor
+	registries []registryObservation
+}
 
 // readBoundedRegular returns errors.ErrUnsupported on non-Unix platforms.
 func readBoundedRegular(string, int64) ([]byte, bool, error) {
 	return nil, false, errors.ErrUnsupported
+}
+
+// readBoundedRegularAt returns errors.ErrUnsupported on non-Unix platforms.
+func readBoundedRegularAt(*os.File, string, int64) ([]byte, fs.FileInfo, error) {
+	return nil, nil, errors.ErrUnsupported
 }
 
 // acquireHomeLock returns errors.ErrUnsupported on non-Unix platforms.
@@ -45,10 +56,6 @@ func releaseHomeLock(*homeLock) error { return nil }
 func revalidateHomeLock(*homeLock, string, string) bool { return false }
 
 // publishImagesAt returns errors.ErrUnsupported on non-Unix platforms.
-func publishImagesAt(_ *homeLock, gatewayHome string, images []Image) error {
-	target := gatewayHome
-	if len(images) > 0 {
-		target = images[0].Path
-	}
-	return publishFailure(target, errors.ErrUnsupported)
+func publishImagesAt(_ context.Context, _ *homeLock, _ paths.Resolver, images []Image, _ int) (func() error, error) {
+	return nil, publishFailure(images[0].Path, errors.ErrUnsupported)
 }

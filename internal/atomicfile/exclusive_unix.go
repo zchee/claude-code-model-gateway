@@ -80,6 +80,9 @@ func (w writer) createExclusiveAt(root *directory, base string, data []byte, mod
 		return nil
 	}
 	if err := w.replace(root, base, data, mode, nil, true, nil); err != nil {
+		if cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
 		return err
 	}
 	return cleanupErr
