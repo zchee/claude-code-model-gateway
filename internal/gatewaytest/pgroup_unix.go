@@ -18,6 +18,7 @@ package gatewaytest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"sync"
@@ -27,9 +28,10 @@ import (
 )
 
 type pgroupRunResult struct {
-	started       bool
-	canceledByCmd bool
-	err           error
+	started        bool
+	canceledByCmd  bool
+	err            error
+	observationErr error
 }
 
 type pgroupGuard struct {
@@ -51,7 +53,13 @@ func pgroupKillAllowed(pid, pgid, selfPGID int) bool {
 
 // runCommandWithProcessGroup starts cmd in a process group of its own and waits for it. Once Start returned without
 // error and the cancellation of ctx is armed, it calls each non-nil started on this goroutine, before the wait.
+// A non-nil observationErr in the result means the runner could not observe the child's exit before Wait.
+// The runner still attempts its existing cleanup sweep when observation fails, and the guard may suppress the group signal.
 func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd, started ...func()) pgroupRunResult {
+	return runCommandWithProcessGroupObserving(ctx, cmd, observeChildExit, started...)
+}
+
+func runCommandWithProcessGroupObserving(ctx context.Context, cmd *exec.Cmd, observe func(int) error, started ...func()) pgroupRunResult {
 	origSys := cmd.SysProcAttr
 	origCancel := cmd.Cancel
 	allowGroup := origSys == nil || origSys.Setpgid
@@ -97,17 +105,21 @@ func runCommandWithProcessGroup(ctx context.Context, cmd *exec.Cmd, started ...f
 		}
 	}
 
-	_ = observeChildExit(pid)
+	observationErr := observe(pid)
 	canceledByCmd := guard.sweepAndMarkReaped()
 	if !stop() {
 		<-killDone
 	}
 
 	waitErr := cmd.Wait()
+	if observationErr != nil {
+		observationErr = fmt.Errorf("observe child %d exit: %w", pid, observationErr)
+	}
 	return pgroupRunResult{
-		started:       true,
-		canceledByCmd: canceledByCmd,
-		err:           waitErr,
+		started:        true,
+		canceledByCmd:  canceledByCmd,
+		err:            waitErr,
+		observationErr: observationErr,
 	}
 }
 

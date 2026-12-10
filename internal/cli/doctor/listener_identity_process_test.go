@@ -3496,6 +3496,10 @@ func TestDoctorRowStartClassification(t *testing.T) {
 		"error: a clean end beside a joined cleanup error is a fixture error": {
 			earlyExit: true, started: true, runner: errors.Join(errors.New("exit status 1"), errors.New("close the sandbox root: bad file descriptor")), want: docLstTFixtureError,
 		},
+		"error: a normal exit status joined with an observation error is not a natural end": {
+			// A zero Unix wait status models a normal exit for the classifier.
+			earlyExit: true, started: true, runner: errors.Join(&exec.ExitError{ProcessState: new(os.ProcessState)}, errors.New("observe child exit")), want: docLstTFixtureError,
+		},
 		"error: an exit error without a process state is not a natural end": {
 			earlyExit: true, started: true, runner: &exec.ExitError{}, want: docLstTFixtureError,
 		},

@@ -22,9 +22,10 @@ import (
 )
 
 type pgroupRunResult struct {
-	started       bool
-	canceledByCmd bool
-	err           error
+	started        bool
+	canceledByCmd  bool
+	err            error
+	observationErr error
 }
 
 // runCommandWithProcessGroup starts cmd and waits for it. Once Start returned without error and the cancellation of

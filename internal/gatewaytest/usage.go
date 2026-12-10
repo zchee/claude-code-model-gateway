@@ -132,12 +132,20 @@ func runBoundedFixture(parent context.Context, cmd *exec.Cmd, limit time.Duratio
 		}
 		return res.err
 	}
+	return fixtureWaitError(ctx, res)
+}
+
+func fixtureWaitError(ctx context.Context, res pgroupRunResult) error {
 	err := res.err
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		err = errors.Join(ctxErr, err)
 	}
 	if res.canceledByCmd && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		err = errors.Join(context.Canceled, err)
+	}
+	// The low-level result keeps the observation diagnostic; error-only fixture methods do not expose it for a passing run.
+	if err != nil && res.observationErr != nil {
+		err = errors.Join(err, res.observationErr)
 	}
 	return err
 }

@@ -306,6 +306,9 @@ func runIsolatedRowsParent(t *testing.T, topTest string, rows []string, netns bo
 				err = errors.Join(context.Canceled, err)
 			}
 			subT.Logf("isolated row %q output:\n%s", row, out.String())
+			if res.observationErr != nil {
+				subT.Logf("isolated row %q: %v", row, res.observationErr)
+			}
 
 			parentCancelled := subT.Context().Err() != nil
 			outerTimedOut := ctx.Err() != nil
