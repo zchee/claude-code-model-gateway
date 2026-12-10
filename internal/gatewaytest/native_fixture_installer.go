@@ -108,7 +108,9 @@ type NativeInstallerEvent struct {
 	Ready      bool
 	Printed    bool
 	Completed  bool
-	Ended      bool
+	// Ended reports that the controller recorded the final DONE or COMPLETED frame. It is set before attempting
+	// the final acknowledgement and stays true if sending it fails. It does not imply the session or child exited.
+	Ended bool
 }
 
 // NativeInstallerBytes reads and verifies the compiled binary bytes for variant using env and the linked identities.
@@ -333,7 +335,9 @@ func (c *NativeInstallerController) holdBefore(op byte) (reached <-chan struct{}
 	return h.reached, heldAt, h.release
 }
 
-// Events returns an immutable snapshot of every installer invocation recorded so far.
+// Events returns an immutable snapshot of every installer invocation recorded so far without waiting for sessions to
+// finish. An event's Ended field reports that the controller recorded the final frame, not whether its
+// acknowledgement was sent; a final frame that was read but is still held is not recorded yet.
 func (c *NativeInstallerController) Events() []NativeInstallerEvent {
 	c.mu.Lock()
 	sessions := slices.Clone(c.sessions)
@@ -353,9 +357,11 @@ func sessionEvents(sessions []*installerSession) []NativeInstallerEvent {
 	return out
 }
 
-// CheckEnded waits up to timeout for every recorded witnessed session (or all sessions with Ready == true) to close
-// its control socket cleanly, returning the count of witnessed sessions, whether any failed readiness, and whether all
-// reached EOF before timeout.
+// CheckEnded copies the list of recorded sessions and waits, one after another and with one timer for all of them,
+// for those that have Ready set when their turn comes to finish handling their control sockets. It returns the
+// number of ready sessions it reached, and false if the timer case is selected in one of those waits; when both a
+// handler's end and the timer are ready for a wait, either case can be selected. It does not check the event's Ended
+// field, acknowledgement delivery, or child exit.
 func (c *NativeInstallerController) CheckEnded(timeout time.Duration) (readyCount int, endedAll bool) {
 	c.mu.Lock()
 	sessions := slices.Clone(c.sessions)
@@ -381,12 +387,14 @@ func (c *NativeInstallerController) CheckEnded(timeout time.Duration) (readyCoun
 	return readyCount, true
 }
 
-// Drain takes the sessions recorded when it is called, ready or not, waits until each of them has read its control
-// socket to the end, and returns the events of exactly those sessions, so that every frame their children sent
-// before they ended, a completion included, is in them. A session recorded after that cut is neither waited for nor
-// returned. The wait is the join itself, not a polling window: a session ends at its child's end of stream, at a
-// protocol error or at its own deadline, so the end of a session is not by itself proof that its child exited. When
-// ctx ends first, Drain returns ctx's cause and no events, and the sessions are left as they are.
+// Drain takes the sessions in the controller's list at the moment it copies that list, ready or not, waits for
+// their control handlers to finish, and returns the events of exactly those sessions. A session recorded after that
+// cut is neither waited for nor returned. In these events Ended reports that the handler recorded the final frame,
+// not that it sent the acknowledgement successfully. A handler can finish after its final send attempt, on a
+// protocol or socket error, or at its deadline. Finishing is not proof that the child exited. If a wait selects the
+// end of ctx, Drain returns no events and an error wrapping ctx's cause, and leaves the sessions as they are. If both
+// a handler's end and the end of ctx are ready for a wait, either case can be selected; with no session to wait for,
+// Drain does not check ctx.
 func (c *NativeInstallerController) Drain(ctx context.Context) ([]NativeInstallerEvent, error) {
 	c.mu.Lock()
 	sessions := slices.Clone(c.sessions)
@@ -554,8 +562,8 @@ func (c *NativeInstallerController) servePeer(peer *NativePeer, capSecret [nativ
 		if _, err := peer.receive(ctx, peer.end, nativeOpDone, 0); err != nil {
 			return
 		}
-		_ = peer.send(ctx, peer.end, nativeOpReceived, nil)
 		sess.markEnded()
+		_ = peer.send(ctx, peer.end, nativeOpReceived, nil)
 		return
 	}
 
@@ -586,8 +594,9 @@ func (c *NativeInstallerController) servePeer(peer *NativePeer, capSecret [nativ
 			return
 		}
 	}
-	_ = peer.send(ctx, peer.end, nativeOpReceived, nil)
+	// Publish the end before the acknowledgement lets the child return.
 	sess.markEnded()
+	_ = peer.send(ctx, peer.end, nativeOpReceived, nil)
 }
 
 func (c *NativeInstallerController) sendReleasePlan(ctx context.Context, peer *NativePeer, sendStdout bool, plan NativeInstallerPlan) error {
