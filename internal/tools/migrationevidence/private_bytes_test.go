@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ type rehEvPrivTGolden struct {
 // waited on.
 var rehEvPrivTGoldens = map[string]rehEvPrivTGolden{
 	"cold hook with the binary absent": {
-		stdout: `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-code-model-gateway@v0.57.0, then claude-code-model-gateway setup."}}` + "\n",
+		stdout: `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}` + "\n",
 		exit:   new(uint8(0)),
 	},
 	"fixed legacy refusal": {

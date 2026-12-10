@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,11 +30,11 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
 )
 
 const discoveryGatewayURL = "http://127.0.0.1:19999"
@@ -191,7 +191,7 @@ func TestForcedDiscoverySyncNeverOverwritesNewerGeneration(t *testing.T) {
 // discoverySyncWait is where the newer refresh's sync parks behind the older forced sync: the
 // read-compare-write of the discovery cache takes one sync.Mutex in (*Cache).SyncDiscoveryCache.
 var discoverySyncWait = mutexWait{
-	entry:     "github.com/zchee/claude-code-model-gateway/internal/worker/modelcache_test.refreshBehindParkedSync",
+	entry:     "github.com/zchee/claude-model-gateway/internal/worker/modelcache_test.refreshBehindParkedSync",
 	blockedIn: modelcacheFunc + "(*Cache).SyncDiscoveryCache",
 }
 

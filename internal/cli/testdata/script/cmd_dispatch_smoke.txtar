@@ -74,7 +74,7 @@ stderr 'proxy binary missing'
 -- wired_settings.json --
 {"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
 -- disabled_settings.json --
-{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false},"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
+{"enabledPlugins":{"model-gateway@claude-model-gateway":false},"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:${CODEX_GATEWAY_PORT}"}}
 -- models_list.json --
 {"object":"list","data":[{"id":"claude-gpt-6-astra[1m]"}]}
 -- prompt_gate.json --

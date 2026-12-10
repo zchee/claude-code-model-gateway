@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,7 +37,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
 const (
@@ -46,7 +46,7 @@ const (
 	// slTSandboxDir includes a space and an apostrophe to reject unquoted launcher paths.
 	slTSandboxDir = "sandbox with space and 'apostrophe'"
 	// slTMissingBinaryStderr is the exact error diagnostic emitted when the stable binary cannot spawn.
-	slTMissingBinaryStderr = "model-gateway: could not run the stable binary; run claude-code-model-gateway setup.\n"
+	slTMissingBinaryStderr = "model-gateway: could not run the stable binary; run claude-model-gateway setup.\n"
 	// slTForwardExitStatus is the exit code the fixture exits with after catching a forwarded signal.
 	slTForwardExitStatus = 29
 )

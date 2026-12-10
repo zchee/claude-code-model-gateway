@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,7 +31,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
 type realAdTSandbox struct {
@@ -89,7 +89,7 @@ func realAdTNewSandbox(t *testing.T) *realAdTSandbox {
 	binDir := filepath.Join(root, "sbin")
 	hosts := filepath.Join(home, "hosts")
 	cacheOldDir := filepath.Join(root, "plugins", "cache", "eigenwise-toolshed", "model-gateway", "0.9.0")
-	cacheNewDir := filepath.Join(root, "plugins", "cache", "claude-code-model-gateway", "model-gateway", "1.0.0")
+	cacheNewDir := filepath.Join(root, "plugins", "cache", "claude-model-gateway", "model-gateway", "1.0.0")
 	sentinelPath := filepath.Join(root, "sentinel.txt")
 	probeOutPath := filepath.Join(root, "must-not-exist.marker")
 	journalDir := filepath.Join(home, ".claude", "model-gateway", "logs")

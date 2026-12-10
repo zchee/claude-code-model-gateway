@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,30 +39,30 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
-	"github.com/zchee/claude-code-model-gateway/internal/install"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/pickerguard"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
-	statuscore "github.com/zchee/claude-code-model-gateway/internal/status"
-	"github.com/zchee/claude-code-model-gateway/internal/wiring"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/install"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/pickerguard"
+	"github.com/zchee/claude-model-gateway/internal/pins"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
+	statuscore "github.com/zchee/claude-model-gateway/internal/status"
+	"github.com/zchee/claude-model-gateway/internal/wiring"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
 )
 
 const (
-	gatewayPluginID      = "model-gateway@claude-code-model-gateway"
+	gatewayPluginID      = "model-gateway@claude-model-gateway"
 	minProxyVersion      = "0.1.14"
 	proxyProbeTimeout    = 10 * time.Second
 	proxyProbeByteLimit  = 4096
@@ -71,7 +71,7 @@ const (
 	proxyExitPollDelay   = 100 * time.Millisecond
 	maxSettingsBytes     = 1 << 20
 
-	disabledMsg   = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.\n"
+	disabledMsg   = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-model-gateway in enabledPlugins or unwire with env --remove.\n"
 	stoppedMsg    = "model-gateway is intentionally stopped; run start to resume.\n"
 	legacyHomeMsg = "model-gateway: legacy installation detected; run migrate\n"
 	legacyURLMsg  = "Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire."

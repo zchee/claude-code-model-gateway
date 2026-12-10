@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,13 +30,13 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog"
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog/modeldata"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog/modeldata"
+	"github.com/zchee/claude-model-gateway/internal/pins"
 )
 
 // mparTModule is the module path that the import scan prefixes to the packages it looks for.
-const mparTModule = "github.com/zchee/claude-code-model-gateway"
+const mparTModule = "github.com/zchee/claude-model-gateway"
 
 // mparTEmpty is the compact catalog object a reader yields for a missing, malformed or unreadable
 // catalog; its timestamp is zero.

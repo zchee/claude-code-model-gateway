@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ import (
 	"encoding/json/jsontext"
 	"strconv"
 
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
 
 // MergeUsage applies one stream event to accumulated usage, replacing supplied fields rather than summing them.

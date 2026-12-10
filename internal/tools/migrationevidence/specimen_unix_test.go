@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,7 +31,7 @@ const (
 	rehEvTSourceTree   = "22be5dae8859c7307906f938fa364b7ffadf006c"
 	rehEvTPluginTree   = "aaf4f26b527c2ff08dbc47707a5f69e6ec2cf40a"
 
-	rehEvTPackage = "github.com/zchee/claude-code-model-gateway/internal/migrate"
+	rehEvTPackage = "github.com/zchee/claude-model-gateway/internal/migrate"
 
 	// SHA-256 of the empty stream.
 	rehEvTEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

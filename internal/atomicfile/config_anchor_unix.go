@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 )
 
 // Observe pins a settings parent, its final link if any, and its target parent.

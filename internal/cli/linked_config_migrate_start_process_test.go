@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -38,11 +38,11 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/shirou/gopsutil/v4/process"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
 )
 
 const configLinkMigrationBinary = "migration-gateway-fixture"
@@ -93,7 +93,7 @@ func configLinkBuildMigrationGateway(t *testing.T) {
 		t.Fatalf("cannot forward private build directory through PATH: %q", buildDir)
 	}
 	bin := filepath.Join(buildDir, configLinkMigrationBinary)
-	versionFlag := "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=" + version.String()
+	versionFlag := "-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=" + version.String()
 	env := append(os.Environ(), "GOENV=off", "GOTOOLCHAIN=local", "GOWORK=off", "GOFLAGS=-mod=readonly", "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH)
 	code, out, stderr := coldInstallTRunCmd(t, t.Context(), goTool, []string{"build", "-ldflags", versionFlag, "-o", bin, "."}, repo, env, "")
 	if code != 0 {

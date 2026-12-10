@@ -1,4 +1,4 @@
-module github.com/zchee/claude-code-model-gateway
+module github.com/zchee/claude-model-gateway
 
 go 1.27
 

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,8 +25,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
 )
 
 const sandboxHome = "sandbox-home"
@@ -239,32 +239,32 @@ func TestRunCompletions(t *testing.T) {
 			wantLine: "    complete -o default -F __start_model-gateway model-gateway",
 		},
 		"success: bash for go install name": {
-			args:     []string{"claude-code-model-gateway", "completions", "bash"},
-			wantLine: "    complete -o default -F __start_claude-code-model-gateway claude-code-model-gateway",
+			args:     []string{"claude-model-gateway", "completions", "bash"},
+			wantLine: "    complete -o default -F __start_claude-model-gateway claude-model-gateway",
 		},
 		"success: zsh for stable name": {
 			args:     []string{"model-gateway", "completions", "zsh"},
 			wantLine: "compdef _model-gateway model-gateway",
 		},
 		"success: zsh for go install name": {
-			args:     []string{"claude-code-model-gateway", "completions", "zsh"},
-			wantLine: "compdef _claude-code-model-gateway claude-code-model-gateway",
+			args:     []string{"claude-model-gateway", "completions", "zsh"},
+			wantLine: "compdef _claude-model-gateway claude-model-gateway",
 		},
 		"success: fish for stable name": {
 			args:     []string{"model-gateway", "completions", "fish"},
 			wantLine: `complete -c model-gateway -n 'not __model_gateway_requires_order_preservation && __model_gateway_prepare_completions' -f -a '$__model_gateway_comp_results'`,
 		},
 		"success: fish for go install name": {
-			args:     []string{"claude-code-model-gateway", "completions", "fish"},
-			wantLine: `complete -c claude-code-model-gateway -n 'not __claude_code_model_gateway_requires_order_preservation && __claude_code_model_gateway_prepare_completions' -f -a '$__claude_code_model_gateway_comp_results'`,
+			args:     []string{"claude-model-gateway", "completions", "fish"},
+			wantLine: `complete -c claude-model-gateway -n 'not __claude_model_gateway_requires_order_preservation && __claude_model_gateway_prepare_completions' -f -a '$__claude_model_gateway_comp_results'`,
 		},
 		"success: powershell for stable name": {
 			args:     []string{"model-gateway", "completions", "powershell"},
 			wantLine: `Register-ArgumentCompleter -CommandName 'model-gateway' -ScriptBlock ${__model_gatewayCompleterBlock}`,
 		},
 		"success: powershell for go install name": {
-			args:     []string{"claude-code-model-gateway", "completions", "powershell"},
-			wantLine: `Register-ArgumentCompleter -CommandName 'claude-code-model-gateway' -ScriptBlock ${__claude_code_model_gatewayCompleterBlock}`,
+			args:     []string{"claude-model-gateway", "completions", "powershell"},
+			wantLine: `Register-ArgumentCompleter -CommandName 'claude-model-gateway' -ScriptBlock ${__claude_model_gatewayCompleterBlock}`,
 		},
 		"error: unknown shell": {
 			args:       []string{"model-gateway", "completions", "unknown"},
@@ -272,7 +272,7 @@ func TestRunCompletions(t *testing.T) {
 			wantError:  "model-gateway: unsupported shell \"unknown\"\n",
 		},
 		"error: missing shell": {
-			args:       []string{"claude-code-model-gateway", "completions"},
+			args:       []string{"claude-model-gateway", "completions"},
 			wantStatus: 1,
 			wantError:  "model-gateway: accepts 1 arg(s), received 0\n",
 		},
@@ -337,8 +337,8 @@ func TestRunVersion(t *testing.T) {
 			wantError: "model-gateway: unknown command \"extra\" for \"model-gateway version\"\n",
 		},
 		"error: extra argument with go install name": {
-			program:   "claude-code-model-gateway",
-			wantError: "model-gateway: unknown command \"extra\" for \"claude-code-model-gateway version\"\n",
+			program:   "claude-model-gateway",
+			wantError: "model-gateway: unknown command \"extra\" for \"claude-model-gateway version\"\n",
 		},
 	}
 	for name, tt := range tests {
@@ -499,7 +499,7 @@ func TestRunUsage(t *testing.T) {
 			args: []string{"model-gateway", "help", "setup"}, name: "model-gateway", wantStatus: 1,
 		},
 		"error: long help switch with go install name": {
-			args: []string{"claude-code-model-gateway", "--help"}, name: "claude-code-model-gateway", wantStatus: 1,
+			args: []string{"claude-model-gateway", "--help"}, name: "claude-model-gateway", wantStatus: 1,
 		},
 		"error: short help switch": {
 			args: []string{"model-gateway", "-h"}, name: "model-gateway", wantStatus: 1,

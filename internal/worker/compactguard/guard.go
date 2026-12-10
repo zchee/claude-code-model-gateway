@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,11 +25,11 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/outcome"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sse"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/upstream"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/proxymodels"
+	"github.com/zchee/claude-model-gateway/internal/worker/outcome"
+	"github.com/zchee/claude-model-gateway/internal/worker/sse"
+	"github.com/zchee/claude-model-gateway/internal/worker/upstream"
 )
 
 const (

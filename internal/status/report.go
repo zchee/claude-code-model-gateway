@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,14 +24,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/pins"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
 )
 
 // File names below the state root, as the source names them (lib/context-window.js, lib/anthropic-catalog.js:10).

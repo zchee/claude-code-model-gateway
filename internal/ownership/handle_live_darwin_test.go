@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 )
 
 // handleTReferencePath is the import path of the package itself; a copy of it never forwards.
-const handleTReferencePath = "github.com/zchee/claude-code-model-gateway/internal/ownership"
+const handleTReferencePath = "github.com/zchee/claude-model-gateway/internal/ownership"
 
 func handleTIsReference() bool { return reflect.TypeFor[Handle]().PkgPath() == handleTReferencePath }
 

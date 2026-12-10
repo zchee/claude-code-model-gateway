@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,12 +35,12 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
+	"github.com/zchee/claude-model-gateway/internal/cli"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const configLinkPriorStable = "#!/bin/sh\n[ \"$1\" = version ] || exit 2\nprintf '%s\\n' '0.9.0'\n"

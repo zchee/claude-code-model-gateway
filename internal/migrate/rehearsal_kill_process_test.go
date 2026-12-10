@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -63,7 +63,7 @@ func TestMigrationKillRecovery(t *testing.T) {
 	}
 	rehCopyFile(t, "/bin/sh", shPath, 0o755)
 	rehCopyFile(t, nodeSrc, nodePath, 0o755)
-	rehCopyFile(t, filepath.Join(stageRoot, "claude-code-model-gateway"), goCLIPath, 0o755)
+	rehCopyFile(t, filepath.Join(stageRoot, "claude-model-gateway"), goCLIPath, 0o755)
 	rehCopyFile(t, psSrc, filepath.Join(pinnedDir, "bin", "ps"), 0o755)
 	rehCopyFile(t, lsofSrc, filepath.Join(pinnedDir, "bin", "lsof"), 0o755)
 

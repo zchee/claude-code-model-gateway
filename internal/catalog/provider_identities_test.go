@@ -6,9 +6,9 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
+	"github.com/zchee/claude-model-gateway/internal/catalog"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/proxymodels"
 )
 
 func TestProviderCatalogIdentities(t *testing.T) {

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,12 +29,12 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/readinessgate"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/cli/readinessgate"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 func setupCliTWrite(t *testing.T, path, content string, mode os.FileMode) {
@@ -86,7 +86,7 @@ func TestLegacyReadinessGate(t *testing.T) {
 		},
 		"success: explicit plugin disable overrides legacy URL": {
 			event:      "UserPromptSubmit",
-			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"},"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}`,
+			settings:   `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com"},"enabledPlugins":{"model-gateway@claude-model-gateway":false}}`,
 			wantCode:   0,
 			wantErrSub: "Model Gateway recovery is explicitly disabled;",
 		},

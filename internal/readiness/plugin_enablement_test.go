@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,14 +19,14 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
 )
 
 // TestPluginEnablement decides the plugin-enablement part of the readiness policy for the plugin ID the caller
 // passes. The settings slice is given in precedence order: local project file, shared project file, user file.
 func TestPluginEnablement(t *testing.T) {
 	const (
-		newID     = "model-gateway@claude-code-model-gateway"
+		newID     = "model-gateway@claude-model-gateway"
 		retiredID = "model-gateway@eigenwise-toolshed"
 		unrelated = "formatter@example-marketplace"
 		loopback  = "http://127.0.0.1:18764"

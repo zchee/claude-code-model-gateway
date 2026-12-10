@@ -5,9 +5,9 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/proxymodels"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
 )
 
 func TestNativeAndCodexIdentities(t *testing.T) {

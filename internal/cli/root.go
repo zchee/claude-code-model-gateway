@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,33 +31,33 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/completions"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/contextwindow"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/doctor"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/ensure"
-	envcmd "github.com/zchee/claude-code-model-gateway/internal/cli/env"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/login"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/models"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/pin"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/readinessgate"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/setup"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/status"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/install"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	engmigrate "github.com/zchee/claude-code-model-gateway/internal/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/cli/completions"
+	"github.com/zchee/claude-model-gateway/internal/cli/contextwindow"
+	"github.com/zchee/claude-model-gateway/internal/cli/doctor"
+	"github.com/zchee/claude-model-gateway/internal/cli/ensure"
+	envcmd "github.com/zchee/claude-model-gateway/internal/cli/env"
+	"github.com/zchee/claude-model-gateway/internal/cli/login"
+	"github.com/zchee/claude-model-gateway/internal/cli/models"
+	"github.com/zchee/claude-model-gateway/internal/cli/pin"
+	"github.com/zchee/claude-model-gateway/internal/cli/readinessgate"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveshim"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveworker"
+	"github.com/zchee/claude-model-gateway/internal/cli/setup"
+	"github.com/zchee/claude-model-gateway/internal/cli/status"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/install"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	engmigrate "github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
 )
 
 // Process holds the facts about the running process that the commands may need. A nil function stands for a fact
@@ -188,7 +188,7 @@ const installedName = "model-gateway"
 func commandName(argv []string) string {
 	if len(argv) > 0 {
 		name := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
-		if name == "claude-code-model-gateway" {
+		if name == "claude-model-gateway" {
 			return name
 		}
 	}

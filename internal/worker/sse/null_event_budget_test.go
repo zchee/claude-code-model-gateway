@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,11 +22,11 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/usage"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sse"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/usage"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/worker/sse"
 )
 
 // TestTransformerNullDataEvent checks that a transformed "data: null" frame is re-encoded on the

@@ -5,7 +5,7 @@ package modelcache_test
 import (
 	"testing"
 
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
 )
 
 const discoveryFIFOWithProcess = false

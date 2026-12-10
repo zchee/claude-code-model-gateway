@@ -20,9 +20,9 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 
-	gwcatalog "github.com/zchee/claude-code-model-gateway/internal/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
+	gwcatalog "github.com/zchee/claude-model-gateway/internal/catalog"
+	"github.com/zchee/claude-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
 const (

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,22 +33,22 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	climigrate "github.com/zchee/claude-code-model-gateway/internal/cli/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
-	doctordomain "github.com/zchee/claude-code-model-gateway/internal/doctor"
-	"github.com/zchee/claude-code-model-gateway/internal/install"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	engmigrate "github.com/zchee/claude-code-model-gateway/internal/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
-	"github.com/zchee/claude-code-model-gateway/internal/wiring"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	climigrate "github.com/zchee/claude-model-gateway/internal/cli/migrate"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	doctordomain "github.com/zchee/claude-model-gateway/internal/doctor"
+	"github.com/zchee/claude-model-gateway/internal/install"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	engmigrate "github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/wiring"
 )
 
 const (

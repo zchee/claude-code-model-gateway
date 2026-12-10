@@ -35,7 +35,7 @@ absolute path, quoted as one shell word:
 The gateway's own invocations do not rely on `PATH`: the readiness hooks in settings and the gateway's advice
 call the same absolute path. Two exceptions run something else:
 
-- Before the stable binary exists on a fresh home, run the `claude-code-model-gateway` executable that `go install`
+- Before the stable binary exists on a fresh home, run the `claude-model-gateway` executable that `go install`
   built for the first `setup`.
 - Provider sign-in for most proxy providers runs the proxy binary itself (see "Sign-in versus restart").
 
@@ -52,8 +52,8 @@ Node hook string working; they are not the entry point.
 1. Install the binary and run its setup:
 
    ```sh
-   go install github.com/zchee/claude-code-model-gateway@v0.57.0
-   claude-code-model-gateway setup
+   go install github.com/zchee/claude-model-gateway@v0.57.0
+   claude-model-gateway setup
    ```
 
    `setup` installs the stable binary, downloads the `claude-code-proxy` release into the gateway's `bin`
@@ -87,8 +87,8 @@ Node hook string working; they are not the entry point.
 3. After the project is wired, the user must fully restart the Claude Code process for this project before
    selecting a model.
 
-The plugin is `model-gateway` in the `claude-code-model-gateway` marketplace, so its id in `enabledPlugins` is
-`model-gateway@claude-code-model-gateway`; an absent entry counts as enabled. Installing or enabling the plugin
+The plugin is `model-gateway` in the `claude-model-gateway` marketplace, so its id in `enabledPlugins` is
+`model-gateway@claude-model-gateway`; an absent entry counts as enabled. Installing or enabling the plugin
 and reloading plugins makes this skill and the plugin's hook available. It does not reload settings or the model
 picker cache: wiring and new model rows still need a full restart of Claude Code.
 
@@ -144,8 +144,8 @@ even when empty, then the project's `.claude/settings.local.json`, the project's
   switches the endpoint. It repairs gateway-owned wiring entries where that is permitted and exits 0 when the
   repair succeeds; a repair that fails is reported with the refusal guidance below and the event's status.
 - **disabled**: the URL is the gateway's or the legacy one, and the first settings file that holds a boolean for
-  `model-gateway@claude-code-model-gateway` in `enabledPlugins` sets it to `false`. The gate prints
-  `Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.`
+  `model-gateway@claude-model-gateway` in `enabledPlugins` sets it to `false`. The gate prints
+  `Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-model-gateway in enabledPlugins or unwire with env --remove.`
   on stderr, exits 0, and repairs, dials and starts nothing.
 - **legacy**: the effective URL is the retired `http://api.anthropic.com`. Nothing serves it, so the gate
   refuses, exit 2 for a prompt and 1 otherwise, with

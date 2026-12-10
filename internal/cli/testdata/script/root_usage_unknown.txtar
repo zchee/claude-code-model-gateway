@@ -6,8 +6,8 @@ stdout '^usage: model-gateway <command>\n'
 ! stderr .
 
 # Installed binary alias uses its own program name in usage.
-claude-code-model-gateway
-stdout '^usage: claude-code-model-gateway <command>\n'
+claude-model-gateway
+stdout '^usage: claude-model-gateway <command>\n'
 ! stderr .
 
 # Unknown command prints usage on stdout and exits 1.

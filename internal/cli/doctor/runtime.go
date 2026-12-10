@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -38,20 +38,20 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/grok"
-	"github.com/zchee/claude-code-model-gateway/internal/install"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-code-model-gateway/internal/localprov"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/wiring"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/grok"
+	"github.com/zchee/claude-model-gateway/internal/install"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/localprov"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/pins"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/proxymodels"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/wiring"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
 )
 
 const (

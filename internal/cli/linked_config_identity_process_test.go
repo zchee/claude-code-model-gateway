@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,9 +28,9 @@ import (
 	"testing"
 	"time"
 
-	gatewayenv "github.com/zchee/claude-code-model-gateway/internal/cli/env"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
+	gatewayenv "github.com/zchee/claude-model-gateway/internal/cli/env"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 func configLinkMove(t testing.TB, from, to string) {

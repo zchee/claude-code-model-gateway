@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,16 +32,16 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
 )
 
 const (
 	// rshTPort is the public port that every fixture passes and every expected text names.
 	rshTPort = 47123
 	// rshTExecutable is the executable path of the fixtures' records and samples, and the stable command of the remedy.
-	rshTExecutable = "/opt/model-gateway/bin/claude-code-model-gateway"
+	rshTExecutable = "/opt/model-gateway/bin/claude-model-gateway"
 	// rshTPause is the poll interval of the exit wait and of the release wait, and the longest pause either may take.
 	rshTPause = 50 * time.Millisecond
 	// rshTProbe is the longest connect probe the helper may make.
@@ -1308,8 +1308,8 @@ func rshTReplace(t *testing.T) {
 // rshTRelease decides the wait for the public port's release after the supervisor was stopped.
 func rshTRelease(t *testing.T) {
 	const (
-		withPID    = `could not stop the shim supervisor on :47123 (PID 4101); run "/opt/model-gateway/bin/claude-code-model-gateway" stop, then ensure`
-		withoutPID = `could not stop the shim supervisor on :47123; run "/opt/model-gateway/bin/claude-code-model-gateway" stop, then ensure`
+		withPID    = `could not stop the shim supervisor on :47123 (PID 4101); run "/opt/model-gateway/bin/claude-model-gateway" stop, then ensure`
+		withoutPID = `could not stop the shim supervisor on :47123; run "/opt/model-gateway/bin/claude-model-gateway" stop, then ensure`
 	)
 	tests := map[string]struct {
 		pid            int

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -340,7 +340,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/zchee/claude-code-model-gateway/internal/venue"
+	"github.com/zchee/claude-model-gateway/internal/venue"
 )
 
 func TestMain(m *testing.M) {
@@ -377,7 +377,7 @@ func TestTagControls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	if !bytes.HasPrefix(mod, []byte("module github.com/zchee/claude-code-model-gateway\n")) {
+	if !bytes.HasPrefix(mod, []byte("module github.com/zchee/claude-model-gateway\n")) {
 		t.Fatalf("%s is not the module root", filepath.Join("..", ".."))
 	}
 	controls := func(tags ...string) func(tagCtlTFS) (any, error) {
@@ -737,8 +737,8 @@ func TestTagControls(t *testing.T) {
 		},
 		"success: reader: a guard imported under another name still guards": {
 			// Catches a reader that requires the default import names.
-			observe: on(tagCtlTControlFixture.with(ctl+"/main_test.go", "import (\n\t\"os\"\n\t\"testing\"\n\n\t\"github.com/zchee/claude-code-model-gateway/internal/venue\"\n)\n\nfunc TestMain(m *testing.M) {\n\tvenue.Require()",
-				"import (\n\t\"os\"\n\tstd \"testing\"\n\n\tguard \"github.com/zchee/claude-code-model-gateway/internal/venue\"\n)\n\nfunc TestMain(m *std.M) {\n\tguard.Require()").
+			observe: on(tagCtlTControlFixture.with(ctl+"/main_test.go", "import (\n\t\"os\"\n\t\"testing\"\n\n\t\"github.com/zchee/claude-model-gateway/internal/venue\"\n)\n\nfunc TestMain(m *testing.M) {\n\tvenue.Require()",
+				"import (\n\t\"os\"\n\tstd \"testing\"\n\n\tguard \"github.com/zchee/claude-model-gateway/internal/venue\"\n)\n\nfunc TestMain(m *std.M) {\n\tguard.Require()").
 				with(ctl+"/main_test.go", "t *testing.T, value", "t *std.T, value"), entry("process", "rehearsal")),
 			want: []string{"guarded by venue.Require"},
 		},
@@ -1176,7 +1176,7 @@ const tagCtlTMaxFile = 1 << 20
 const tagCtlTControlDir = "internal/venue/testdata/control"
 
 // tagCtlTVenuePath is the import path of the venue guard.
-const tagCtlTVenuePath = "github.com/zchee/claude-code-model-gateway/internal/venue"
+const tagCtlTVenuePath = "github.com/zchee/claude-model-gateway/internal/venue"
 
 // tagCtlTUnsupported starts every message that says a reader met a valid form
 // outside the subset it declares. Such a row fails without a verdict about the

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,8 +23,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/cli"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
 )
 
 // TestRunWithoutLookup runs commands through cli.Run with a nil environment lookup, which stands for an environment

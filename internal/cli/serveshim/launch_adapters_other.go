@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ package serveshim
 import (
 	"errors"
 
-	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+	"github.com/zchee/claude-model-gateway/internal/supervisor/workerproc"
 )
 
 // inspectExecutable refuses before it looks the path up: this system gives a file no device, inode and owner that the

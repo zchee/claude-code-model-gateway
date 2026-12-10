@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,11 +28,11 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/controlauth"
-	"github.com/zchee/claude-code-model-gateway/internal/supervisor"
-	"github.com/zchee/claude-code-model-gateway/internal/worker"
-	workeroutcome "github.com/zchee/claude-code-model-gateway/internal/worker/outcome"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/controlauth"
+	"github.com/zchee/claude-model-gateway/internal/supervisor"
+	"github.com/zchee/claude-model-gateway/internal/worker"
+	workeroutcome "github.com/zchee/claude-model-gateway/internal/worker/outcome"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
 )
 
 // TestControlPathsMatchTheRawTarget decides that the control paths are matched on the raw request target before

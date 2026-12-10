@@ -1,4 +1,4 @@
-# claude-code-model-gateway
+# claude-model-gateway
 
 `model-gateway` is a local Go router, supervisor, and CLI tool for Claude Code that connects Claude Code to `claude-code-proxy` (Codex and proxy-advertised providers), native Grok message translation, and byte-preserving Anthropic passthrough on `api.anthropic.com`.
 
@@ -13,7 +13,7 @@
 Install the CLI and plugin launcher binary:
 
 ```sh
-go install github.com/zchee/claude-code-model-gateway@v0.57.0
+go install github.com/zchee/claude-model-gateway@v0.57.0
 ```
 
 Or build from a local checkout:
@@ -25,7 +25,7 @@ make build
 If the Node plugin is already serving, keep it enabled and running. Do not run Go setup or follow a diagnostic telling you to run `migrate`; see [Migrating from the Node Plugin](#migrating-from-the-node-plugin). For a fresh installation, run setup from your project directory:
 
 ```sh
-claude-code-model-gateway setup
+claude-model-gateway setup
 ```
 
 `setup` installs the stable binary at `~/.claude/model-gateway/bin/model-gateway`, independently of `MODEL_GATEWAY_STATE_DIR`, downloads and checksum-verifies the `claude-code-proxy` release binary, starts the detached supervisor and worker, and wires `.claude/settings.local.json` when Codex sign-in is ready. If ChatGPT sign-in is missing, run:
@@ -40,7 +40,7 @@ Restart Claude Code after wiring so `/model` refreshes with the advertised gatew
 
 ## Claude Code Plugin
 
-The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`) exporting `model-gateway` (`model-gateway@claude-code-model-gateway`, version `0.57.0`, under `plugin/`):
+The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`) exporting `model-gateway` (`model-gateway@claude-model-gateway`, version `0.57.0`, under `plugin/`):
 
 - `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when the stable binary is installed, or prints setup instructions when missing.
 - `plugin/skills/model-gateway/SKILL.md`: operator guidance for setup, sign-in, model routing, and troubleshooting.

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveshim"
 )
 
 // ownedFailListener makes the supervisor's public listener fail on its own, as a kernel error would: it finds the listening

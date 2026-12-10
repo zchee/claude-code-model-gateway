@@ -124,7 +124,7 @@ Verify the source pin and cleanliness; any output from status, a wrong revision,
 Build outside the gateway with the plugin manifest's version; use the checkout's required Go toolchain and require successful exit. A plain development build can migrate but its updater cannot self-install.
 
 ```bash
-guard && ( test ! -e "$CANDIDATE" && v=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$REPO/plugin/.claude-plugin/plugin.json") && GOENV=off GOWORK=off go -C "$REPO" build -mod=readonly -buildvcs=true -ldflags="-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=$v" -o "$CANDIDATE" . )
+guard && ( test ! -e "$CANDIDATE" && v=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$REPO/plugin/.claude-plugin/plugin.json") && GOENV=off GOWORK=off go -C "$REPO" build -mod=readonly -buildvcs=true -ldflags="-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=$v" -o "$CANDIDATE" . )
 ```
 
 Inspect build provenance; require `vcs.revision` equal to `REV` and `vcs.modified=false`, not just a matching display version.
@@ -389,7 +389,7 @@ guard && claude plugin marketplace add "$REPO" --scope user
 Install only the pinned local plugin with all consumers suspended; installation may enable it. Check the actual registry path, version, contents and any settings changes before continuing.
 
 ```bash
-guard && claude plugin install model-gateway@claude-code-model-gateway --scope user
+guard && claude plugin install model-gateway@claude-model-gateway --scope user
 ```
 
 Immediately after staging and **before the final Node stop**, verify every installed plugin member against the trusted tree for relative name, file kind, expected executable/readable mode and content, without following unexpected links. This pinned plugin has no tracked symlink; a linked member is a no-go, not a same-content match. Check again before migration and after actual host activation. `diff -qr` compares contents only and is supplementary. Verify installed `model-gateway.js`, `update.js`, stable binary and their parent directories are the expected regular files/directories with the approved bytes before invoking them; the shell guard does not check those leaves. Stop rather than executing an unexplained target.
@@ -399,7 +399,7 @@ Perform the rehearsed filesystem inspection **now**: walk both `$REPO/plugin` an
 Disable the staged Go plugin until commit; confirm no active session, implicit updater or writer is running. Do not use a matching label as proof of root identity.
 
 ```bash
-guard && claude plugin disable model-gateway@claude-code-model-gateway --scope user
+guard && claude plugin disable model-gateway@claude-model-gateway --scope user
 ```
 
 Keep the legacy installation in both registries. If it was enabled at user scope, verify the retained shell, then disable **only that scope**; require an explicit false in user settings. If it was already false do not re-enable it. Absent must be recorded as absent for subsequent restoration.
@@ -550,7 +550,7 @@ Keep other clients and automatic updates paused. Enable only the staged, verifie
 Enable the staged user-scope Go plugin; require the original Node plugin to remain disabled everywhere and the host to resolve `$ROOT_GO`.
 
 ```bash
-guard && claude plugin enable model-gateway@claude-code-model-gateway --scope user
+guard && claude plugin enable model-gateway@claude-model-gateway --scope user
 ```
 
 Immediately after actual host activation repeat §4's full no-follow member inventory at the root actually resolved by the host, including kinds, modes, bytes and any missing/extra entry. Stop if that root differs from the approved pathname or payload. Before any further stable launcher or binary call repeat the parent/leaf check above.
@@ -722,13 +722,13 @@ A scope declaration is not the full blast radius of its removal. `--keep-data` p
 Only for the rehearsed user uninstall: remove the window-created plugin registration and verify exactly the rehearsed change.
 
 ```bash
-guard && claude plugin uninstall model-gateway@claude-code-model-gateway --scope user --keep-data
+guard && claude plugin uninstall model-gateway@claude-model-gateway --scope user --keep-data
 ```
 
 Only for the separately rehearsed marketplace undo: remove the window-created declaration and verify the full inventory, including all scopes, still matches the approved return state.
 
 ```bash
-guard && claude plugin marketplace remove claude-code-model-gateway --scope user
+guard && claude plugin marketplace remove claude-model-gateway --scope user
 ```
 
 Before originally enabled Node hooks or the switch mod run again, resolve the restored stable launcher's **and old ensure hook's** actual targets; compare to a pre-window, explicitly approved path/revision (including absence), not merely byte equality of the trampolines. An unapproved stale cache winner blocks automatic consumers even if direct Node start and one turn work. Restore approved original enablements only and keep sessions closed until ownership is reconfirmed. Recheck all listeners and exact PIDs. If Node was serving before the window, start it manually; if it was intentionally stopped, leave it stopped instead.

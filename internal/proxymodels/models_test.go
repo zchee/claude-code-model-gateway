@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,10 +21,10 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/proxymodels"
-	"github.com/zchee/claude-code-model-gateway/internal/venue"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/proxymodels"
+	"github.com/zchee/claude-model-gateway/internal/venue"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
 )
 
 func TestMain(m *testing.M) {

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@ package shadow
 import (
 	"sync"
 
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/policy"
 )
 
 // Model recognition for the report. The reader has no live listing: it reads only the evidence file, so it

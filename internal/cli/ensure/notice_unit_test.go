@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,15 +27,15 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/ensure"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/selfinstall"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
-	statuscore "github.com/zchee/claude-code-model-gateway/internal/status"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/cli/ensure"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
+	statuscore "github.com/zchee/claude-model-gateway/internal/status"
 )
 
 type setupCliTQuietDoc struct {

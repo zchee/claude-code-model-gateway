@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,12 +43,12 @@ import (
 
 	"github.com/rogpeppe/go-internal/testscript"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/cli"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
 )
 
 type contractStateKey struct{}
@@ -101,28 +101,28 @@ func TestCLIContract(t *testing.T) {
 		RequireUniqueNames: true,
 		Setup:              setupContractEnv,
 		Cmds: map[string]func(*testscript.TestScript, bool, []string){
-			"model-gateway":             cmdModelGateway("model-gateway"),
-			"claude-code-model-gateway": cmdModelGateway("claude-code-model-gateway"),
-			"want-exit":                 cmdWantExit,
-			"set-stdin":                 cmdSetStdin,
-			"set-exe":                   cmdSetExe,
-			"set-home-fail":             cmdSetHomeFail,
-			"env-set":                   cmdEnvSet,
-			"env-empty":                 cmdEnvEmpty,
-			"env-unset":                 cmdEnvUnset,
-			"mock-shim":                 cmdMockShim,
-			"reset-shim":                cmdResetShim,
-			"mock-proxy":                cmdMockProxy,
-			"write-proxy":               cmdWriteProxy,
-			"write-sleeper-exe":         cmdWriteSleeperExe,
-			"kill-pidfile":              cmdKillPidfile,
-			"lock-hold":                 cmdLockHold,
-			"lock-release":              cmdLockRelease,
-			"check-json":                cmdCheckJSON,
-			"no-trailing-nl":            cmdNoTrailingNL,
-			"snap":                      cmdSnap,
-			"snap-check":                cmdSnapCheck,
-			"write-template":            cmdWriteTemplate,
+			"model-gateway":        cmdModelGateway("model-gateway"),
+			"claude-model-gateway": cmdModelGateway("claude-model-gateway"),
+			"want-exit":            cmdWantExit,
+			"set-stdin":            cmdSetStdin,
+			"set-exe":              cmdSetExe,
+			"set-home-fail":        cmdSetHomeFail,
+			"env-set":              cmdEnvSet,
+			"env-empty":            cmdEnvEmpty,
+			"env-unset":            cmdEnvUnset,
+			"mock-shim":            cmdMockShim,
+			"reset-shim":           cmdResetShim,
+			"mock-proxy":           cmdMockProxy,
+			"write-proxy":          cmdWriteProxy,
+			"write-sleeper-exe":    cmdWriteSleeperExe,
+			"kill-pidfile":         cmdKillPidfile,
+			"lock-hold":            cmdLockHold,
+			"lock-release":         cmdLockRelease,
+			"check-json":           cmdCheckJSON,
+			"no-trailing-nl":       cmdNoTrailingNL,
+			"snap":                 cmdSnap,
+			"snap-check":           cmdSnapCheck,
+			"write-template":       cmdWriteTemplate,
 
 			// A child that inherits the home's publication lock; see publication_lock_inherit_process_test.go.
 			"publication-inherit":         cmdPublicationInherit,

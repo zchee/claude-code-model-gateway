@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,7 +31,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/catalog"
+	"github.com/zchee/claude-model-gateway/internal/catalog"
 )
 
 // hookaTRoot is the repository root seen from this package's directory, where go test runs.
@@ -49,7 +49,7 @@ func TestPluginAssets(t *testing.T) {
 		// another marketplace name or owner, and a plugin source other than ./plugin.
 		"success: marketplace manifest bytes": {
 			check: hookaTExact(".claude-plugin/marketplace.json", `{
-  "name": "claude-code-model-gateway",
+  "name": "claude-model-gateway",
   "owner": {
     "name": "zchee"
   },
@@ -113,7 +113,7 @@ esac
 if [ -n "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ]; then
   exec "$binary" hook session-start
 fi
-printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-code-model-gateway@v0.57.0, then claude-code-model-gateway setup."}}'
+printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}'
 `),
 		},
 		// Catches a bundled Go binary, a Node bootstrap (ensure.js, package.json, a JS
@@ -275,7 +275,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		// arguments of the go install command, with no second command.
 		"error: install check refuses setup as arguments of go install": {
 			check: func(t *testing.T, _ string) {
-				if err := hookaTInstallCommands(hookaTTokens("go install github.com/zchee/claude-code-model-gateway@v0.57.0 claude-code-model-gateway setup\n")); err == nil {
+				if err := hookaTInstallCommands(hookaTTokens("go install github.com/zchee/claude-model-gateway@v0.57.0 claude-model-gateway setup\n")); err == nil {
 					t.Errorf("setup as arguments of go install was accepted; %s", hookaTWordSubset)
 				}
 			},
@@ -284,7 +284,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		// for a command position and so credits setup written after the span.
 		"error: install check refuses setup after a closing code span": {
 			check: func(t *testing.T, _ string) {
-				if err := hookaTInstallCommands(hookaTTokens("`go install github.com/zchee/claude-code-model-gateway@v0.57.0` claude-code-model-gateway setup\n")); err == nil {
+				if err := hookaTInstallCommands(hookaTTokens("`go install github.com/zchee/claude-model-gateway@v0.57.0` claude-model-gateway setup\n")); err == nil {
 					t.Errorf("setup after a closing code span was accepted; %s", hookaTWordSubset)
 				}
 			},
@@ -714,15 +714,15 @@ func hookaTFind(tokens []hookaTToken, want []string, from int, atCommand bool) i
 }
 
 // hookaTInstallCommands checks that the words of go install for the release appear,
-// and that the command claude-code-model-gateway setup starts at a command position
+// and that the command claude-model-gateway setup starts at a command position
 // after them.
 func hookaTInstallCommands(tokens []hookaTToken) error {
-	install := hookaTFind(tokens, []string{"go", "install", "github.com/zchee/claude-code-model-gateway@v0.57.0"}, 0, false)
+	install := hookaTFind(tokens, []string{"go", "install", "github.com/zchee/claude-model-gateway@v0.57.0"}, 0, false)
 	if install < 0 {
-		return errors.New("no words: go install github.com/zchee/claude-code-model-gateway@v0.57.0")
+		return errors.New("no words: go install github.com/zchee/claude-model-gateway@v0.57.0")
 	}
-	if hookaTFind(tokens, []string{"claude-code-model-gateway", "setup"}, install+3, true) < 0 {
-		return errors.New("no command claude-code-model-gateway setup after the go install command")
+	if hookaTFind(tokens, []string{"claude-model-gateway", "setup"}, install+3, true) < 0 {
+		return errors.New("no command claude-model-gateway setup after the go install command")
 	}
 	return nil
 }

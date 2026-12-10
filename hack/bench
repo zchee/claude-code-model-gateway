@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 The claude-code-model-gateway Authors.
+# Copyright 2026 The claude-model-gateway Authors.
 # SPDX-License-Identifier: Apache-2.0
 
 set -euo pipefail
@@ -904,7 +904,7 @@ run_job() {
         plugin_version=$("${clean[@]}" node -e "process.stdout.write(require(process.argv[1]).version)" "$plugin/.claude-plugin/plugin.json")
         go_bin=$work/bin/model-gateway
         "${clean[@]}" ${GOCACHE:+"GOCACHE=$GOCACHE"} ${GOMODCACHE:+"GOMODCACHE=$GOMODCACHE"} ${GOTOOLCHAIN:+"GOTOOLCHAIN=$GOTOOLCHAIN"} \
-            go build -C "$root" -ldflags "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=$plugin_version" -o "$go_bin" . >&2
+            go build -C "$root" -ldflags "-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=$plugin_version" -o "$go_bin" . >&2
     fi
 
     exec "${clean[@]}" node --input-type=commonjs - "$plugin" "$work" ${mode:+"$mode"} ${go_bin:+"$go_bin"} > "$work/result" <<'JS'
@@ -994,7 +994,7 @@ if (paired) Object.assign(commands, {
   run: 'VENUE_HOST=debian-13-trixie.gaudiy-platform ./hack/remote run bench-ac9',
   make: 'make -- bench-ac9 → ./hack/venue-check && BENCH_PAIR=1 ./hack/bench',
   harness: `${commands.harness} pair "$GO_BIN"`,
-  goBuild: 'go build -C "$ROOT" -ldflags "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=$PLUGIN_VERSION" -o "$GO_BIN" .',
+  goBuild: 'go build -C "$ROOT" -ldflags "-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=$PLUGIN_VERSION" -o "$GO_BIN" .',
   goSupervisor: '"$GO_BIN" serve-shim',
   goReadiness: '"$GO_BIN" readiness-gate',
 });
@@ -1313,7 +1313,7 @@ function readinessFixture(shim) {
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(home, '.claude/settings.local.json'), JSON.stringify({
       env: { ANTHROPIC_BASE_URL: portURL(port) },
-      enabledPlugins: { 'model-gateway@claude-code-model-gateway': true },
+      enabledPlugins: { 'model-gateway@claude-model-gateway': true },
     }));
   } else {
     const plugins = path.join(home, '.claude/plugins');

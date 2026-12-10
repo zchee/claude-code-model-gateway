@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,10 +34,10 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
-	"github.com/zchee/claude-code-model-gateway/internal/pins"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/pins"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
 )
 
 // Options describes the running CLI, its environment and the isolated picker probe budget.

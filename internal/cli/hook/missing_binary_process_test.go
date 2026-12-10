@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,11 +35,11 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 )
 
 // hookaTColdLine is the one SessionStart object the wrapper prints without a stable binary.
-const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-code-model-gateway@v0.57.0, then claude-code-model-gateway setup."}}` + "\n"
+const hookaTColdLine = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}` + "\n"
 
 // hookaTSandboxDir names every row's sandbox root below its temporary directory. A
 // space and an apostrophe in every fixture path break unquoted or re-quoted paths.

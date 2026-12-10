@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/supervisor/workerproc"
 )
 
 // launchTOwner is the owner of every fixture executable and the owner a stable candidate must have.
@@ -37,7 +37,7 @@ const launchTOtherOwner = 502
 var (
 	// launchTConfiguredExe is the worker executable the supervisor was started with.
 	launchTConfiguredExe = workerproc.Executable{
-		Image: procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+		Image: procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 		Mode:  0o755,
 		UID:   launchTOwner,
 	}
@@ -159,43 +159,43 @@ func TestLaunchMatches(t *testing.T) {
 			"success: a regular file at a clean absolute path with a valid version": {
 				e:           launchTConfiguredExe,
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"success: the version text is kept verbatim with its v and suffix": {
 				e:           launchTConfiguredExe,
 				version:     "v1.2.3-rc.1+build.5",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "v1.2.3-rc.1+build.5",
 			},
 			"success: an invalid version text is kept": {
 				e:           launchTConfiguredExe,
 				version:     "not a version",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "not a version",
 			},
 			"success: an empty version text is kept": {
 				e:           launchTConfiguredExe,
 				version:     "",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "",
 			},
 			"success: a version text with surrounding spaces is kept": {
 				e:           launchTConfiguredExe,
 				version:     " 1.2.3 ",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: " 1.2.3 ",
 			},
 			"success: device zero is accepted": {
 				e:           launchTDevice(launchTConfiguredExe, 0),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 0, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 0, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"success: the largest device and inode are accepted": {
 				e:           launchTInode(launchTDevice(launchTConfiguredExe, math.MaxUint64), math.MaxUint64),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: math.MaxUint64, Inode: math.MaxUint64},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: math.MaxUint64, Inode: math.MaxUint64},
 				wantVersion: "1.2.3",
 			},
 			"success: a file directly below the root is accepted": {
@@ -211,27 +211,27 @@ func TestLaunchMatches(t *testing.T) {
 				wantVersion: "1.2.3",
 			},
 			"success: a path holding a byte that is not UTF-8 is accepted": {
-				e:           launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/\xffclaude-code-model-gateway"),
+				e:           launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/\xffclaude-model-gateway"),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/\xffclaude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/\xffclaude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"success: group and world write permission and another owner are accepted": {
 				e:           launchTUID(launchTMode(launchTConfiguredExe, 0o777), 0),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"success: a regular file without permission bits is accepted": {
 				e:           launchTMode(launchTConfiguredExe, 0),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"success: a regular file with the set-user-ID bit is a regular file": {
 				e:           launchTMode(launchTConfiguredExe, fs.ModeSetuid|0o755),
 				version:     "1.2.3",
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 			},
 			"error: the zero inspection": {
@@ -245,42 +245,42 @@ func TestLaunchMatches(t *testing.T) {
 				wantErr: true,
 			},
 			"error: a relative path": {
-				e:       launchTPath(launchTConfiguredExe, "bin/claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "bin/claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a bare file name": {
-				e:       launchTPath(launchTConfiguredExe, "claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path starting with a dot element": {
-				e:       launchTPath(launchTConfiguredExe, "./claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "./claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path with a trailing slash": {
-				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-code-model-gateway/"),
+				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-model-gateway/"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path with a doubled slash": {
-				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway//bin/claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway//bin/claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path starting with two slashes": {
-				e:       launchTPath(launchTConfiguredExe, "//opt/model-gateway/bin/claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "//opt/model-gateway/bin/claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path with a dot element": {
-				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/./bin/claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/./bin/claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
 			"error: a path with a dot-dot element": {
-				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/lib/../bin/claude-code-model-gateway"),
+				e:       launchTPath(launchTConfiguredExe, "/opt/model-gateway/lib/../bin/claude-model-gateway"),
 				version: "1.2.3",
 				wantErr: true,
 			},
@@ -435,19 +435,19 @@ func TestLaunchMatches(t *testing.T) {
 				want: true,
 			},
 			"error: another path to the same device and inode": {
-				e:    launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-code-model-gateway"),
+				e:    launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-model-gateway"),
 				want: false,
 			},
 			"error: a path that names the same file only after cleaning": {
-				e:    launchTPath(launchTConfiguredExe, "/opt/model-gateway//bin/claude-code-model-gateway"),
+				e:    launchTPath(launchTConfiguredExe, "/opt/model-gateway//bin/claude-model-gateway"),
 				want: false,
 			},
 			"error: a path that differs only in letter case": {
-				e:    launchTPath(launchTConfiguredExe, "/opt/Model-Gateway/bin/claude-code-model-gateway"),
+				e:    launchTPath(launchTConfiguredExe, "/opt/Model-Gateway/bin/claude-model-gateway"),
 				want: false,
 			},
 			"error: a path with one more byte": {
-				e:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-code-model-gateway2"),
+				e:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-model-gateway2"),
 				want: false,
 			},
 			"error: an empty path with the same device and inode": {
@@ -688,13 +688,13 @@ func TestLaunchMatches(t *testing.T) {
 			matches     []launchTMatch
 		}{
 			"success: a copy of a configured launch behaves as the original": {
-				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+				wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 				wantVersion: "1.2.3",
 				matches: []launchTMatch{
 					{e: launchTConfiguredExe, want: true},
 					{e: launchTUID(launchTMode(launchTConfiguredExe, 0o777), launchTOtherOwner), want: true},
 					{e: launchTInode(launchTConfiguredExe, 1002), want: false},
-					{e: launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-code-model-gateway"), want: false},
+					{e: launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-model-gateway"), want: false},
 					{e: launchTMode(launchTConfiguredExe, fs.ModeSymlink|0o777), want: false},
 					{e: workerproc.Executable{}, want: false},
 				},

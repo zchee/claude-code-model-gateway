@@ -9,7 +9,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
 )
 
 func TestProviderGuidance(t *testing.T) {

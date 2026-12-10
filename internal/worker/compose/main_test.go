@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,22 +36,22 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"go.uber.org/goleak"
 
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/readiness"
-	"github.com/zchee/claude-code-model-gateway/internal/telemetry"
-	"github.com/zchee/claude-code-model-gateway/internal/upstreamstate"
-	"github.com/zchee/claude-code-model-gateway/internal/usage"
-	"github.com/zchee/claude-code-model-gateway/internal/venue"
-	"github.com/zchee/claude-code-model-gateway/internal/worker"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/compactguard"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/compose"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/proxyreq"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/upstream"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/readiness"
+	"github.com/zchee/claude-model-gateway/internal/telemetry"
+	"github.com/zchee/claude-model-gateway/internal/upstreamstate"
+	"github.com/zchee/claude-model-gateway/internal/usage"
+	"github.com/zchee/claude-model-gateway/internal/venue"
+	"github.com/zchee/claude-model-gateway/internal/worker"
+	"github.com/zchee/claude-model-gateway/internal/worker/compactguard"
+	"github.com/zchee/claude-model-gateway/internal/worker/compose"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/proxyreq"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/worker/upstream"
 )
 
 func TestMain(m *testing.M) {

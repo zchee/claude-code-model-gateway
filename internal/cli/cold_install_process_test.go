@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,17 +43,17 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	cliSetup "github.com/zchee/claude-code-model-gateway/internal/cli/setup"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/install"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	cliSetup "github.com/zchee/claude-model-gateway/internal/cli/setup"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/install"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
 )
 
 const coldInstallTFakeProxySource = `package main
@@ -337,7 +337,7 @@ func TestColdInstallPath(t *testing.T) {
 		}
 		return stdout
 	}()
-	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-code-model-gateway@v0.57.0, then claude-code-model-gateway setup."}}`
+	const wantSessionStartJSON = `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Model Gateway binary is missing. Run go install github.com/zchee/claude-model-gateway@v0.57.0, then claude-model-gateway setup."}}`
 	if diff := gocmp.Diff(wantSessionStartJSON, strings.TrimSuffix(hookOut, "\n")); diff != "" {
 		t.Fatalf("cold session-start.sh output mismatch (-want +got):\n%s", diff)
 	}
@@ -347,7 +347,7 @@ func TestColdInstallPath(t *testing.T) {
 	buildCmd := exec.CommandContext(
 		t.Context(),
 		"go", "build",
-		"-ldflags", "-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=0.57.0",
+		"-ldflags", "-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=0.57.0",
 		"-o", builtBin,
 		filepath.Join("..", ".."),
 	)
@@ -502,7 +502,7 @@ func TestColdInstallPath(t *testing.T) {
 	}
 
 	localObj["enabledPlugins"] = map[string]any{
-		"model-gateway@claude-code-model-gateway": false,
+		"model-gateway@claude-model-gateway": false,
 	}
 	updatedLocal, err := json.Marshal(localObj)
 	if err != nil {

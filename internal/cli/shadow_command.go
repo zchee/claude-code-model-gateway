@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,13 +29,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/serveshim"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/serveworker"
-	clishadow "github.com/zchee/claude-code-model-gateway/internal/cli/shadow"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/shadow"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveshim"
+	"github.com/zchee/claude-model-gateway/internal/cli/serveworker"
+	clishadow "github.com/zchee/claude-model-gateway/internal/cli/shadow"
+	"github.com/zchee/claude-model-gateway/internal/cli/version"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/shadow"
 )
 
 const (

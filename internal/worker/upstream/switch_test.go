@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/zchee/claude-code-model-gateway/internal/worker/upstream"
+	"github.com/zchee/claude-model-gateway/internal/worker/upstream"
 )
 
 // switchReply is a protocol switch as net/http recognises one: status 101 with the upgrade headers.

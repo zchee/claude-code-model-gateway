@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,12 +33,12 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/cli"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
 )
 
 const (
-	startRecTCliDisabledLine = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-code-model-gateway in enabledPlugins or unwire with env --remove.\n"
+	startRecTCliDisabledLine = "Model Gateway recovery is explicitly disabled; re-enable model-gateway@claude-model-gateway in enabledPlugins or unwire with env --remove.\n"
 	startRecTCliWatchdog     = 20 * time.Second
 )
 
@@ -269,7 +269,7 @@ func TestStartRecoverCommandStreams(t *testing.T) {
 		"success: disabled recover returns 0 with notice on stderr before taking lock": {
 			run: func(t *testing.T) {
 				r := startRecTNewCliRoot(t, false, true)
-				r.writeSettings(filepath.Join(r.cwd, ".claude", "settings.local.json"), `{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}`)
+				r.writeSettings(filepath.Join(r.cwd, ".claude", "settings.local.json"), `{"enabledPlugins":{"model-gateway@claude-model-gateway":false}}`)
 
 				// Pre-acquire the lifecycle lock with another owner; disabled recover must still exit 0 immediately.
 				heldReady := make(chan struct{})
@@ -312,8 +312,8 @@ func TestStartRecoverCommandStreams(t *testing.T) {
 		"error: local enabled overrides user disabled so recover proceeds to stop marker refusal": {
 			run: func(t *testing.T) {
 				r := startRecTNewCliRoot(t, false, true)
-				r.writeSettings(filepath.Join(r.cwd, ".claude", "settings.local.json"), `{"enabledPlugins":{"model-gateway@claude-code-model-gateway":true}}`)
-				r.writeSettings(filepath.Join(r.home, ".claude", "settings.json"), `{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}`)
+				r.writeSettings(filepath.Join(r.cwd, ".claude", "settings.local.json"), `{"enabledPlugins":{"model-gateway@claude-model-gateway":true}}`)
+				r.writeSettings(filepath.Join(r.home, ".claude", "settings.json"), `{"enabledPlugins":{"model-gateway@claude-model-gateway":false}}`)
 				if err := (lifecycle.Files{StateDir: r.state}).Stop(); err != nil {
 					t.Fatal(err)
 				}

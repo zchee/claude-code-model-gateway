@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
 )
 
 const (

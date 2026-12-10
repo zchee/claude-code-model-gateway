@@ -20,7 +20,7 @@ formatters:
     - gofumpt
   settings:
     gofumpt:
-      module-path: github.com/zchee/claude-code-model-gateway
+      module-path: github.com/zchee/claude-model-gateway
       extra:
         group-params: true
         clothe-returns: true

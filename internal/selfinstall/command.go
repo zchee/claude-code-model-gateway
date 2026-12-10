@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,9 +28,9 @@ import (
 
 	_ "embed"
 
-	"github.com/zchee/claude-code-model-gateway/internal/configanchor"
-	"github.com/zchee/claude-code-model-gateway/internal/migrate"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 // Pinned Node plugin images checked in under testdata.

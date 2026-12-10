@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -45,7 +45,7 @@ const (
 const utcSecondsLayout = "2006-01-02T15:04:05Z"
 
 // rehearsalPackage is the only package the go-test projection may name.
-const rehearsalPackage = "github.com/zchee/claude-code-model-gateway/internal/migrate"
+const rehearsalPackage = "github.com/zchee/claude-model-gateway/internal/migrate"
 
 // SHA-256 digests of the streams whose bytes are fixed.
 const (

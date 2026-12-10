@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
 
 // defaultMaxResponseBytes bounds a buffered JSON response when the caller supplies no limit.

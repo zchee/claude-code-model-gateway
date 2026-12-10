@@ -45,6 +45,6 @@ stderr '^model-gateway: gateway lifecycle is busy or ownership is unknown'
 lock-release
 
 -- disabled.json --
-{"enabledPlugins":{"model-gateway@claude-code-model-gateway":false}}
+{"enabledPlugins":{"model-gateway@claude-model-gateway":false}}
 -- stop_marker.json --
 {"stoppedAt":"2026-12-01T00:00:00Z"}

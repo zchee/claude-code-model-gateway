@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ import (
 
 const (
 	// modelcacheFunc prefixes the package's functions as a goroutine dump names them.
-	modelcacheFunc = "github.com/zchee/claude-code-model-gateway/internal/worker/modelcache."
+	modelcacheFunc = "github.com/zchee/claude-model-gateway/internal/worker/modelcache."
 	// mutexLockFunc is the frame of a sync.Mutex acquisition, as the pinned toolchain prints it.
 	mutexLockFunc = "sync.(*Mutex).Lock"
 	// mutexLockState is the scheduler wait state of a goroutine parked in a sync.Mutex acquisition.

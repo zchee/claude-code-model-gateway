@@ -9,7 +9,7 @@ override shell_quote = '$(subst ','"'"',$(1))'
 override fmt_dirs = $(or $(strip $(FMT_PATHS)),.)
 override fmt_paths = $(foreach dir,$(fmt_dirs),$(call shell_quote,$(dir)))
 override fmt_packages = $(foreach dir,$(fmt_dirs),$(call shell_quote,$(if $(filter . ./,$(dir)),./...,./$(patsubst ./%,%,$(patsubst %/,%,$(dir)))/...)))
-override imports_flags := -project-name=github.com/zchee/claude-code-model-gateway -use-cache -cache-fast-skip -rm-unused -set-alias -recursive
+override imports_flags := -project-name=github.com/zchee/claude-model-gateway -use-cache -cache-fast-skip -rm-unused -set-alias -recursive
 
 # Preserve trailing newlines in directory names when capturing pwd output.
 override validate_fmt_paths = root=$$(pwd -P && printf .) || exit 1; root=$${root%??}; \
@@ -66,7 +66,7 @@ override run_native_process_tests = $(require_test_venue) && (set -eu; \
 	MODEL_GATEWAY_TEST_NATIVE_IMAGE="$$d/observer" \
 	MODEL_GATEWAY_TEST_NATIVE_INSTALLER_IMAGES="$$inst_imgs" \
 	go test $(1) -count=1 -tags process \
-		-ldflags="-X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeFixtureIdentity=$$tag:$${sum%% *}:$$id -X github.com/zchee/claude-code-model-gateway/internal/gatewaytest.nativeInstallerIdentities=$$inst_ids" ./...)
+		-ldflags="-X github.com/zchee/claude-model-gateway/internal/gatewaytest.nativeFixtureIdentity=$$tag:$${sum%% *}:$$id -X github.com/zchee/claude-model-gateway/internal/gatewaytest.nativeInstallerIdentities=$$inst_ids" ./...)
 
 override run_script = if [ -f "hack/$@" ] && [ -x "hack/$@" ]; then \
 		"./hack/$@"; \

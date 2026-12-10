@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"io/fs"
 
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
 
 // RecordedProjects lists unique absolute recorded project paths without requiring local wiring or repairing the registry.

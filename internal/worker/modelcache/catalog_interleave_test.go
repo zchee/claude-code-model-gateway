@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,10 +33,10 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
 )
 
 // catalogTestBase is an Anthropic base URL the in-memory transports answer.
@@ -187,7 +187,7 @@ func TestStaleCatalogReadNeverOverwritesNewerRows(t *testing.T) {
 // catalogElectionWait is where the second caller parks behind the first: the catalog read and the
 // election of the refresh in flight take one sync.Mutex in (*Cache).anthropicRows.
 var catalogElectionWait = mutexWait{
-	entry:     "github.com/zchee/claude-code-model-gateway/internal/worker/modelcache_test.triggerBehindParkedCaller",
+	entry:     "github.com/zchee/claude-model-gateway/internal/worker/modelcache_test.triggerBehindParkedCaller",
 	blockedIn: modelcacheFunc + "(*Cache).anthropicRows",
 }
 

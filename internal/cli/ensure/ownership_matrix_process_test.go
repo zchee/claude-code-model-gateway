@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -38,17 +38,17 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/cli/argscan"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/cmdctx"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/ensure"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/launch"
-	"github.com/zchee/claude-code-model-gateway/internal/lifecycle"
-	"github.com/zchee/claude-code-model-gateway/internal/ownership"
-	"github.com/zchee/claude-code-model-gateway/internal/paths"
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/shimstate"
-	"github.com/zchee/claude-code-model-gateway/internal/supervisor/proxyrecovery"
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
+	"github.com/zchee/claude-model-gateway/internal/cli/ensure"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/lifecycle"
+	"github.com/zchee/claude-model-gateway/internal/ownership"
+	"github.com/zchee/claude-model-gateway/internal/paths"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/shimstate"
+	"github.com/zchee/claude-model-gateway/internal/supervisor/proxyrecovery"
 )
 
 const (
@@ -413,7 +413,7 @@ func ensureMatNewWorld(t *testing.T, proxyStatus int) *ensureMatWorld {
 
 	localSettings := filepath.Join(project, ".claude", "settings.local.json")
 	settingsBody := fmt.Sprintf(
-		"{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:%d\"},\"enabledPlugins\":{\"model-gateway@claude-code-model-gateway\":true}}\n",
+		"{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:%d\"},\"enabledPlugins\":{\"model-gateway@claude-model-gateway\":true}}\n",
 		shimPort,
 	)
 	setupCliTWriteFile(t, localSettings, settingsBody, 0o600)

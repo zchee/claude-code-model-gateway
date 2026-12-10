@@ -1,4 +1,4 @@
-# Copyright 2026 The claude-code-model-gateway Authors.
+# Copyright 2026 The claude-model-gateway Authors.
 # SPDX-License-Identifier: Apache-2.0
 """Own a venue launch from outside its scope; never reap an orphan."""
 

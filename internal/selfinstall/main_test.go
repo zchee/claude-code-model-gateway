@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/zchee/claude-code-model-gateway/internal/venue"
+	"github.com/zchee/claude-model-gateway/internal/venue"
 )
 
 // TestMain runs the guard first, as every test binary and helper of this repository does, and then decides between

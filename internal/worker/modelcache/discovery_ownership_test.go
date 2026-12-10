@@ -18,10 +18,10 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/route"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/worker/route"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
 )
 
 const (

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,8 +28,8 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/wiring"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/wiring"
 )
 
 // editEnvTReadCap bounds a read of a settings file the unit rewrote, whose exact length the row does not fix.

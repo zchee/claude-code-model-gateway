@@ -18,11 +18,11 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
-	"github.com/zchee/claude-code-model-gateway/internal/cli/catalog"
-	"github.com/zchee/claude-code-model-gateway/internal/gatewaytest"
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/modelcache"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/cli/catalog"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/worker/modelcache"
 )
 
 func TestCatalogDiscoveryOwnership(t *testing.T) {

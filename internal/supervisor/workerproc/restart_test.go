@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-code-model-gateway/internal/supervisor/workerproc"
+	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/supervisor/workerproc"
 )
 
 // restartTLaunch says how a row makes one launch of its rule. The zero value makes the zero Launch.
@@ -723,7 +723,7 @@ func TestRestartCandidate(t *testing.T) {
 	})
 
 	t.Run("Judge", func(t *testing.T) {
-		configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001}
+		configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001}
 		stableImage := procinfo.Image{Path: "/home/user/.claude/model-gateway/bin/model-gateway", Device: 64770, Inode: 2002}
 		tests := map[string]struct {
 			rule        restartTRule
@@ -802,12 +802,12 @@ func TestRestartCandidate(t *testing.T) {
 			},
 			"error: a path to the current file that is not clean is refused": {
 				rule: restartTFresh("1.2.3"),
-				c:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/lib/../bin/claude-code-model-gateway"),
+				c:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/lib/../bin/claude-model-gateway"),
 				want: restartTRefused,
 			},
 			"error: a relative path to the current file is refused": {
 				rule: restartTFresh("1.2.3"),
-				c:    launchTPath(launchTConfiguredExe, "bin/claude-code-model-gateway"),
+				c:    launchTPath(launchTConfiguredExe, "bin/claude-model-gateway"),
 				want: restartTRefused,
 			},
 			"error: an empty path with the current file's device and inode is refused": {
@@ -817,7 +817,7 @@ func TestRestartCandidate(t *testing.T) {
 			},
 			"error: a path with a NUL byte to the current file is refused": {
 				rule: restartTFresh("1.2.3"),
-				c:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-code-model-gateway\x00"),
+				c:    launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/claude-model-gateway\x00"),
 				want: restartTRefused,
 			},
 			"error: inode zero is refused even when the stable inspection shows it too": {
@@ -859,14 +859,14 @@ func TestRestartCandidate(t *testing.T) {
 			},
 			"success: another clean path to the current file returns the recorded path": {
 				rule:        restartTFresh("1.2.3"),
-				c:           launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-code-model-gateway"),
+				c:           launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-model-gateway"),
 				want:        restartTCurrent,
 				wantImage:   configuredImage,
 				wantVersion: "1.2.3",
 			},
 			"success: another path to the current file holding a byte that is not UTF-8 returns the recorded path": {
 				rule:        restartTFresh("1.2.3"),
-				c:           launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/\xffclaude-code-model-gateway"),
+				c:           launchTPath(launchTConfiguredExe, "/opt/model-gateway/bin/\xffclaude-model-gateway"),
 				want:        restartTCurrent,
 				wantImage:   configuredImage,
 				wantVersion: "1.2.3",
@@ -1009,7 +1009,7 @@ func TestRestartCandidate(t *testing.T) {
 			},
 			"success: another clean path to the configured file returns its recorded path": {
 				rule:        restartTAdopted("1.4.0", "1.4.0"),
-				c:           launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-code-model-gateway"),
+				c:           launchTPath(launchTConfiguredExe, "/usr/local/bin/claude-model-gateway"),
 				want:        restartTConfigured,
 				wantImage:   configuredImage,
 				wantVersion: "1.4.0",
@@ -1053,7 +1053,7 @@ func TestRestartCandidate(t *testing.T) {
 			},
 			"error: a relative path to the configured file is refused after a stable adoption": {
 				rule: restartTAdopted("1.5.0", "1.4.0"),
-				c:    launchTPath(launchTConfiguredExe, "bin/claude-code-model-gateway"),
+				c:    launchTPath(launchTConfiguredExe, "bin/claude-model-gateway"),
 				want: restartTRefused,
 			},
 			"error: without a configured launch the configured executable is another file": {
@@ -1922,7 +1922,7 @@ func TestRestartCandidate(t *testing.T) {
 // restartTGrammar decides which version texts are valid at each place a version is read: the current choice's
 // version, the configured launch's version and the stable binary's version output.
 func restartTGrammar(t *testing.T) {
-	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001}
+	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001}
 	stableImage := procinfo.Image{Path: "/home/user/.claude/model-gateway/bin/model-gateway", Device: 64770, Inode: 2002}
 	tests := map[string]struct {
 		text  string
@@ -2033,7 +2033,7 @@ func restartTGrammar(t *testing.T) {
 // valid version of the current choice and of the configured launch, while the same text as the stable binary's version
 // output, with its line end, exceeds the 4096-byte bound of that output.
 func restartTLongText(t *testing.T) {
-	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001}
+	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001}
 	// text is "1.2.4-" and 4091 letters: 4097 bytes.
 	text := "1.2.4-" + strings.Repeat("a", 4091)
 	tests := map[string]struct {
@@ -2080,7 +2080,7 @@ func restartTLongText(t *testing.T) {
 // restartTOrder decides how two version texts compare, where a candidate's version is compared with the current
 // choice's: the stable binary's version output and the configured launch's version.
 func restartTOrder(t *testing.T) {
-	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001}
+	configuredImage := procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001}
 	stableImage := procinfo.Image{Path: "/home/user/.claude/model-gateway/bin/model-gateway", Device: 64770, Inode: 2002}
 	tests := map[string]struct {
 		current   string
@@ -2212,16 +2212,16 @@ func restartTSpellings(t *testing.T) {
 	}{
 		"success: script names the recorded image": {
 			rule:        restartTFresh("1.2.3"),
-			body:        `{"script":"/opt/model-gateway/bin/claude-code-model-gateway"}`,
+			body:        `{"script":"/opt/model-gateway/bin/claude-model-gateway"}`,
 			step:        restartTByJudge,
-			wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+			wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 			wantVersion: "1.2.3",
 		},
 		"success: binary names the recorded image": {
 			rule:        restartTFresh("1.2.3"),
-			body:        `{"binary":"/opt/model-gateway/bin/claude-code-model-gateway"}`,
+			body:        `{"binary":"/opt/model-gateway/bin/claude-model-gateway"}`,
 			step:        restartTByJudge,
-			wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-code-model-gateway", Device: 64769, Inode: 1001},
+			wantImage:   procinfo.Image{Path: "/opt/model-gateway/bin/claude-model-gateway", Device: 64769, Inode: 1001},
 			wantVersion: "1.2.3",
 		},
 		"success: script names a validated newer stable image": {
@@ -2264,13 +2264,13 @@ func restartTSpellings(t *testing.T) {
 		},
 		"error: script names the configured image older than the adopted choice": {
 			rule:    restartTAdopted("1.2.3", "1.4.0"),
-			body:    `{"script":"/opt/model-gateway/bin/claude-code-model-gateway"}`,
+			body:    `{"script":"/opt/model-gateway/bin/claude-model-gateway"}`,
 			step:    restartTByJudge,
 			wantErr: true,
 		},
 		"error: binary names the configured image older than the adopted choice": {
 			rule:    restartTAdopted("1.2.3", "1.4.0"),
-			body:    `{"binary":"/opt/model-gateway/bin/claude-code-model-gateway"}`,
+			body:    `{"binary":"/opt/model-gateway/bin/claude-model-gateway"}`,
 			step:    restartTByJudge,
 			wantErr: true,
 		},
@@ -2316,7 +2316,7 @@ func restartTSpellings(t *testing.T) {
 		},
 		"error: script and binary name the recorded image and the stable image": {
 			rule:    restartTFresh("1.2.3"),
-			body:    `{"script":"/opt/model-gateway/bin/claude-code-model-gateway","binary":"/home/user/.claude/model-gateway/bin/model-gateway"}`,
+			body:    `{"script":"/opt/model-gateway/bin/claude-model-gateway","binary":"/home/user/.claude/model-gateway/bin/model-gateway"}`,
 			step:    restartTByParse,
 			output:  "1.3.0\n",
 			wantErr: true,

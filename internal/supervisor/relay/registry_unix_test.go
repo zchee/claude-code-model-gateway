@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
+	"github.com/zchee/claude-model-gateway/internal/workerlink"
 )
 
 // realLinks is the real workerlink.Registry with a listener that never accepts and the world's in-memory dials. Its

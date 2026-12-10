@@ -17,7 +17,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/atomicfile"
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 )
 
 func TestUnwiredPickerRefresh(t *testing.T) {

@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zchee/claude-code-model-gateway/internal/workerlink"
+	"github.com/zchee/claude-model-gateway/internal/workerlink"
 )
 
 // The public listener is served by this connection loop rather than by net/http's server. net/http replaces

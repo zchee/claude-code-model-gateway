@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1716,7 +1716,7 @@ func TestEvidenceVerification(t *testing.T) {
 		// Catches a check that does not compare the package.
 		"error: an event from another package": {
 			rows: func(t *testing.T, r *rehEvTRows, draw func() string) {
-				r.goTest[r.goTestIndex(t, "run", hostsStart)].Package = "github.com/zchee/claude-code-model-gateway/internal/cli"
+				r.goTest[r.goTestIndex(t, "run", hostsStart)].Package = "github.com/zchee/claude-model-gateway/internal/cli"
 			},
 		},
 		// Catches a check that accepts a control as a Go subtest.

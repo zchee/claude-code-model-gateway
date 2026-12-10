@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1657,7 +1657,7 @@ func TestBuildLaunch(t *testing.T) {
 					"REHEARSAL_OBSERVER_SOCK=/run/mg/stage/observer.sock",
 				})),
 				Program: []string{
-					"/opt/go/bin/go", "tool", "test2json", "-p", "github.com/zchee/claude-code-model-gateway/internal/migrate",
+					"/opt/go/bin/go", "tool", "test2json", "-p", "github.com/zchee/claude-model-gateway/internal/migrate",
 					"/run/mg/stage/migrate.test", "-test.v=test2json", "-test.timeout=40m", "-test.run=^TestMigrationRehearsal$",
 				},
 			}
@@ -3065,7 +3065,7 @@ func TestRunConfinedUnitLaunchCommand(t *testing.T) {
 					"XDG_CONFIG_HOME=/srv/mg/stage/config",
 				})),
 				Program: []string{
-					"/opt/go/bin/go", "tool", "test2json", "-p", "github.com/zchee/claude-code-model-gateway/internal/migrate",
+					"/opt/go/bin/go", "tool", "test2json", "-p", "github.com/zchee/claude-model-gateway/internal/migrate",
 					"/srv/mg/stage/migrate.test", "-test.v=test2json", "-test.timeout=40m", "-test.run=^TestMigrationRehearsal$",
 				},
 			},

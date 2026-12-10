@@ -75,7 +75,7 @@ jobs:
           cp -R "$GITHUB_WORKSPACE/.cache/model-gateway-js/plugins/model-gateway" "$stage/legacy"
           npm --prefix "$stage/legacy" ci --ignore-scripts --no-audit --no-fund
           test "$(jq -r .version "$stage/legacy/node_modules/ajv/package.json")" = 8.20.0
-          go build -trimpath -ldflags '-X github.com/zchee/claude-code-model-gateway/internal/cli/version.releaseVersion=0.57.0' -o "$stage/claude-code-model-gateway" .
+          go build -trimpath -ldflags '-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=0.57.0' -o "$stage/claude-model-gateway" .
           go test -c -tags=process,rehearsal -o "$stage/migrate.test" ./internal/migrate
           REHEARSAL_STAGE="$stage" "$GITHUB_WORKSPACE/hack/migration-evidence" runner "$evidence" "$GITHUB_SHA"
           unit="mg-rehearsal-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -121,8 +121,8 @@ jobs:
           cp -- "$HOME/.model-gateway-test-venue" "$kill_stage/home/.model-gateway-test-venue"
           chmod 0600 "$kill_stage/home/.model-gateway-test-venue"
           cp -R "$stage/legacy" "$kill_stage/legacy"
-          cp -- "$stage/claude-code-model-gateway" "$kill_stage/claude-code-model-gateway"
-          chmod 0755 "$kill_stage/claude-code-model-gateway"
+          cp -- "$stage/claude-model-gateway" "$kill_stage/claude-model-gateway"
+          chmod 0755 "$kill_stage/claude-model-gateway"
           cp -- "$stage/migrate.test" "$kill_stage/migrate.test"
           chmod 0755 "$kill_stage/migrate.test"
           kill_unit="mg-rehearsal-kill-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

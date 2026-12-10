@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,12 +28,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zchee/claude-code-model-gateway/internal/policy"
-	"github.com/zchee/claude-code-model-gateway/internal/upstreamstate"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/outcome"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/reply"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/sentry"
-	"github.com/zchee/claude-code-model-gateway/internal/worker/upstream"
+	"github.com/zchee/claude-model-gateway/internal/policy"
+	"github.com/zchee/claude-model-gateway/internal/upstreamstate"
+	"github.com/zchee/claude-model-gateway/internal/worker/outcome"
+	"github.com/zchee/claude-model-gateway/internal/worker/reply"
+	"github.com/zchee/claude-model-gateway/internal/worker/sentry"
+	"github.com/zchee/claude-model-gateway/internal/worker/upstream"
 )
 
 func TestSuccessfulJSON(t *testing.T) {

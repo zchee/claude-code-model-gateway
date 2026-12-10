@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,15 +20,15 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/zchee/claude-code-model-gateway/internal/config"
-	"github.com/zchee/claude-code-model-gateway/internal/jsonx"
+	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/jsonx"
 )
 
 // compatBaseURL is the remote-control compatibility endpoint (lib/runtime.js:44,50).
 const compatBaseURL = "http://api.anthropic.com"
 
 // PluginID is the Go plugin identifier consulted in Claude settings for recovery enablement.
-const PluginID = "model-gateway@claude-code-model-gateway"
+const PluginID = "model-gateway@claude-model-gateway"
 
 // Settings contains the settings members consulted by the recovery policy. Non-boolean plugin entries do not participate.
 type Settings struct {

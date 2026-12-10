@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/claude-code-model-gateway/internal/anthropiccatalog/modeldata"
+	"github.com/zchee/claude-model-gateway/internal/anthropiccatalog/modeldata"
 )
 
 // mdatTEmpty is the snapshot a missing or malformed native catalog yields.
@@ -389,7 +389,7 @@ func TestNativeCatalogInput(t *testing.T) {
 // TestNativeInputImports checks direct imports only: no non-test file of the package, for any
 // target, imports the pin or the catalog package.
 func TestNativeInputImports(t *testing.T) {
-	const module = "github.com/zchee/claude-code-model-gateway"
+	const module = "github.com/zchee/claude-model-gateway"
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)

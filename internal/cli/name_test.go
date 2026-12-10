@@ -1,4 +1,4 @@
-// Copyright 2026 The claude-code-model-gateway Authors.
+// Copyright 2026 The claude-model-gateway Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,23 +39,23 @@ func TestCommandName(t *testing.T) {
 			want: "model-gateway",
 		},
 		"success: go install name": {
-			argv: []string{"claude-code-model-gateway"},
-			want: "claude-code-model-gateway",
+			argv: []string{"claude-model-gateway"},
+			want: "claude-model-gateway",
 		},
 		"success: go install name with directory": {
-			argv: []string{filepath.Join("bin", "claude-code-model-gateway")},
-			want: "claude-code-model-gateway",
+			argv: []string{filepath.Join("bin", "claude-model-gateway")},
+			want: "claude-model-gateway",
 		},
 		"success: go install name with executable suffix": {
-			argv: []string{"claude-code-model-gateway.exe"},
-			want: "claude-code-model-gateway",
+			argv: []string{"claude-model-gateway.exe"},
+			want: "claude-model-gateway",
 		},
 		"success: go install name with directory and executable suffix": {
-			argv: []string{filepath.Join("bin", "claude-code-model-gateway.exe")},
-			want: "claude-code-model-gateway",
+			argv: []string{filepath.Join("bin", "claude-model-gateway.exe")},
+			want: "claude-model-gateway",
 		},
 		"success: renamed executable falls back": {
-			argv: []string{"custom", "claude-code-model-gateway"},
+			argv: []string{"custom", "claude-model-gateway"},
 			want: "model-gateway",
 		},
 		"success: test binary falls back": {
