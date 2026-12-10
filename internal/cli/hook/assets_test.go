@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"iter"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -274,7 +275,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		"success: skill runs its commands through the quoted stable binary": {
 			check: func(t *testing.T, root string) {
 				invoked := map[string]bool{}
-				for _, command := range hookaTCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))) {
+				for _, command := range hookaTCommands(hookaTAsset(t, root, hookaTSkillPath)) {
 					invoked[command[0]] = true
 				}
 				var missing []string
@@ -284,17 +285,16 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 					}
 				}
 				if diff := gocmp.Diff([]string(nil), missing); diff != "" {
-					t.Errorf("commands not run through %s; %s (-want +got):\n%s", hookaTStable, hookaTWordSubset, diff)
+					t.Errorf("commands not run through %s; %s (-want +got):\n%s", hookaTStable, hookaTCommandSubset, diff)
 				}
 			},
 		},
-		// Catches a skill that omits a scope of wiring or its removal: each flag must be an
-		// argument of an env command of the stable binary, not a word of another command on
-		// the same line, after a shell operator, after a closing code span or in a comment.
+		// The following flags must belong to an env command of the stable binary, not
+		// another command on the same line, a separate code span or a shell comment.
 		"success: skill gives the scoped wiring and removal flags of env": {
 			check: func(t *testing.T, root string) {
 				flags := map[string]bool{}
-				for _, command := range hookaTCommands(hookaTTokens(hookaTAsset(t, root, hookaTSkillPath))) {
+				for _, command := range hookaTCommands(hookaTAsset(t, root, hookaTSkillPath)) {
 					if command[0] == "env" {
 						for _, flag := range command[1:] {
 							flags[flag] = true
@@ -308,7 +308,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 					}
 				}
 				if diff := gocmp.Diff([]string(nil), missing); diff != "" {
-					t.Errorf("env flags; %s (-want +got):\n%s", hookaTWordSubset, diff)
+					t.Errorf("env flags; %s (-want +got):\n%s", hookaTCommandSubset, diff)
 				}
 			},
 		},
@@ -316,17 +316,17 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		// comment after the command.
 		"error: command check gives flags in a shell comment no credit": {
 			check: func(t *testing.T, _ string) {
-				got := hookaTCommands(hookaTTokens(hookaTStable + " env --write-project # --write-user --remove\n"))
+				got := hookaTCommands("```sh\n" + hookaTStable + " env --write-project # --write-user --remove\n```\n")
 				if diff := gocmp.Diff([][]string{{"env", "--write-project"}}, got); diff != "" {
-					t.Errorf("commands; %s (-want +got):\n%s", hookaTWordSubset, diff)
+					t.Errorf("commands; %s (-want +got):\n%s", hookaTCommandSubset, diff)
 				}
 			},
 		},
 		"error: command check gives the old stable binary path no credit": {
 			check: func(t *testing.T, _ string) {
-				got := hookaTCommands(hookaTTokens(`"$HOME/.claude/model-gateway/bin/model-gateway" env --write-project`))
+				got := hookaTCommands("```sh\n" + `"$HOME/.claude/model-gateway/bin/model-gateway" env --write-project` + "\n```\n")
 				if diff := gocmp.Diff([][]string(nil), got); diff != "" {
-					t.Errorf("commands; %s (-want +got):\n%s", hookaTWordSubset, diff)
+					t.Errorf("commands; %s (-want +got):\n%s", hookaTCommandSubset, diff)
 				}
 			},
 		},
@@ -414,6 +414,44 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 	}
 }
 
+func TestStableCommandExamples(t *testing.T) {
+	sh := func(body string) string { return "```sh\n" + body + "\n```\n" }
+	tests := map[string]struct {
+		text string
+		want [][]string
+	}{
+		"success: shell command first on its line and complete inline command": {
+			text: sh("true\n"+hookaTStable+" start") + "Run `" + hookaTStable + " env --write-project` from the project.",
+			want: [][]string{{"start"}, {"env", "--write-project"}},
+		},
+		"error: stable binary and start are operands of printf": {
+			text: sh(`printf '%s\n' ` + hookaTStable + " start"),
+		},
+		"error: stable binary and env flag are operands of echo": {
+			text: sh("echo " + hookaTStable + " env --write-project"),
+		},
+		"error: stable binary is an operand in an inline command": {
+			text: "Run `echo " + hookaTStable + " env --write-project`.",
+		},
+		"error: inline command is split across two spans": {
+			text: "Run `" + hookaTStable + "` then `start`.",
+		},
+		"error: shell-looking line is not inside shell code": {
+			text: "```text\n" + hookaTStable + " start\n```\n\n" + hookaTStable + " start\n",
+		},
+		"error: stable binary is a continued operand": {
+			text: sh(`printf '%s\n' \` + "\n" + hookaTStable + " start"),
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := gocmp.Diff(tt.want, hookaTCommands(tt.text)); diff != "" {
+				t.Errorf("commands; %s (-want +got):\n%s", hookaTCommandSubset, diff)
+			}
+		})
+	}
+}
+
 func TestCheckoutInstallExamples(t *testing.T) {
 	const version = "9.8.7"
 	build := hookaTBuildCommand(version)
@@ -471,6 +509,16 @@ func TestCheckoutInstallExamples(t *testing.T) {
 		},
 		"error: setup fence is literal text in another fence": {
 			text: sh(recipe) + "````text\n" + sh(setup) + "````\n", wantError: wantSetupError,
+		},
+		"error: setup would be paired with two checkout builds": {
+			text:      sh(recipe) + "Alternatively:\n\n" + sh(recipe) + sh(setup),
+			wantError: "multiple versioned checkout builds before " + setup,
+		},
+		"success: literal comment opener in a code span": {
+			text: "The literal marker is `<!--`.\n\n" + sh(recipe) + sh(setup),
+		},
+		"error: setup is inside a second comment opened on the same line": {
+			text: sh(recipe) + "<!-- first --> <!--\n" + sh(setup) + "-->\n", wantError: wantSetupError,
 		},
 	}
 	for name, tt := range tests {
@@ -675,14 +723,9 @@ type hookaTToken struct {
 	word, boundary string
 }
 
-// hookaTTokens splits text into words for the word reader, a presence check and not a
-// shell parser. Every failure of the word reader names its subset, hookaTWordSubset:
-// the word reader is a presence check: a # at the start of a word begins a shell
-// comment, discarded to the line end; a command starts the text or a line, follows &&
-// or ;, or opens a Markdown code span, and the closing backtick of a span is not a
-// command position (backticks open and close spans alternately within a line); the
-// endpoint is compared after removing shell quotes.
-// Whitespace ends a word; line ends, backticks and operator runs are boundaries.
+// hookaTTokens splits text into words and boundaries, not full shell syntax.
+// At the start of a word, # discards the rest of the line. Newlines, backticks
+// and runs of shell operators are boundaries.
 // Punctuation stays inside its word, so "setup." is not "setup", and a double-quoted
 // part, quotes included, stays inside its word. A single quote is taken literally,
 // because prose uses it as an apostrophe.
@@ -742,8 +785,8 @@ func hookaTTokens(text string) []hookaTToken {
 	return tokens
 }
 
-// hookaTWordSubset is the word reader's subset, named in every failure of its checks.
-const hookaTWordSubset = "the word reader is a presence check: a # at the start of a word begins a shell comment, discarded to the line end; a command starts the text or a line, follows && or ;, or opens a Markdown code span, and the closing backtick of a span is not a command position (backticks open and close spans alternately within a line); the endpoint is compared after removing shell quotes"
+// hookaTWordSubset is the word reader's subset, named in every endpoint failure.
+const hookaTWordSubset = "the word reader discards # comments at the start of a word and compares the endpoint after removing shell quotes"
 
 const (
 	hookaTCapture = `GATEWAY_BIN="$PWD/claude-model-gateway"`
@@ -755,58 +798,120 @@ func hookaTBuildCommand(version string) string {
 	return `go build -ldflags='-X github.com/zchee/claude-model-gateway/internal/cli/version.releaseVersion=` + version + `' -o ./claude-model-gateway .`
 }
 
-// hookaTInstallCommands matches two whole, closed sh blocks: the exact build with
-// its success-guarded capture, and a later standalone setup through that path.
-// This checks the documents' fence style (three backticks, zero to three spaces
-// of indentation, LF or CRLF), not general Markdown or shell syntax.
+// hookaTInstallCommands checks for one guarded checkout build and a later standalone
+// setup.
 func hookaTInstallCommands(text, version string) error {
 	build := hookaTBuildCommand(version)
 	recipe := []string{build + " &&", hookaTCapture}
 	setup := hookaTSetup + " setup"
-	fenceLine := regexp.MustCompile("^( {0,3})(`{3,}|~{3,})(.*)$")
-	var fence, indent string
-	var block []string
-	var shell, inComment, haveBuild bool
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if fence == "" {
-			if inComment {
-				inComment = !strings.Contains(line, "-->")
-				continue
+	var haveBuild bool
+	for part := range hookaTDocExamples(text) {
+		switch {
+		case slices.Equal(part.shell, recipe):
+			if haveBuild {
+				return fmt.Errorf("multiple versioned checkout builds before %s", setup)
 			}
-			if _, after, ok := strings.Cut(line, "<!--"); ok {
-				inComment = !strings.Contains(after, "-->")
-				continue
-			}
-			if m := fenceLine.FindStringSubmatch(line); m != nil && (m[2][0] != '`' || !strings.Contains(m[3], "`")) {
-				indent, fence = m[1], m[2]
-				shell = fence == "```" && strings.TrimRight(m[3], " \t") == "sh"
-				block = block[:0]
-			}
-			continue
-		}
-		if m := fenceLine.FindStringSubmatch(line); m != nil && strings.HasPrefix(m[2], fence) && strings.Trim(m[3], " \t") == "" {
-			if shell && m[1] == indent {
-				if haveBuild && slices.Equal(block, []string{setup}) {
-					return nil
-				}
-				haveBuild = haveBuild || slices.Equal(block, recipe)
-			}
-			fence = ""
-			continue
-		}
-		if shell {
-			body, ok := strings.CutPrefix(line, indent)
-			if !ok {
-				shell = false
-			}
-			block = append(block, strings.Trim(body, " \t"))
+			haveBuild = true
+		case haveBuild && slices.Equal(part.shell, []string{setup}):
+			return nil
 		}
 	}
 	if !haveBuild {
 		return fmt.Errorf("no versioned checkout build %q followed by && and %q on the next line in a closed sh fence", build, hookaTCapture)
 	}
 	return fmt.Errorf("no separate command %s after the path capture in a closed sh fence", setup)
+}
+
+// hookaTDocExample is one visible same-line code span or closed sh block.
+// A shell body is only kept until the next item is read.
+type hookaTDocExample struct {
+	span  string
+	shell []string
+}
+
+// hookaTDocExamples reads the documents' fence style (three backticks, zero to
+// three spaces of indentation, LF or CRLF), not general Markdown syntax.
+func hookaTDocExamples(text string) iter.Seq[hookaTDocExample] {
+	return func(yield func(hookaTDocExample) bool) {
+		fenceLine := regexp.MustCompile("^( {0,3})(`{3,}|~{3,})(.*)$")
+		var fence, indent string
+		var block []string
+		var shell, inComment bool
+		for line := range strings.SplitSeq(text, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if fence == "" {
+				if !inComment {
+					if m := fenceLine.FindStringSubmatch(line); m != nil && (m[2][0] != '`' || !strings.Contains(m[3], "`")) {
+						indent, fence = m[1], m[2]
+						shell = fence == "```" && strings.TrimRight(m[3], " \t") == "sh"
+						block = block[:0]
+						continue
+					}
+				}
+				for _, span := range hookaTDocSpans(line, &inComment) {
+					if !yield(hookaTDocExample{span: span}) {
+						return
+					}
+				}
+				continue
+			}
+			if m := fenceLine.FindStringSubmatch(line); m != nil && strings.HasPrefix(m[2], fence) && strings.Trim(m[3], " \t") == "" {
+				if shell && m[1] == indent && !yield(hookaTDocExample{shell: block}) {
+					return
+				}
+				fence = ""
+				continue
+			}
+			if shell {
+				body, ok := strings.CutPrefix(line, indent)
+				if !ok {
+					shell = false
+				}
+				block = append(block, strings.Trim(body, " \t"))
+			}
+		}
+	}
+}
+
+// hookaTDocSpans pairs equal-length backtick runs on one line and tracks HTML
+// comments outside the spans across lines. Backtick delimiters outside spans
+// must not be escaped.
+func hookaTDocSpans(line string, inComment *bool) []string {
+	var spans []string
+	for line != "" {
+		if *inComment {
+			_, rest, closed := strings.Cut(line, "-->")
+			*inComment = !closed
+			line = rest
+			continue
+		}
+		start := strings.IndexAny(line, "<`")
+		if start < 0 {
+			break
+		}
+		line = line[start:]
+		if rest, open := strings.CutPrefix(line, "<!--"); open {
+			*inComment, line = true, rest
+			continue
+		}
+		if line[0] != '`' {
+			line = line[1:]
+			continue
+		}
+		rest := strings.TrimLeft(line, "`")
+		width := len(line) - len(rest)
+		line = rest
+		for next := strings.IndexByte(rest, '`'); next >= 0; next = strings.IndexByte(rest, '`') {
+			after := strings.TrimLeft(rest[next:], "`")
+			if len(rest)-next-len(after) == width {
+				spans = append(spans, strings.TrimSpace(line[:len(line)-len(rest)+next]))
+				line = after
+				break
+			}
+			rest = after
+		}
+	}
+	return spans
 }
 
 // hookaTInstallDoc checks that an operator document gives the checkout recipe and both Node-root launcher paths.
@@ -824,22 +929,44 @@ func hookaTInstallDoc(name string) func(*testing.T, string) {
 	}
 }
 
-// hookaTCommands returns each command run through the quoted stable binary: its command
-// word and its arguments, which end at a boundary or at the next stable binary word.
-func hookaTCommands(tokens []hookaTToken) [][]string {
+// hookaTCommandSubset describes where the stable invocations must be written.
+const hookaTCommandSubset = "put the quoted binary first on a command line in a closed sh fence, or give the complete command in one inline code span"
+
+// hookaTCommands collects stable-binary invocations in the document's examples.
+func hookaTCommands(text string) [][]string {
 	var commands [][]string
-	for i, token := range tokens {
-		if token.word != hookaTStable || i+1 >= len(tokens) || tokens[i+1].boundary != "" {
-			continue
+	add := func(line string, inline bool) {
+		tokens := hookaTTokens(line)
+		if len(tokens) < 2 || tokens[0].word != hookaTStable || tokens[1].boundary != "" {
+			return
 		}
-		command := []string{tokens[i+1].word}
-		for _, argument := range tokens[i+2:] {
+		command := []string{tokens[1].word}
+		for _, argument := range tokens[2:] {
 			if argument.boundary != "" || argument.word == hookaTStable {
+				if inline {
+					return // Require the entire span to be one command.
+				}
 				break
 			}
 			command = append(command, argument.word)
 		}
 		commands = append(commands, command)
+	}
+	for part := range hookaTDocExamples(text) {
+		if part.span != "" {
+			add(part.span, true)
+		}
+		// This check reads physical shell lines, not shell syntax. A line ending in a
+		// backslash and the next line are not counted. Do not put examples in
+		// here-documents or multiline quoted strings.
+		continued := false
+		for _, line := range part.shell {
+			nextContinued := strings.HasSuffix(line, `\`)
+			if !continued && !nextContinued {
+				add(line, false)
+			}
+			continued = nextContinued
+		}
 	}
 	return commands
 }
