@@ -716,7 +716,7 @@ describe('/gateway', () => {
 
         const text = await gateway($, 'on')
         expect(text).toContain(`${reason}; requests stay on ${label}`)
-        if (endpoint !== '') expect(world.logs.some((line) => line.includes(`ANTHROPIC_BASE_URL is already ${label};`))).toBe(true)
+        expect(world.logs.some((line) => line.includes(`ANTHROPIC_BASE_URL is already ${label};`))).toBe(true)
         expect(world.env.get('ANTHROPIC_BASE_URL')).toBe(endpoint)
         expect(world.sets).toEqual([])
       })
