@@ -54,6 +54,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/pins"
 	"github.com/zchee/claude-model-gateway/internal/policy"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	"github.com/zchee/claude-model-gateway/internal/proxyentry"
 	"github.com/zchee/claude-model-gateway/internal/readiness"
 	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 	statuscore "github.com/zchee/claude-model-gateway/internal/status"
@@ -355,24 +356,32 @@ func runLocked(
 	stateAnchor := configanchor.From(ctx, stateDir)
 	proxyPath := proxyBinaryPath(stateDir)
 	var proxy *linkedProxy
-	switch {
-	case stateAnchor != nil && stateAnchor.Linked():
+	var entry proxyentry.Entry
+	if stateAnchor != nil && stateAnchor.Linked() {
 		proxy, err = bindLinkedProxy(stateAnchor, proxyPath)
 		if err != nil {
 			return abortAfterBuffer(err)
 		}
 		defer proxy.close()
-		if proxy.bin != nil {
+		entry = proxy.entry
+		if proxy.bin != nil && !entry.IsLink() {
 			if err := sweepProxyBackupsAt(proxy.bin, proxy.check); errors.Is(err, configanchor.ErrChanged) {
 				return abortAfterBuffer(err)
 			}
 		}
-	case stateAnchor != nil:
-		if err := sweepScopedProxyBackups(stateAnchor); errors.Is(err, configanchor.ErrChanged) {
-			return abortAfterBuffer(err)
+	} else {
+		entry, _ = proxyentry.Inspect(proxyPath, stateDir, nil)
+		// Do not sweep files for a user-managed proxy. A bin directory reached
+		// through an alias can contain an out-of-state target with a backup name.
+		switch {
+		case entry.IsLink():
+		case stateAnchor != nil:
+			if err := sweepScopedProxyBackups(stateAnchor); errors.Is(err, configanchor.ErrChanged) {
+				return abortAfterBuffer(err)
+			}
+		default:
+			sweepOldProxyBackups(filepath.Join(stateDir, "bin"))
 		}
-	default:
-		sweepOldProxyBackups(filepath.Join(stateDir, "bin"))
 	}
 	check := func() error {
 		if proxy != nil {
@@ -385,6 +394,9 @@ func runLocked(
 	}
 	if err := check(); err != nil {
 		return abortAfterBuffer(err)
+	}
+	if entry.Kind == proxyentry.Refused {
+		return abortAfterBuffer(fmt.Errorf("unsafe proxy binary %s", proxyPath))
 	}
 
 	if err := store.Repair(func(msg string) {
@@ -410,14 +422,21 @@ func runLocked(
 	effRes, effErr = store.EffectiveBaseURL()
 	isDefaultWired := wiredErr == nil && effErr == nil && wired != nil && wired.Mode == "default" && store.BypassedWiring(effRes) == nil
 
-	var proxyInfo fs.FileInfo
-	var proxyStatErr error
-	if proxy == nil {
-		proxyInfo, proxyStatErr = os.Lstat(proxyPath)
-	} else {
+	if proxy != nil {
 		if err := proxy.check(); err != nil {
 			return abortAfterBuffer(err)
 		}
+	}
+	var proxyInfo fs.FileInfo
+	var proxyStatErr error
+	switch {
+	case entry.Kind == proxyentry.Accepted:
+		proxyInfo = entry.Info
+	case entry.Kind == proxyentry.Dangling:
+		proxyStatErr = fs.ErrNotExist
+	case proxy == nil:
+		proxyInfo, proxyStatErr = os.Lstat(proxyPath)
+	default:
 		proxyInfo = proxy.imageInfo
 		if proxyInfo == nil {
 			proxyStatErr = fs.ErrNotExist
@@ -481,7 +500,9 @@ func runLocked(
 		environ = call.Environ()
 	}
 	probePath := proxyPath
-	if proxy != nil && lc.ProbeVersion == nil {
+	if entry.Kind == proxyentry.Accepted {
+		probePath = entry.Target
+	} else if proxy != nil && lc.ProbeVersion == nil {
 		probePath = proxyBinaryPath(stateAnchor.PhysicalGateway())
 	}
 	if err := check(); err != nil {
@@ -1045,8 +1066,9 @@ func sweepOldProxyBackups(binDir string) {
 type linkedProxy struct {
 	anchor             *configanchor.Anchor
 	parent, bin        *atomicfile.Dir
-	image              *os.File
+	binFile, image     *os.File
 	binInfo, imageInfo fs.FileInfo
+	entry              proxyentry.Entry
 	path               string
 }
 
@@ -1064,10 +1086,14 @@ func bindLinkedProxy(anchor *configanchor.Anchor, path string) (bound *linkedPro
 			p.close()
 		}
 	}()
-	p.bin, err = parent.OpenChildDirNoFollow("bin", false, 0)
+	p.binFile, err = proxyentry.OpenBin(anchor.Gateway())
 	if errors.Is(err, fs.ErrNotExist) {
 		return p, nil
 	}
+	if err != nil {
+		return nil, anchor.Refuse(filepath.Dir(path), err)
+	}
+	p.bin, err = atomicfile.DupDir(p.binFile)
 	if err != nil {
 		return nil, anchor.Refuse(filepath.Dir(path), err)
 	}
@@ -1075,6 +1101,12 @@ func bindLinkedProxy(anchor *configanchor.Anchor, path string) (bound *linkedPro
 	if err != nil {
 		return nil, anchor.Refuse(filepath.Dir(path), err)
 	}
+	p.entry, _ = proxyentry.Inspect(path, anchor.GoGatewayPath(), p.binFile)
+	if p.entry.IsLink() {
+		return p, nil
+	}
+	_ = p.binFile.Close()
+	p.binFile = nil
 	p.image, err = p.bin.OpenRegular(filepath.Base(path))
 	if errors.Is(err, fs.ErrNotExist) {
 		return p, nil
@@ -1096,6 +1128,9 @@ func (p *linkedProxy) close() {
 	if p.bin != nil {
 		_ = p.bin.Close()
 	}
+	if p.binFile != nil {
+		_ = p.binFile.Close()
+	}
 	_ = p.parent.Close()
 }
 
@@ -1114,6 +1149,13 @@ func (p *linkedProxy) check() error {
 	info, err := bin.Stat()
 	if err != nil || p.bin == nil || !os.SameFile(p.binInfo, info) {
 		return p.anchor.Refuse(filepath.Dir(p.path), err)
+	}
+	if p.entry.IsLink() {
+		entry, err := proxyentry.Inspect(p.path, p.anchor.GoGatewayPath(), p.binFile)
+		if !p.entry.SameLink(entry) {
+			return p.anchor.Refuse(p.path, err)
+		}
+		return nil
 	}
 	image, err := p.bin.OpenRegular(filepath.Base(p.path))
 	if p.image == nil && errors.Is(err, fs.ErrNotExist) {

@@ -149,7 +149,45 @@ func TestSetupProxySwap(t *testing.T) {
 		wantLogSubstr []string
 		wantErrSubstr string
 		checkAfter    func(t *testing.T, f *setupCliTFixture)
+		linkedProxy   string
+		serving       string
 	}{
+		"success: linked proxy bypasses release staging": {
+			linkedProxy: "executable",
+		},
+		"success: linked proxy keeps an older serving marker without a proxy handoff": {
+			linkedProxy: "executable",
+			serving:     "0.8.0\n",
+		},
+		"success: linked proxy preserves an intentional stop during update": {
+			linkedProxy: "executable",
+			preserve:    true,
+		},
+		"error: dangling proxy link is not downloaded over": {
+			linkedProxy:   "dangling",
+			wantCode:      1,
+			wantErrSubstr: "not a regular file",
+		},
+		"error: proxy link to a directory is unsafe": {
+			linkedProxy:   "directory",
+			wantCode:      1,
+			wantErrSubstr: "not a regular file",
+		},
+		"error: group-writable proxy link target is unsafe": {
+			linkedProxy:   "group-writable",
+			wantCode:      1,
+			wantErrSubstr: "writable by group or others",
+		},
+		"error: non-executable proxy link target is unsafe": {
+			linkedProxy:   "non-executable",
+			wantCode:      1,
+			wantErrSubstr: "not executable",
+		},
+		"error: proxy link back into gateway state is unsafe": {
+			linkedProxy:   "in-state",
+			wantCode:      1,
+			wantErrSubstr: "symlink target is inside the gateway state directory",
+		},
 		"success: compares first semver triple and creates old backup + cleans staging dir": {
 			prepare: func(t *testing.T, f *setupCliTFixture, stageSrc string) {
 				f.writeProxy(t, f.proxyBin, "claude-code-proxy 0.8.1 (dirty)")
@@ -249,12 +287,53 @@ func TestSetupProxySwap(t *testing.T) {
 				tt.prepare(t, f, stageSrc)
 			}
 			lc := setupCliTDefaultLifecycle(func() string { return stageSrc })
+			var checkLink func()
+			if tt.linkedProxy != "" {
+				checkLink = setupCliTLinkedProxy(t, f, tt.linkedProxy, tt.serving, tt.preserve)
+				f.writeProxy(t, stageSrc, "claude-code-proxy 0.9.0")
+				stage, start, status := lc.StageProxy, lc.Start, lc.ReadStatus
+				lc.StageProxy = func(ctx context.Context, client release.Client, dir, goos, goarch string) (string, error) {
+					t.Errorf("setup staged a release for a proxy link in %s", dir)
+					return stage(ctx, client, dir, goos, goarch)
+				}
+				var calls []string
+				lc.Start = func(ctx context.Context, call cmdctx.Call, req launch.StartRequest, notice func(string)) (launch.Outcome, error) {
+					calls = append(calls, "start")
+					if req.Operation != "setup" || !req.ResumeIntent || req.PreserveRunning {
+						t.Errorf("unexpected setup start request: %+v", req)
+					}
+					return start(ctx, call, req, notice)
+				}
+				lc.ReadStatus = func(ctx context.Context, call cmdctx.Call) (statuscore.Snapshot, error) {
+					calls = append(calls, "status")
+					return status(ctx, call)
+				}
+				t.Cleanup(func() {
+					var want []string
+					if tt.wantCode == 0 && !tt.preserve {
+						want = []string{"start", "status"}
+					}
+					if diff := gocmp.Diff(want, calls); diff != "" {
+						t.Errorf("setup continuation (-want +got):\n%s", diff)
+					}
+				})
+			}
 			code, ok := setupCliTRun(t, setup.WithLifecycle(t.Context(), lc), f.call(), tt.preserve)
 			if !ok {
 				return
 			}
 			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
 				t.Errorf("exit code (-want +got):\n%s; log=%q err=%q", diff, f.log.String(), f.errs.String())
+			}
+			if checkLink != nil {
+				checkLink()
+				wantErr := ""
+				if tt.wantErrSubstr != "" {
+					wantErr = fmt.Sprintf("model-gateway: unsafe proxy binary %s: %s\n", f.proxyBin, tt.wantErrSubstr)
+				}
+				if diff := gocmp.Diff(wantErr, f.errs.String()); diff != "" {
+					t.Errorf("setup stderr (-want +got):\n%s", diff)
+				}
 			}
 			if tt.jsonMode && f.log.String() != "" {
 				t.Errorf("--json mode wrote to stdout: %q", f.log.String())
@@ -275,6 +354,161 @@ func TestSetupProxySwap(t *testing.T) {
 				tt.checkAfter(t, f)
 			}
 		})
+	}
+}
+
+// setupCliTLinkedProxy installs a proxy link under the unanchored state override and returns its postconditions.
+func setupCliTLinkedProxy(t *testing.T, f *setupCliTFixture, kind, serving string, stopped bool) func() {
+	t.Helper()
+	f.stateDir = filepath.Join(f.root, "independent-state")
+	f.env["MODEL_GATEWAY_STATE_DIR"] = f.stateDir
+	bin := filepath.Join(f.stateDir, "bin")
+	f.proxyBin = filepath.Join(bin, "claude-code-proxy")
+	f.servingMarker = filepath.Join(f.stateDir, "proxy-serving-version.txt")
+	f.stopMarker = filepath.Join(f.stateDir, "intentionally-stopped.json")
+	setupCliTMkdir(t, bin, 0o700)
+
+	target := filepath.Join(f.root, `cargo "proxy"`)
+	if kind == "in-state" {
+		target = filepath.Join(f.stateDir, "local-proxy")
+	}
+	var targetBytes []byte
+	switch kind {
+	case "dangling":
+	case "directory":
+		setupCliTMkdir(t, target, 0o700)
+	default:
+		f.writeProxy(t, target, "claude-code-proxy 0.9.0")
+		mode := os.FileMode(0o700)
+		switch kind {
+		case "group-writable":
+			mode = 0o720
+		case "non-executable":
+			mode = 0o600
+		}
+		if err := os.Chmod(target, mode); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		targetBytes, err = os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := target
+	if kind == "executable" && serving == "" && !stopped {
+		// The preservation line must name the final target, not the first hop.
+		alias := filepath.Join(f.root, "cargo-proxy-alias")
+		if err := os.Symlink(filepath.Base(target), alias); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		link, err = filepath.Rel(bin, alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kind == "in-state" {
+		// Only the final target is inside state, not the intermediate link.
+		link = filepath.Join(f.root, "manual-proxy-alias")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(link, f.proxyBin); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(f.proxyBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const stopBytes = "{}\n"
+	var markerBefore os.FileInfo
+	if serving != "" {
+		setupCliTWriteFile(t, f.servingMarker, serving, 0o600)
+		markerBefore, err = os.Lstat(f.servingMarker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Neither listener belongs to setup. An erroneous owner check or guardian handoff would refuse.
+		env := gatewaytest.NewEnv(f.root, nil, nil, nil)
+		for _, key := range []string{"CODEX_GATEWAY_PROXY_PORT", "CODEX_GATEWAY_PORT"} {
+			url := env.StartUpstream(t, http.NotFoundHandler())
+			port, ok := strings.CutPrefix(url, "http://127.0.0.1:")
+			if !ok {
+				t.Fatalf("unexpected fixture listener URL %q", url)
+			}
+			f.env[key] = port
+		}
+	}
+	if stopped {
+		setupCliTWriteFile(t, f.stopMarker, stopBytes, 0o600)
+	}
+
+	return func() {
+		t.Helper()
+		after, err := os.Lstat(f.proxyBin)
+		if err != nil || !os.SameFile(before, after) {
+			t.Errorf("proxy link entry changed: %v, %v", after, err)
+		}
+		if got, err := os.Readlink(f.proxyBin); err != nil || got != link {
+			t.Errorf("proxy link = (%q, %v); want %q", got, err, link)
+		}
+		if targetBytes != nil {
+			got, err := os.ReadFile(target)
+			if diff := gocmp.Diff(targetBytes, got); err != nil || diff != "" {
+				t.Errorf("proxy target changed: %v (-want +got):\n%s", err, diff)
+			}
+		}
+		entries, err := os.ReadDir(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "stage-") || strings.HasPrefix(entry.Name(), "claude-code-proxy.old-") {
+				t.Errorf("unexpected proxy stage or backup %q", entry.Name())
+			}
+		}
+		markerAfter, err := os.Lstat(f.servingMarker)
+		if markerBefore == nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("setup created serving marker: %v, %v", markerAfter, err)
+			}
+		} else {
+			got, readErr := os.ReadFile(f.servingMarker)
+			if err != nil || !os.SameFile(markerBefore, markerAfter) || !markerBefore.ModTime().Equal(markerAfter.ModTime()) || readErr != nil || string(got) != serving {
+				t.Errorf("setup changed serving marker: %q, %v, %v", got, err, readErr)
+			}
+		}
+		log := f.log.String()
+		if strings.Contains(log, "model-gateway: installed:") {
+			t.Errorf("setup reported a proxy install: %q", log)
+		}
+		if kind != "executable" {
+			return
+		}
+		const prefix = "model-gateway: proxy is a symlink to "
+		wantLine := prefix + fmt.Sprintf("%q; leaving it unchanged.", target)
+		var lines []string
+		for line := range strings.SplitSeq(log, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				lines = append(lines, line)
+			}
+		}
+		if diff := gocmp.Diff([]string{wantLine}, lines); diff != "" {
+			t.Errorf("setup proxy preservation lines (-want +got):\n%s", diff)
+		}
+		if stopped {
+			if got, err := os.ReadFile(f.stopMarker); err != nil || string(got) != stopBytes {
+				t.Errorf("stop marker = (%q, %v); want %q", got, err, stopBytes)
+			}
+			if _, err := os.Lstat(f.localSettings); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("preserve-wiring touched project settings: %v", err)
+			}
+		} else if _, err := os.Stat(f.localSettings); err != nil {
+			t.Errorf("setup did not wire the project: %v", err)
+		}
 	}
 }
 

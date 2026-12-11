@@ -17,6 +17,7 @@
 package ensure
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,11 +33,15 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
+	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
+	statuscore "github.com/zchee/claude-model-gateway/internal/status"
 )
 
 // The public listener kinds the version-change handoff can meet. Every kind but vhPublicOurs leaves the gateway start
@@ -56,7 +61,12 @@ const (
 func TestVersionChangeClassifiesPublicListenerBeforeStoppingProxy(t *testing.T) {
 	tests := map[string]struct {
 		public int
+		linked bool
 	}{
+		"success: newer linked proxy reaches the exact-record handoff": {
+			public: vhPublicOurs,
+			linked: true,
+		},
 		"success: proven public supervisor lets the outdated proxy be handed off": {
 			public: vhPublicOurs,
 		},
@@ -143,7 +153,13 @@ func TestVersionChangeClassifiesPublicListenerBeforeStoppingProxy(t *testing.T) 
 				return a
 			})
 
-			restarted, err := restartProxyForVersionChange(ctx, call, state)
+			var restarted bool
+			if tt.linked {
+				vars["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(gatewaytest.ReservePort(t, os.TempDir()))
+				restarted, err = vhRunLinked(t, ctx, call, state, home)
+			} else {
+				restarted, err = restartProxyForVersionChange(ctx, call, state)
+			}
 
 			signals := slices.DeleteFunc(slices.Clone(host.events), func(e string) bool { return e == "public" })
 			if tt.public == vhPublicOurs {
@@ -173,6 +189,66 @@ func TestVersionChangeClassifiesPublicListenerBeforeStoppingProxy(t *testing.T) 
 			}
 		})
 	}
+}
+
+// vhRunLinked exercises the full ensure path with an older serving marker and the synthetic listener authority.
+func vhRunLinked(t *testing.T, ctx context.Context, call cmdctx.Call, state, home string) (bool, error) {
+	t.Helper()
+	const oldVersion = "1.0.0\n"
+	if err := os.WriteFile(filepath.Join(state, "proxy-serving-version.txt"), []byte(oldVersion), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	public, _ := call.Lookup("CODEX_GATEWAY_PORT")
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+public+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(state, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "manual-proxy")
+	if err := os.WriteFile(target, []byte("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\nprintf '%s\\n' 'claude-code-proxy 2.0.0'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(state, "bin", "claude-code-proxy")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	call.Streams = argscan.Streams{Log: &stdout, Output: &stdout, Error: &stderr}
+	call.Cwd = func() (string, error) { return home, nil }
+	call.Version = func() string { return "1.0.0" }
+	var calls []launch.StartRequest
+	ctx = WithLifecycle(ctx, Lifecycle{
+		Start: func(_ context.Context, _ cmdctx.Call, req launch.StartRequest, _ func(string)) (launch.Outcome, error) {
+			calls = append(calls, req)
+			return launch.Outcome{OK: true}, nil
+		},
+		RunPickerGuard: func(context.Context, cmdctx.Call) error { return nil },
+		ReadStatus: func(context.Context, cmdctx.Call) (statuscore.Snapshot, error) {
+			return statuscore.Snapshot{}, nil
+		},
+	})
+	code := Run(ctx, call, false)
+	if after, err := os.Lstat(link); err != nil || !os.SameFile(before, after) {
+		t.Errorf("proxy link entry changed during handoff: %v, %v", after, err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Errorf("proxy link after handoff = (%q, %v); want %q", got, err, target)
+	}
+	if got, err := os.ReadFile(filepath.Join(state, "proxy-serving-version.txt")); err != nil || string(got) != oldVersion {
+		t.Errorf("serving marker after handoff = (%q, %v); want %q", got, err, oldVersion)
+	}
+	if code != 0 || stderr.Len() != 0 {
+		return false, fmt.Errorf("ensure exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if len(calls) != 1 || calls[0].Operation != "ensure" || calls[0].ResumeIntent || calls[0].ForceRestart {
+		t.Errorf("unexpected ensure start calls: %+v", calls)
+	}
+	return len(calls) == 1 && calls[0].PreserveRunning, nil
 }
 
 // vhListen opens a private loopback listener; the production port is never used.

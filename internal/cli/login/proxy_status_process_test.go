@@ -209,17 +209,29 @@ func loginTRun(t *testing.T, ctx context.Context, call cmdctx.Call, device bool)
 	}
 }
 
-// TestLoginProxyStatus decides the login command's handling of an installed proxy that must not or cannot run: the
-// validation that tells a missing proxy from an unsafe one before anything is started, and a start that fails.
-// Every row fails, so neither health listener may be read and no success line may appear on any stream.
+// TestLoginProxyStatus distinguishes missing and unsafe proxies from failed launches and nonzero child exits.
+// Neither health listener may be read and no success line may appear on any stream.
 func TestLoginProxyStatus(t *testing.T) {
 	tests := map[string]struct {
-		// binary is what the proxy's path holds: "missing", "directory", or a file holding loginTNotAProgram with
-		// mode "0600", "0707" or "0700".
-		binary string
+		binary     string
+		linked     bool
+		wantCode   int // 0 defaults to the command's refusal status of 1.
+		wantStdout string
 		// wantStderr is the exact standard error where the command's diagnostic is specified; nil leaves it open.
 		wantStderr *string
 	}{
+		"success: linked proxy receives sign-in arguments and preserves child status": {
+			linked: true, binary: "0700", wantCode: 23, wantStdout: "codex\nauth\nlogin\n", wantStderr: new(""),
+		},
+		"error: a dangling proxy link asks for setup": {
+			linked: true, binary: "missing", wantStderr: new(loginTMissing),
+		},
+		"error: a group-writable linked proxy is unsafe": {
+			linked: true, binary: "0720", wantStderr: new(loginTUnsafe),
+		},
+		"error: a linked proxy without execute permission is unsafe": {
+			linked: true, binary: "0600", wantStderr: new(loginTUnsafe),
+		},
 		// Catches an implementation that does not tell a missing proxy apart from an unsafe one, or that probes with
 		// a plain existence check and goes on to start the path.
 		"error: a missing proxy asks for setup": {
@@ -271,16 +283,27 @@ func TestLoginProxyStatus(t *testing.T) {
 			// The home is wired to the gateway's public port, so that only the proxy decides each row.
 			loginTCreate(t, filepath.Join(claude, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+public.port+`"}}`), 0o600)
 			proxy := filepath.Join(bin, "claude-code-proxy")
+			image := proxy
+			body := loginTNotAProgram
+			if tt.linked {
+				image = filepath.Join(home, "manual-proxy")
+				body = "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n"
+				if err := os.Symlink(image, proxy); err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch tt.binary {
 			case "missing":
 			case "directory":
-				loginTMkdir(t, proxy)
+				loginTMkdir(t, image)
 			case "0600":
-				loginTCreate(t, proxy, []byte(loginTNotAProgram), 0o600)
+				loginTCreate(t, image, []byte(body), 0o600)
 			case "0707":
-				loginTCreate(t, proxy, []byte(loginTNotAProgram), 0o707)
+				loginTCreate(t, image, []byte(body), 0o707)
 			case "0700":
-				loginTCreate(t, proxy, []byte(loginTNotAProgram), 0o700)
+				loginTCreate(t, image, []byte(body), 0o700)
+			case "0720":
+				loginTCreate(t, image, []byte(body), 0o720)
 			default:
 				t.Fatalf("unknown proxy kind %q", tt.binary)
 			}
@@ -317,8 +340,15 @@ func TestLoginProxyStatus(t *testing.T) {
 			if got.panicked != nil {
 				t.Fatalf("Run panicked: %v", got.panicked)
 			}
-			if got.code != 1 {
-				t.Errorf("Run returned %d, want 1", got.code)
+			wantCode := 1
+			if tt.wantCode != 0 {
+				wantCode = tt.wantCode
+			}
+			if diff := gocmp.Diff(wantCode, got.code); diff != "" {
+				t.Errorf("exit status (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tt.wantStdout, stdout.contents(t)); diff != "" {
+				t.Errorf("proxy stdout (-want +got):\n%s", diff)
 			}
 			errText := stderr.contents(t)
 			if tt.wantStderr != nil {

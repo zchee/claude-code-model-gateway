@@ -28,6 +28,7 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/proxyentry"
 	"github.com/zchee/claude-model-gateway/internal/shimstate"
 	"github.com/zchee/claude-model-gateway/internal/wiring"
 )
@@ -50,12 +51,14 @@ func Run(ctx context.Context, call cmdctx.Call, device bool) int {
 		return 1
 	}
 
-	proxyPath, err := installedProxyPath(call)
+	stateDir, err := call.Paths.StateDir()
 	if err != nil {
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
 		return 1
 	}
-	if !validateProxyBinary(proxyPath, errStream) {
+	proxyPath := installedProxyPath(stateDir)
+	imagePath := validateProxyBinary(proxyPath, stateDir, errStream)
+	if imagePath == "" {
 		return 1
 	}
 
@@ -69,7 +72,7 @@ func Run(ctx context.Context, call cmdctx.Call, device bool) int {
 		environ = append(environ, call.Environ()...)
 	}
 	cmd := &exec.Cmd{
-		Path:   proxyPath,
+		Path:   imagePath,
 		Args:   []string{proxyPath, "codex", "auth", subcommand},
 		Env:    environ,
 		Stdin:  call.Stdin,
@@ -77,7 +80,14 @@ func Run(ctx context.Context, call cmdctx.Call, device bool) int {
 		Stderr: errStream,
 	}
 	if err := cmd.Start(); err != nil {
-		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		if imagePath == proxyPath {
+			_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		} else {
+			if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+				err = pathErr.Err
+			}
+			_, _ = fmt.Fprintf(errStream, "model-gateway: start proxy binary %s (resolved to %q): %v\n", proxyPath, imagePath, err)
+		}
 		return 1
 	}
 	if err := cmd.Wait(); err != nil {
@@ -111,40 +121,47 @@ func commandStreams(call cmdctx.Call) (outStream, errStream, logStream io.Writer
 	return outStream, errStream, logStream
 }
 
-func installedProxyPath(call cmdctx.Call) (string, error) {
-	stateDir, err := call.Paths.StateDir()
-	if err != nil {
-		return "", err
-	}
+func installedProxyPath(stateDir string) string {
 	name := "claude-code-proxy"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	return filepath.Join(stateDir, "bin", name), nil
+	return filepath.Join(stateDir, "bin", name)
 }
 
-func validateProxyBinary(proxyPath string, errStream io.Writer) bool {
+func validateProxyBinary(proxyPath, stateDir string, errStream io.Writer) string {
+	entry, _ := proxyentry.Inspect(proxyPath, stateDir, nil)
+	switch entry.Kind {
+	case proxyentry.Accepted:
+		return entry.Target
+	case proxyentry.Dangling, proxyentry.Missing:
+		_, _ = io.WriteString(errStream, missingProxyLine)
+		return ""
+	case proxyentry.Refused:
+		_, _ = io.WriteString(errStream, unsafeProxyLine)
+		return ""
+	}
 	info, err := os.Lstat(proxyPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			_, _ = io.WriteString(errStream, missingProxyLine)
-			return false
+			return ""
 		}
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
-		return false
+		return ""
 	}
 	if !info.Mode().IsRegular() || !ownedByCaller(info) {
 		_, _ = io.WriteString(errStream, unsafeProxyLine)
-		return false
+		return ""
 	}
 	if runtime.GOOS != "windows" {
 		perm := info.Mode().Perm()
 		if perm&0o111 == 0 || perm&0o022 != 0 {
 			_, _ = io.WriteString(errStream, unsafeProxyLine)
-			return false
+			return ""
 		}
 	}
-	return true
+	return proxyPath
 }
 
 func canPickUpImmediately(ctx context.Context, call cmdctx.Call) bool {

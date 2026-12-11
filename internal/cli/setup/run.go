@@ -178,6 +178,9 @@ func runLocked(
 		if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
 			return err
 		}
+		if swap.linked {
+			return nil
+		}
 		if swap.sweep != nil {
 			return swap.sweep()
 		}

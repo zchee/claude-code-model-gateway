@@ -69,9 +69,21 @@ owned by the current installation. The exact Node hook command is `node "<expand
    "$GATEWAY_BIN" setup
    ```
 
-   `setup` installs the stable binary, downloads the `claude-code-proxy` release into the state directory's `bin`
-   directory, verifies its checksum (a missing or mismatching checksum stops setup before extraction; never skip
-   it) and starts the gateway. If the ChatGPT sign-in is missing it prints
+   `setup` installs the stable binary, usually downloads the `claude-code-proxy` release into the state
+   directory's `bin` directory, and starts the gateway. For a downloaded release it verifies the checksum;
+   a missing or mismatching checksum stops setup before extraction.
+
+   On macOS and Linux, `setup`, `login` and `ensure` also accept a symlink at `bin/claude-code-proxy`.
+   The caller must own both the symlink and its final target. Only the final target's POSIX permission bits
+   are checked: at least one execute bit, and neither group nor other write. ACL grants and permissions on
+   directories above the target are not evaluated. The target must be a regular file outside the resolved
+   gateway state directory. The outside-state check assumes the target's parent directories do not change
+   during inspection; the gateway does not pin the target for a later launch.
+   Setup leaves the observed symlink alone during proxy installation; it may still update the gateway's own
+   files independently. For an accepted link, `setup` skips the release download and prints
+   `model-gateway: proxy is a symlink to "<resolved absolute target>"; leaving it unchanged.`
+
+   If ChatGPT sign-in is missing, setup prints
    `next: "<stable>" login   (ChatGPT browser sign-in), then setup again to wire Claude Code` and stops there.
    With a valid sign-in it handles the current project's wiring by what it finds, and never switches an
    endpoint on its own:
@@ -85,7 +97,7 @@ owned by the current installation. The exact Node hook command is `node "<expand
    - the retired `http://api.anthropic.com` in effect: `model-gateway: legacy endpoint left unchanged; use an explicit env write to switch it.`
 
    To switch a project to the gateway on purpose, use the explicit `env` commands below. Re-running `setup`
-   later is also the upgrade path for the proxy.
+   upgrades a release-managed proxy. Update a linked executable separately.
 
 2. If setup says sign-in is needed, have the user complete browser sign-in:
 
@@ -466,9 +478,13 @@ Clearing: this removes the Codex compaction maximum set above:
 - **Grok**, through the gateway's own Grok backend, which uses the Grok CLI's sign-in, and through any Grok rows
   the proxy lists.
 - **Other providers the installed proxy lists** include Kimi, Cursor, Muse, OpenCode Go, local llama-server
-  and LM Studio. For any provider that needs a dev build of claude-code-proxy, `setup` can replace that build
-  with a release that lacks the provider. Its rows then disappear. `setup` keeps a dev build that reports the
-  same numeric version as the release. Check the serving proxy's listing, not just the binary on disk.
+  and LM Studio. `setup` can replace a dev build installed as a regular file with a release that lacks the
+  provider, removing its rows; it keeps one that reports the release's numeric version. An accepted symlink
+  keeps your dev build under your control. An unchanged version is picked up only when the proxy next starts;
+  `ensure` can hand off the old process when the version changes. A concurrent replacement just after start
+  can make the serving-version marker describe the newer build. `start`, `recover`, the supervisor, `status`,
+  `doctor` and `catalog` still follow the link without checking the target's owner or mode. Check the serving
+  proxy's listing, not just the binary on disk.
 - **Vertex AI** (`vertex`) lists Gemini models bare and as `vertex/<id>`; when both are present, the picker
   shows only the bare form. The namespaced form still routes. Partner and deployed models use their listed
   `vertex/<publisher>/<id>` or `vertex/endpoint/<name>` spelling. For example,

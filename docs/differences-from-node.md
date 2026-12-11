@@ -26,6 +26,25 @@ Go checks the legacy directory separately from its own state before installing, 
 
 The public `migrate` command refuses all modes. The retained [historical in-place engine](port/model-gateway-go-port.md#36-migration-from-the-node-gateway-migrate) is not a supported transfer or rollback. A hosts block and a legacy URL are separate diagnostics, not by themselves proof of a Node installation. Checking existing migration history does not move it to the Go state directory.
 
+### User-managed proxy symlinks
+
+Node follows the installed proxy entry without the Go checks. On macOS and Linux, Go `setup`, `login` and
+`ensure` accept a symlink at `bin/claude-code-proxy`. The caller must own both the symlink and its final target.
+Only the final target's POSIX permission bits are checked: at least one execute bit, and neither group nor other write.
+ACL grants and permissions on directories above the target are not evaluated. The target must be a regular file
+outside the resolved gateway state directory. The outside-state check assumes the target's parent directories do not
+change during inspection; the gateway does not pin the target for a later launch.
+
+Setup leaves the observed symlink alone during proxy installation; it may still update the gateway's own files
+independently. Go `setup` refuses invalid links before staging a release. For an accepted link it skips the release
+and prints `model-gateway: proxy is a symlink to "<resolved absolute target>"; leaving it unchanged.`
+
+A rebuild with an unchanged version is picked up only when the proxy next starts. `ensure` still compares a
+changed version with the recorded serving version and can hand off the running proxy. If the target is replaced
+just after a proxy starts, its serving-version marker can name the new build instead of the one that is running.
+`start`, `recover`, the supervisor, `status`, `doctor` and `catalog` still follow the link without checking the
+target's owner or mode.
+
 ### First-use directory creation
 
 If another command creates either gateway directory after it was observed missing, `start`, `recover`, `stop`,

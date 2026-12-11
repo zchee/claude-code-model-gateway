@@ -670,10 +670,24 @@ func configLinkSetup(t testing.TB, f configLinkHome, preserve bool, staged func(
 }
 
 func TestConfigLinkOfflineSetup(t *testing.T) {
-	for name, topology := range configLinkTopologies(true, true) {
+	tests := map[string]struct {
+		linked    bool
+		proxyLink string
+	}{
+		"success: direct configuration":                                              {},
+		"success: linked configuration":                                              {linked: true},
+		"success: linked configuration and proxy leave both links intact":            {linked: true, proxyLink: "executable"},
+		"error: linked configuration refuses a dangling proxy without staging":       {linked: true, proxyLink: "dangling"},
+		"error: linked configuration refuses a group-writable proxy without staging": {linked: true, proxyLink: "group-writable"},
+	}
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			f := newConfigLinkHome(t, topology.linked)
+			f := newConfigLinkHome(t, tt.linked)
 			configLinkWrite(t, filepath.Join(f.physicalGoGateway(), "bin", "model-gateway"), "#!/bin/sh\nprintf '%s\\n' '0.9.0'\n", 0o700)
+			if tt.proxyLink != "" {
+				configLinkSetupWithProxyLink(t, f, tt.proxyLink)
+				return
+			}
 			started, staged := false, false
 			code, out, stderr := configLinkSetup(t, f, false, func(string) { staged = true }, &started)
 			configLinkSuccess(t, code, out, stderr)
@@ -683,6 +697,116 @@ func TestConfigLinkOfflineSetup(t *testing.T) {
 			configLinkBytes(t, filepath.Join(f.physicalGoGateway(), "bin", "model-gateway"), configLinkFile(t, f.source, 0o700), 0o755)
 			configLinkBytes(t, filepath.Join(f.physicalGoGateway(), "bin", "claude-code-proxy"), configLinkProxy, 0o755)
 			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+		})
+	}
+}
+
+func configLinkSetupWithProxyLink(t *testing.T, f configLinkHome, kind string) {
+	t.Helper()
+	target := filepath.Join(f.base, "manual-proxy")
+	mode := os.FileMode(0o700)
+	if kind == "group-writable" {
+		mode = 0o720
+	}
+	if kind != "dangling" {
+		configLinkWrite(t, target, configLinkProxy, mode)
+		configLinkWrite(t, f.localSettings(), `{"theme":"dark","env":{"PERSONAL":"retain"}}`+"\n", 0o600)
+	}
+	bin := filepath.Join(f.physicalGoGateway(), "bin")
+	proxy := filepath.Join(bin, "claude-code-proxy")
+	configLinkSymlink(t, target, proxy)
+	before, err := os.Lstat(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, staged := false, 0
+	code, out, stderr := configLinkSetup(t, f, false, func(string) { staged++ }, &started)
+	if staged != 0 {
+		t.Errorf("setup staged %d releases for a proxy link; want none", staged)
+	}
+	if after, err := os.Lstat(proxy); err != nil || !os.SameFile(before, after) {
+		t.Errorf("proxy link entry changed: %v, %v", after, err)
+	}
+	for path, want := range map[string]string{f.config: "../storage", proxy: target} {
+		if got, err := os.Readlink(path); err != nil || got != want {
+			t.Errorf("link %s = (%q, %v); want %q", path, got, err, want)
+		}
+	}
+	configLinkAbsent(t, filepath.Join(f.physicalGoGateway(), "proxy-serving-version.txt"))
+	entries, err := os.ReadDir(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "stage-") || strings.HasPrefix(entry.Name(), "claude-code-proxy.old-") {
+			t.Errorf("unexpected proxy stage or backup %q", entry.Name())
+		}
+	}
+	if strings.Contains(out, "model-gateway: installed:") {
+		t.Errorf("setup reported a proxy install: %q", out)
+	}
+	if kind != "executable" {
+		logical := filepath.Join(f.logicalGoGateway(), "bin", "claude-code-proxy")
+		reason := "not a regular file"
+		if kind == "group-writable" {
+			reason = "writable by group or others"
+			configLinkBytes(t, target, configLinkProxy, mode)
+		} else {
+			configLinkAbsent(t, target)
+		}
+		want := fmt.Sprintf("model-gateway: unsafe proxy binary %s: %s\n", logical, reason)
+		if code != 1 || started || stderr != want {
+			t.Errorf("%s proxy: exit=%d start=%t stderr=%q; want exit 1, no start, and %q", kind, code, started, stderr, want)
+		}
+		return
+	}
+	configLinkBytes(t, target, configLinkProxy, mode)
+	configLinkSuccess(t, code, out, stderr)
+	const prefix = "model-gateway: proxy is a symlink to "
+	want := prefix + fmt.Sprintf("%q; leaving it unchanged.", target)
+	var lines []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			lines = append(lines, line)
+		}
+	}
+	if diff := gocmp.Diff([]string{want}, lines); diff != "" {
+		t.Errorf("setup proxy preservation lines (-want +got):\n%s", diff)
+	}
+	if !started || !strings.Contains(out, "model-gateway: ChatGPT auth: valid\n") {
+		t.Errorf("setup did not reach start/status: start=%v stdout=%q", started, out)
+	}
+	configLinkCheckWiring(t, f.localSettings(), f.publicURL(), filepath.Join(f.logicalGoGateway(), "bin", "model-gateway"))
+	configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+}
+
+func TestConfigLinkLogin(t *testing.T) {
+	tests := map[string]struct {
+		args       []string
+		wantStdout string
+	}{
+		"success: linked configuration uses the linked proxy for device sign-in": {
+			args:       []string{"login", "--device"},
+			wantStdout: "codex\nauth\ndevice\n",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newConfigLinkHome(t, true)
+			target := filepath.Join(f.base, "manual-proxy")
+			configLinkWrite(t, target, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n", 0o700)
+			bin := filepath.Join(f.physicalGoGateway(), "bin")
+			configLinkMkdir(t, bin)
+			configLinkSymlink(t, target, filepath.Join(bin, "claude-code-proxy"))
+
+			code, out, stderr := f.run(t.Context(), tt.args...)
+			if code != 23 || stderr != "" {
+				t.Errorf("login exit=%d stdout=%q stderr=%q; want child status 23 and no stderr", code, out, stderr)
+			}
+			if diff := gocmp.Diff(tt.wantStdout, out); diff != "" {
+				t.Errorf("login sign-in arguments (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
@@ -1029,25 +1153,82 @@ func TestConfigLinkUnderWritableState(t *testing.T) {
 }
 
 func TestConfigLinkEnsureRepairsLauncher(t *testing.T) {
-	for name, topology := range configLinkTopologies(true, true) {
+	tests := map[string]struct {
+		linked    bool
+		proxyLink string
+	}{
+		"success: direct configuration":                                     {},
+		"success: linked configuration":                                     {linked: true},
+		"success: linked configuration probes and starts with linked proxy": {linked: true, proxyLink: "executable"},
+		"error: linked configuration refuses a group-writable proxy":        {linked: true, proxyLink: "group-writable"},
+		"error: linked configuration reports a dangling proxy as missing":   {linked: true, proxyLink: "dangling"},
+	}
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			f := newConfigLinkHome(t, topology.linked)
+			f := newConfigLinkHome(t, tt.linked)
 			configLinkWrite(t, f.localSettings(), f.wiredBody(), 0o600)
 			proxy := filepath.Join(f.physicalGoGateway(), "bin", "claude-code-proxy")
-			configLinkWrite(t, proxy, configLinkProxy, 0o700)
+			probe := filepath.Join(f.base, "version-probe")
+			if tt.proxyLink != "" {
+				target := filepath.Join(f.base, "manual-proxy")
+				switch tt.proxyLink {
+				case "executable":
+					configLinkWrite(t, target, configLinkProxy+"printf '%s\\n' \"$1\" > "+configLinkQuote(probe)+"\n", 0o700)
+				case "group-writable":
+					configLinkWrite(t, target, configLinkProxy, 0o720)
+				}
+				configLinkMkdir(t, filepath.Dir(proxy))
+				configLinkSymlink(t, target, proxy)
+			} else {
+				configLinkWrite(t, proxy, configLinkProxy, 0o700)
+			}
+			var wantStderr string
+			switch tt.proxyLink {
+			case "group-writable":
+				logical := filepath.Join(f.logicalGoGateway(), "bin", "claude-code-proxy")
+				wantStderr = fmt.Sprintf("model-gateway: unsafe proxy binary %s\n", logical)
+			case "dangling":
+				stable := filepath.Join(f.logicalGoGateway(), "bin", "model-gateway")
+				wantStderr = fmt.Sprintf("Codex dispatch refused: claude-code-proxy is missing. Run `\"%s\" setup`, then retry. No Anthropic fallback was used.\n", stable)
+			}
 			var out, stderr bytes.Buffer
 			var start, status bool
-			ctx := ensure.WithLifecycle(t.Context(), ensure.Lifecycle{
+			var probeCalls, startCalls int
+			lc := ensure.Lifecycle{
 				Start: func(_ context.Context, _ cmdctx.Call, req launch.StartRequest, _ func(string)) (launch.Outcome, error) {
+					startCalls++
 					start = req.Operation == "ensure" && !req.ResumeIntent
+					if tt.proxyLink == "executable" {
+						if got, err := os.ReadFile(probe); err != nil || string(got) != "--version\n" {
+							t.Errorf("version probe before start = (%q, %v); want --version", got, err)
+						}
+					}
 					return launch.Outcome{OK: true}, nil
 				},
 				ReadStatus: func(context.Context, cmdctx.Call) (statuscore.Snapshot, error) {
 					status = true
 					return statuscore.Snapshot{}, nil
 				},
-			})
-			code := ensure.Run(ctx, f.call(&out, &stderr), false)
+			}
+			if wantStderr != "" {
+				lc.ProbeVersion = func(context.Context, string, []string) (string, error) {
+					probeCalls++
+					return "1.2.3", nil
+				}
+			}
+			code := ensure.Run(ensure.WithLifecycle(t.Context(), lc), f.call(&out, &stderr), false)
+			if wantStderr != "" {
+				if diff := gocmp.Diff(1, code); diff != "" {
+					t.Errorf("ensure exit code (-want +got):\n%s; stdout=%q stderr=%q", diff, &out, &stderr)
+				}
+				if diff := gocmp.Diff(wantStderr, stderr.String()); diff != "" {
+					t.Errorf("ensure stderr (-want +got):\n%s", diff)
+				}
+				if probeCalls != 0 || startCalls != 0 {
+					t.Errorf("ensure called probe %d times and start %d times; want neither", probeCalls, startCalls)
+				}
+				return
+			}
 			configLinkSuccess(t, code, out.String(), stderr.String())
 			if !start || !status {
 				t.Errorf("ensure did not reach ready collaborators: start=%v status=%v stdout=%q", start, status, out.String())

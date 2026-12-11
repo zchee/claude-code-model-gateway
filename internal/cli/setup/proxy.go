@@ -35,6 +35,7 @@ import (
 
 	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
+	"github.com/zchee/claude-model-gateway/internal/proxyentry"
 	"github.com/zchee/claude-model-gateway/internal/release"
 	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
@@ -57,6 +58,7 @@ type proxySwapState struct {
 	servingMarker string
 	swapped       bool
 	needHandoff   bool
+	linked        bool
 	priorExisted  bool
 	backupPath    string
 	wroteMarker   bool
@@ -86,6 +88,10 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 	binDir := filepath.Join(stateDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return proxySwapState{}, err
+	}
+	proxyDest := proxyBinaryPath(stateDir)
+	if swap, err := preserveLinkedProxy(proxyDest, stateDir, nil, logOut); swap.linked || err != nil {
+		return swap, err
 	}
 	cleanStaleStages(binDir)
 
@@ -132,7 +138,6 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 		return proxySwapState{}, errors.New("could not parse staged proxy version")
 	}
 
-	proxyDest := proxyBinaryPath(stateDir)
 	markerPath := filepath.Join(stateDir, servingMarkerFile)
 	state := proxySwapState{
 		proxyPath:    proxyDest,
@@ -211,6 +216,22 @@ func stageAndInstallProxy(ctx context.Context, lc Lifecycle, stateDir string, en
 	state.swapped = true
 	state.needHandoff = true
 	return state, nil
+}
+
+func preserveLinkedProxy(path, stateDir string, bin *os.File, logOut io.Writer) (proxySwapState, error) {
+	entry, err := proxyentry.Inspect(path, stateDir, bin)
+	switch entry.Kind {
+	case proxyentry.Accepted:
+		_, _ = fmt.Fprintf(logOut, "model-gateway: proxy is a symlink to %q; leaving it unchanged.\n", entry.Target)
+		return proxySwapState{linked: true}, nil
+	case proxyentry.Dangling:
+		return proxySwapState{}, fmt.Errorf("unsafe proxy binary %s: not a regular file", path)
+	case proxyentry.Refused:
+		return proxySwapState{}, fmt.Errorf("unsafe proxy binary %s: %w", path, err)
+	default:
+		// Leave ordinary entry errors to the existing install path.
+		return proxySwapState{}, nil
+	}
 }
 
 func validateExecutableFile(path string, info fs.FileInfo) error {

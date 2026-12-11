@@ -21,9 +21,11 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,6 +36,7 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/cli/argscan"
 	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/cli/ensure"
+	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-model-gateway/internal/launch"
 	"github.com/zchee/claude-model-gateway/internal/lifecycle"
 	"github.com/zchee/claude-model-gateway/internal/paths"
@@ -233,6 +236,7 @@ func TestEnsureQuietOutcomes(t *testing.T) {
 		jsonMode    bool
 		wired       bool
 		missingBin  bool
+		linkedProxy string
 		proxyVer    string
 		startOut    launch.Outcome
 		startErr    error
@@ -242,6 +246,19 @@ func TestEnsureQuietOutcomes(t *testing.T) {
 		wantFlush   bool
 		wantNoRawNL bool
 	}{
+		"success: linked proxy is probed before ensure starts": {
+			wired: true, linkedProxy: "executable", proxyVer: "0.2.0",
+			startOut: launch.Outcome{OK: true},
+		},
+		"error: dangling proxy link uses the missing diagnostic": {
+			wired: true, linkedProxy: "dangling", wantCode: 1,
+		},
+		"success: dangling proxy link emits the missing notice in quiet mode": {
+			wired: true, linkedProxy: "dangling", quiet: true, wantNoRawNL: true,
+		},
+		"error: group-writable proxy link target aborts before probe and start": {
+			wired: true, linkedProxy: "group-writable", wantCode: 1,
+		},
 		"success: unwired completion skips picker guard and leaves picker-guard.json untouched": {
 			quiet:      true,
 			missingBin: false,
@@ -297,20 +314,69 @@ func TestEnsureQuietOutcomes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := setupCliTNewEnsureFixture(t)
 			f.jsonMode = tt.jsonMode
-			if tt.wired {
-				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18764"}}`+"\n", 0o600)
+			public := "18764"
+			if tt.linkedProxy != "" {
+				root := os.TempDir()
+				public = strconv.Itoa(gatewaytest.ReservePort(t, root))
+				f.env["CODEX_GATEWAY_PORT"] = public
+				f.env["CODEX_GATEWAY_PROXY_PORT"] = strconv.Itoa(gatewaytest.ReservePort(t, root))
+				f.env["CODEX_GATEWAY_WORKER_PORT"] = strconv.Itoa(gatewaytest.ReservePort(t, root))
 			}
-			if !tt.missingBin {
-				setupCliTWriteFile(t, f.proxyBin, "#!/bin/sh\necho "+tt.proxyVer+"\n", 0o700)
+			if tt.wired {
+				setupCliTWriteFile(t, f.localSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:`+public+`"}}`+"\n", 0o600)
+			}
+			if tt.linkedProxy == "dangling" && tt.quiet {
+				// Pre-register the project so the missing proxy is the only notice.
+				registry, err := json.Marshal(struct {
+					Projects []string `json:"projects"`
+				}{Projects: []string{f.project}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				setupCliTWriteFile(t, filepath.Join(f.stateDir, "wired-projects.json"), string(registry)+"\n", 0o600)
+			}
+			const proxyStub = "#!/bin/sh\necho "
+			if tt.linkedProxy != "" {
+				target := filepath.Join(f.root, "manual-proxy")
+				if tt.linkedProxy != "dangling" {
+					setupCliTWriteFile(t, target, proxyStub+tt.proxyVer+"\n", 0o700)
+					if tt.linkedProxy == "group-writable" {
+						if err := os.Chmod(target, 0o720); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := os.MkdirAll(filepath.Dir(f.proxyBin), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, f.proxyBin); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tt.missingBin {
+				setupCliTWriteFile(t, f.proxyBin, proxyStub+tt.proxyVer+"\n", 0o700)
 			}
 			var pickerCalls atomic.Int32
+			var events []string
 			lc := setupCliTBaseLifecycle()
-			lc.ProbeVersion = func(context.Context, string, []string) (string, error) { return tt.proxyVer, nil }
+			lc.ProbeVersion = func(_ context.Context, path string, _ []string) (string, error) {
+				events = append(events, "probe")
+				if tt.linkedProxy == "executable" {
+					got, err := os.ReadFile(path)
+					if err != nil || string(got) != proxyStub+tt.proxyVer+"\n" {
+						t.Errorf("probe path %q does not read the linked proxy stub: %q, %v", path, got, err)
+					}
+				}
+				return tt.proxyVer, nil
+			}
 			lc.RunPickerGuard = func(context.Context, cmdctx.Call) error {
 				pickerCalls.Add(1)
 				return nil
 			}
-			lc.Start = func(_ context.Context, _ cmdctx.Call, _ launch.StartRequest, _ func(string)) (launch.Outcome, error) {
+			lc.Start = func(_ context.Context, _ cmdctx.Call, req launch.StartRequest, _ func(string)) (launch.Outcome, error) {
+				events = append(events, "start")
+				if tt.linkedProxy != "" && (req.Operation != "ensure" || req.ResumeIntent || req.PreserveRunning || req.ForceRestart) {
+					t.Errorf("unexpected ensure start request: %+v", req)
+				}
 				return tt.startOut, tt.startErr
 			}
 
@@ -320,6 +386,40 @@ func TestEnsureQuietOutcomes(t *testing.T) {
 			}
 			if diff := gocmp.Diff(tt.wantCode, code); diff != "" {
 				t.Errorf("exit code (-want +got):\n%s; stdout=%q stderr=%q", diff, f.stdout.String(), f.stderr.String())
+			}
+			if tt.linkedProxy != "" {
+				var wantEvents []string
+				wantStderr := ""
+				switch tt.linkedProxy {
+				case "executable":
+					wantEvents = []string{"probe", "start"}
+				case "group-writable":
+					wantStderr = fmt.Sprintf("model-gateway: unsafe proxy binary %s\n", f.proxyBin)
+				case "dangling":
+					stable := filepath.Join(f.gatewayHome, "bin", "model-gateway")
+					missing := fmt.Sprintf("Codex dispatch refused: claude-code-proxy is missing. Run `\"%s\" setup`, then retry. No Anthropic fallback was used.", stable)
+					if tt.quiet {
+						var notice struct {
+							HookSpecificOutput struct {
+								HookEventName     string `json:"hookEventName"`
+								AdditionalContext string `json:"additionalContext"`
+							} `json:"hookSpecificOutput"`
+							SystemMessage string `json:"systemMessage"`
+						}
+						if err := json.Unmarshal(f.stdout.Bytes(), &notice); err != nil || notice.SystemMessage != missing ||
+							notice.HookSpecificOutput.HookEventName != "SessionStart" || !strings.Contains(notice.HookSpecificOutput.AdditionalContext, missing) {
+							t.Errorf("quiet missing-proxy notice = %q (%v); want SessionStart notice %q", f.stdout.String(), err, missing)
+						}
+					} else {
+						wantStderr = missing + "\n"
+					}
+				}
+				if diff := gocmp.Diff(wantEvents, events); diff != "" {
+					t.Errorf("ensure calls (-want +got):\n%s", diff)
+				}
+				if diff := gocmp.Diff(wantStderr, f.stderr.String()); diff != "" {
+					t.Errorf("ensure stderr (-want +got):\n%s", diff)
+				}
 			}
 			if !tt.wired {
 				if pickerCalls.Load() != 0 {

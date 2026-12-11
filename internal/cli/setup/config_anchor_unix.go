@@ -90,7 +90,7 @@ func namedProxyEntry(parent *os.File, name string, held *os.File, flags int) err
 }
 
 func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *configanchor.Anchor, environ []string, stopped bool, logOut io.Writer) (swap proxySwapState, err error) {
-	p, err := openProxyStage(anchor)
+	p, err := openProxyBin(anchor)
 	if err != nil {
 		return proxySwapState{}, err
 	}
@@ -103,6 +103,13 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 			p.close()
 		}
 	}()
+	stateDir := anchor.GoGatewayPath()
+	if linked, err := preserveLinkedProxy(proxyBinaryPath(stateDir), stateDir, p.bin, logOut); linked.linked || err != nil {
+		return linked, err
+	}
+	if err := p.createStage(); err != nil {
+		return proxySwapState{}, err
+	}
 	p.admit = func() error {
 		err := selfinstall.CheckAdmittedEvidence(ctx)
 		p.refused = p.refused || err != nil
@@ -125,7 +132,6 @@ func stageAndInstallProxyAnchored(ctx context.Context, lc Lifecycle, anchor *con
 	if triple == "" {
 		return proxySwapState{}, errors.New("could not parse staged proxy version")
 	}
-	stateDir := anchor.GoGatewayPath()
 	state := proxySwapState{proxyPath: proxyBinaryPath(stateDir), markerPath: filepath.Join(stateDir, servingMarkerFile), stagedRaw: raw, stagedTriple: triple}
 	prior, err := openProxyAt(p.bin, proxyFileName(), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 	switch {
@@ -227,7 +233,7 @@ func (p *proxyStage) check() error {
 	return nil
 }
 
-func openProxyStage(anchor *configanchor.Anchor) (result *proxyStage, err error) {
+func openProxyBin(anchor *configanchor.Anchor) (*proxyStage, error) {
 	if err := anchor.Check(); err != nil {
 		return nil, err
 	}
@@ -253,39 +259,37 @@ func openProxyStage(anchor *configanchor.Anchor) (result *proxyStage, err error)
 		return nil, err
 	}
 	p := &proxyStage{anchor: anchor, bin: bin}
-	defer func() {
-		if result == nil {
-			p.close()
-		}
-	}()
 	if err := p.check(); err != nil {
-		return nil, err
-	}
-	if err := p.cleanStages(); err != nil {
-		return nil, err
-	}
-	name := "stage-" + rand.Text()
-	if err := retryProxyOp(func() error { return unix.Mkdirat(int(bin.Fd()), name, 0o700) }); err != nil {
-		return nil, err
-	}
-	p.stage, err = openProxyAt(bin, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.check(); err != nil {
-		return nil, err
-	}
-	st, err := p.stage.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !ownedByCaller(st) {
-		return nil, fs.ErrPermission
-	}
-	if err := p.stage.Chmod(0o700); err != nil {
+		p.close()
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *proxyStage) createStage() error {
+	if err := p.cleanStages(); err != nil {
+		return err
+	}
+	name := "stage-" + rand.Text()
+	if err := retryProxyOp(func() error { return unix.Mkdirat(int(p.bin.Fd()), name, 0o700) }); err != nil {
+		return err
+	}
+	stage, err := openProxyAt(p.bin, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
+	if err != nil {
+		return err
+	}
+	p.stage = stage
+	if err := p.check(); err != nil {
+		return err
+	}
+	st, err := p.stage.Stat()
+	if err != nil {
+		return err
+	}
+	if !ownedByCaller(st) {
+		return fs.ErrPermission
+	}
+	return p.stage.Chmod(0o700)
 }
 
 func (p *proxyStage) closeStaged() {
