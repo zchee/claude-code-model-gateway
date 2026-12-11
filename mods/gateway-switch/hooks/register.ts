@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
 
 const DEFAULT_GATEWAY = 'http://127.0.0.1:18764'
 
@@ -137,9 +137,20 @@ function serially<T>(change: () => Promise<T>): Promise<T> {
   return run
 }
 
+class GatewayRunError extends Error {}
 
-async function cliOf($: EngineInterface): Promise<string> {
-  return `${await $.env.get('HOME')}/.claude/model-gateway/model-gateway.js`
+/** Distinguishes a rejected process call from a command that ran and exited non-zero. */
+async function runGateway($: EngineInterface, args: string[], timeoutMs: number): Promise<ProcessRunResult> {
+  const binary = `${await $.env.get('HOME')}/.claude/claude-model-gateway/bin/model-gateway`
+  return $.process.run([binary, ...args], { timeoutMs }).catch((error: unknown) => {
+    throw new GatewayRunError(`${binary} ${args.join(' ')} could not be run; requests stay on api.anthropic.com`, { cause: error })
+  })
+}
+
+/** Explains a subprocess rejection without treating unrelated errors as launch failures. */
+function gatewayRunFailure(error: unknown): string {
+  if (!(error instanceof GatewayRunError)) throw error
+  return error.message
 }
 
 async function configDirOf($: EngineInterface): Promise<string> {
@@ -247,7 +258,7 @@ async function publishOrLog($: EngineInterface): Promise<void> {
 }
 
 /**
- * Reads the env block from `model-gateway.js env`, which prints it as the
+ * Reads the env block from `model-gateway env`, which prints it as the
  * one JSON object whose braces start a line, among lines of advice.
  */
 function envBlockOf(stdout: string): Partial<GatewayEnv> | undefined {
@@ -271,9 +282,9 @@ function stringsOf(env: unknown): Partial<GatewayEnv> {
 }
 
 async function gatewayEnvOf($: EngineInterface): Promise<GatewayEnv> {
-  const run = await $.process.run(['node', await cliOf($), 'env'], { timeoutMs: 30_000 })
+  const run = await runGateway($, ['env'], 30_000)
   const block = run.exitCode === 0 ? envBlockOf(run.stdout) : undefined
-  if (block === undefined) $.ui.log('gateway: `model-gateway.js env` printed no env block; using the fixed values without pins', { to: 'debug' })
+  if (block === undefined) $.ui.log('gateway: `model-gateway env` printed no env block; using the fixed values without pins', { to: 'debug' })
   return {
     ...STATIC_ENV,
     ...block,
@@ -310,9 +321,9 @@ async function probe($: EngineInterface, gateway: string): Promise<{ reachable: 
   }
 }
 
-async function ensureGateway($: EngineInterface): Promise<void> {
+async function ensureGateway($: EngineInterface): Promise<ProcessRunResult> {
   state.lastEnsureMs = await $.clock.now()
-  await $.process.run(['node', await cliOf($), 'ensure', '--quiet'], { timeoutMs: 60_000 })
+  return runGateway($, ['ensure', '--quiet'], 60_000)
 }
 
 async function snapshotOf($: EngineInterface): Promise<Snapshot> {
@@ -363,11 +374,16 @@ async function applyEnv($: EngineInterface, env: GatewayEnv | Snapshot): Promise
  */
 async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
   if (state.wired) return `requests already go through ${state.gateway}`
-  if (given === undefined) await ensureGateway($)
+  const ensured = given === undefined ? await ensureGateway($) : undefined
   const env = given ?? (await gatewayEnvOf($))
   const health = await probe($, env.ANTHROPIC_BASE_URL)
   state.gateway = env.ANTHROPIC_BASE_URL
-  if (!health.reachable) return `the gateway at ${env.ANTHROPIC_BASE_URL} is not answering; requests stay on api.anthropic.com`
+  if (!health.reachable) {
+    const detail = ensured !== undefined && ensured.exitCode !== 0
+      ? ensured.stderr.split(/\r\n?|\n/).map((line) => line.trim()).filter(Boolean).slice(-2).join('; ')
+      : ''
+    return `the gateway at ${env.ANTHROPIC_BASE_URL} is not answering; requests stay on api.anthropic.com${detail === '' ? '' : `; ${detail}`}`
+  }
   state.saved ??= await snapshotOf($)
   const held = await applyEnv($, env)
   if (held !== undefined) {
@@ -530,7 +546,10 @@ async function remoteControlThroughFirstParty($: EngineInterface): Promise<void>
   } finally {
     await serially(async () => {
       state.rcHold = false
-      if (wasWired && state.mode === 'on') $.ui.toast(`gateway: ${await wire($, state.leader === undefined ? undefined : state.leadEnv)}`)
+      if (wasWired && state.mode === 'on') {
+        const text = await wire($, state.leader === undefined ? undefined : state.leadEnv).catch(gatewayRunFailure)
+        $.ui.toast(`gateway: ${text}`)
+      }
     })
   }
 }
@@ -553,7 +572,11 @@ async function switchOnAtStart($: EngineInterface): Promise<void> {
   await serially(async () => {
     if (state.leader !== undefined || state.mode !== 'waiting') return
     state.mode = 'on'
-    $.ui.toast(`gateway: on from session start; ${await wire($)}`)
+    const text = await wire($).then(
+      (result) => `on from session start; ${result}`,
+      (error: unknown) => `could not turn on at session start: ${gatewayRunFailure(error)}`,
+    )
+    $.ui.toast(`gateway: ${text}`)
     await publishOrLog($)
   }).catch((error: unknown) => $.ui.toast(`gateway: could not turn on at session start: ${String(error)}`))
 }
@@ -683,7 +706,9 @@ async function setUp($: EngineInterface): Promise<void> {
   }
   const leader = state.leader
   if (leader !== undefined) {
-    await serially(() => follow($, leader))
+    await serially(() => follow($, leader)).catch((error: unknown) => {
+      $.ui.toast(`gateway: ${gatewayRunFailure(error)}`)
+    })
   } else {
     state.projectDir = await projectDirOf($)
     await publishOrLog($)
@@ -693,7 +718,9 @@ async function setUp($: EngineInterface): Promise<void> {
     if (state.isBusy) return
     state.isBusy = true
     serially(async () => {
-      await tick($)
+      await tick($).catch((error: unknown) => {
+        $.ui.log(`gateway: ${gatewayRunFailure(error)}`, { to: 'debug' })
+      })
       await publishOrLog($)
     })
       .catch((error: unknown) => $.ui.log(`gateway: check failed: ${String(error)}`, { to: 'debug' }))
@@ -735,7 +762,7 @@ export const register: Register = (on) => {
       state.leader = undefined
       const text = await serially(async () => {
         state.mode = arg
-        const text = arg === 'off' ? await unwire($) : await wire($)
+        const text = arg === 'off' ? await unwire($) : await wire($).catch(gatewayRunFailure)
         await publishOrLog($)
         return text
       })

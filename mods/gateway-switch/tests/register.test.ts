@@ -3,6 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 const GATEWAY = 'http://127.0.0.1:18764'
+const GATEWAY_BIN = '/home/me/.claude/claude-model-gateway/bin/model-gateway'
 const SESSION = 'session-1'
 const PID = 4242
 const PROJECT = '/home/me/.claude/projects/-work-repo'
@@ -12,10 +13,7 @@ const LEADS = '/home/me/.claude/gateway-switch/leads'
 /** `ps -o command=` of a tmux teammate as Claude Code 2.1.303 starts it. */
 const TEAMMATE_COMMAND = `/Users/me/.local/bin/claude --agent-id envprobe@session-lead --agent-name envprobe --team-name session-lead --agent-color blue --parent-session-id ${LEAD} --dangerously-skip-permissions --model claude-gpt-6.1-sol-fast[1m]\n`
 
-/**
- * What `model-gateway.js env` printed on 2026-10-07: advice around one JSON
- * object whose braces start a line.
- */
+/** What `model-gateway env` prints in Go gateway v0.57.0. */
 const ENV_STDOUT = `add this to the "env" block of this project's .claude/settings.local.json:
 {
   "env": {
@@ -26,12 +24,21 @@ const ENV_STDOUT = `add this to the "env" block of this project's .claude/settin
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1[1m]"
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-2[1m]",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-fable-5-2[1m]",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME": "Fable",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION": "Fable 5.2 · current Fable, through the gateway"
   }
 }
 
 or use /model-gateway:model-gateway to run its env --write-project command
+
+Project wiring is the default: this local block keeps this project and its executor worktrees routed after restart.
+Use env --write-user only when you deliberately want the same fallback URL in every project.
 `
+
+const ENSURE_STDERR = 'earlier detail\r\n\r\n  legacy installation found  \r\n\t\r\n\tremove the old plugin first \r\n\r\n'
+const ENSURE_REFUSAL = /legacy installation found; remove the old plugin first$/
 
 /**
  * The machine beneath the plugin: its environment, the gateway's health,
@@ -43,7 +50,9 @@ type World = {
   isOk: boolean
   pointerPid: number | undefined
   runs: string[][]
+  timeouts: (number | undefined)[]
   toasts: string[]
+  logs: string[]
   isRcListed: boolean
   commands: { command: string; baseUrl: string | undefined }[]
   duringRc: (() => Promise<void>) | undefined
@@ -56,6 +65,9 @@ type World = {
   psStdout: string
   files: Map<string, string>
   ensureGate: Promise<void> | undefined
+  ensureExitCode: number
+  ensureStderr: string
+  unstartable: 'ensure' | 'env' | undefined
   leadReadGate: Promise<void> | undefined
   leadReads: number
   /** Called as a read of a lead file begins. */
@@ -76,7 +88,9 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     isOk: true,
     pointerPid: undefined,
     runs: [],
+    timeouts: [],
     toasts: [],
+    logs: [],
     isRcListed: true,
     commands: [],
     duringRc: undefined,
@@ -89,6 +103,9 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     psStdout: '/Users/me/.local/bin/claude --model claude-opus-5-5\n',
     files: new Map(),
     ensureGate: undefined,
+    ensureExitCode: 0,
+    ensureStderr: '',
+    unstartable: undefined,
     leadReadGate: undefined,
     leadReads: 0,
     onLeadRead: undefined,
@@ -106,13 +123,16 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
   })
   on('process.run', async ($, e) => {
     world.runs.push([...e.argv])
+    world.timeouts.push(e.init?.timeoutMs)
     if (e.argv[0] === 'ps') {
       const isOwn = e.argv.at(-1) === String(PID)
       return { value: { exitCode: isOwn ? 0 : 1, stdout: isOwn ? world.psStdout : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    if (e.argv.includes('ensure')) await world.ensureGate
+    if (world.unstartable !== undefined && e.argv.includes(world.unstartable)) return { deny: 'ENOENT: executable not found' }
+    const isEnsure = e.argv.includes('ensure')
+    if (isEnsure) await world.ensureGate
     const isEnv = e.argv.includes('env')
-    return { value: { exitCode: isEnv ? world.envExitCode : 0, stdout: isEnv ? world.envStdout : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { exitCode: isEnv ? world.envExitCode : isEnsure ? world.ensureExitCode : 0, stdout: isEnv ? world.envStdout : '', stderr: isEnsure ? world.ensureStderr : '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('fs.write', async ($, e) => {
     if (world.deniedWrites.has(e.path)) return { deny: `EACCES: permission denied, open '${e.path}'` }
@@ -161,7 +181,10 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     if (e.command === 'remote-control') await world.duringRc?.()
     return { text: e.command === 'remote-control' ? 'Remote Control disconnected.' : 'Reloaded' }
   })
-  on('ui.log', async () => ({ value: undefined }))
+  on('ui.log', async ($, e) => {
+    world.logs.push(e.text)
+    return { value: undefined }
+  })
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
   return world
 }
@@ -186,7 +209,7 @@ const WIRED = {
   CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000',
   ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5[1m]',
   ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5[1m]',
-  ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-1[1m]',
+  ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-2[1m]',
 }
 
 describe('Remote Control detection', () => {
@@ -201,7 +224,7 @@ describe('Remote Control detection', () => {
     world.pointerPid = PID
     await clock.advance(2000)
     expect(wiredEnvOf(world)).toEqual(WIRED)
-    expect(world.runs).toContainEqual(['node', '/home/me/.claude/model-gateway/model-gateway.js', 'ensure', '--quiet'])
+    expect(world.runs.filter(([exe]) => exe !== 'ps')).toEqual([[GATEWAY_BIN, 'ensure', '--quiet'], [GATEWAY_BIN, 'env']])
     expect(world.toasts.at(-1)).toMatch(/Remote Control registered; requests now go through/)
   })
 
@@ -239,6 +262,8 @@ describe('Remote Control detection', () => {
     expect(await gateway($, 'off')).toBe('requests now go to api.anthropic.com')
     expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
     expect(world.env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'), 'no snapshot to restore: the rest is left as it was').toBe('64000')
+    expect(world.runs.filter(([exe]) => exe !== 'ps')).toEqual([[GATEWAY_BIN, 'env']])
+    expect(world.timeouts.at(-1)).toBe(30_000)
   })
 })
 
@@ -302,6 +327,30 @@ describe('health watchdog', () => {
 
     await clock.advance(12_000)
     expect(ensures()).toBe(afterUnwire + 1)
+    expect(world.runs.at(-1)).toEqual([GATEWAY_BIN, 'ensure', '--quiet'])
+    expect(world.timeouts.at(-1)).toBe(60_000)
+  })
+
+  test('handles a rejected watchdog ensure without a check failure and wires after the binary returns', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    world.isReachable = false
+    await startSession($)
+    await gateway($, 'on')
+    world.unstartable = 'ensure'
+    const ensures = () => world.runs.filter((argv) => argv.includes('ensure')).length
+    const before = ensures()
+
+    await clock.advance(30_000)
+    expect(ensures()).toBe(before + 1)
+    expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+    expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    expect(world.logs.filter((text) => text.startsWith('gateway: check failed:'))).toEqual([])
+
+    world.unstartable = undefined
+    world.isReachable = true
+    await clock.advance(4000)
+    expect(wiredEnvOf(world)).toEqual(WIRED)
   })
 
   test('counts a check that gets no answer within three seconds as unreachable', async ($, on) => {
@@ -343,6 +392,45 @@ describe('/gateway', () => {
     await startSession($)
 
     expect(await gateway($, 'on')).toMatch(/is not answering; requests stay on api\.anthropic\.com/)
+    expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+  })
+
+  for (const subcommand of ['ensure', 'env'] as const) {
+    test(`on leaves the session unwired and names the executable when \`${subcommand}\` cannot start`, async ($, on) => {
+      mock.clock(on)
+      const world = worldOf(on)
+      world.unstartable = subcommand
+      await startSession($)
+
+      const text = await gateway($, 'on').catch(() => undefined)
+      expect(text).toContain('could not be run')
+      expect(text).toContain(GATEWAY_BIN)
+      expect(text).toContain('requests stay on api.anthropic.com')
+      expect(world.sets).toEqual([])
+      expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    })
+  }
+
+  test('on only appends the last two non-empty stderr lines of a failed ensure when the gateway does not answer', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on)
+    await startSession($)
+    world.ensureExitCode = 1
+    world.ensureStderr = ENSURE_STDERR
+    const wired = await gateway($, 'on')
+    expect(wired).toMatch(/^requests now go through .*claude-fable-5-2\[1m\]$/)
+    expect(wiredEnvOf(world)).toEqual(WIRED)
+    await gateway($, 'off')
+
+    world.isReachable = false
+    world.ensureStderr = ''
+    expect(await gateway($, 'on')).toBe(`the gateway at ${GATEWAY} is not answering; requests stay on api.anthropic.com`)
+
+    world.ensureStderr = ENSURE_STDERR
+    const text = await gateway($, 'on')
+    expect(text).toMatch(/^the gateway at .* is not answering; requests stay on api\.anthropic\.com/)
+    expect(text).not.toContain('earlier detail')
+    expect(text).toMatch(ENSURE_REFUSAL)
     expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
   })
 
@@ -724,13 +812,43 @@ describe('teammate first request', () => {
     expect(world.runs.filter((argv) => argv[0] === 'node'), 'the lead already ran ensure and env').toEqual([])
   })
 
+  test('a teammate only uses its own Go binary when it takes over routing from its lead', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on, { HOME: '/other home', CLAUDE_CONFIG_DIR: '/home/me/.claude' })
+    world.psStdout = TEAMMATE_COMMAND
+    world.files.set(`${LEADS}/${LEAD}.json`, JSON.stringify({ mode: 'on', gateway: GATEWAY, env: WIRED }))
+    await startSession($)
+    expect(world.runs.filter(([exe]) => exe !== 'ps'), 'the lead already ran ensure and env').toEqual([])
+
+    await gateway($, 'off')
+    await gateway($, 'on')
+    const binary = '/other home/.claude/claude-model-gateway/bin/model-gateway'
+    expect(world.runs.filter(([exe]) => exe !== 'ps')).toEqual([[binary, 'ensure', '--quiet'], [binary, 'env']])
+    expect(world.timeouts.slice(-2)).toEqual([60_000, 30_000])
+    expect(wiredEnvOf(world)).toEqual(WIRED)
+  })
+
   test('a lead writes the env block it wired into its file', async ($, on) => {
     mock.clock(on)
-    const world = worldOf(on)
+    const world = worldOf(on, { ANTHROPIC_CUSTOM_MODEL_OPTION: 'a pre-existing custom model' })
     await startSession($)
     await gateway($, 'on')
 
-    expect(JSON.parse(world.files.get(`${LEADS}/${SESSION}.json`) ?? '{}')).toEqual({ mode: 'on', gateway: GATEWAY, env: WIRED, pid: PID })
+    expect(JSON.parse(world.files.get(`${LEADS}/${SESSION}.json`) ?? '{}')).toEqual({
+      mode: 'on',
+      gateway: GATEWAY,
+      env: {
+        ...WIRED,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: 'claude-fable-5-2[1m]',
+        ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: 'Fable',
+        ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: 'Fable 5.2 · current Fable, through the gateway',
+      },
+      pid: PID,
+    })
+    expect(world.env.get('ANTHROPIC_CUSTOM_MODEL_OPTION')).toBe('a pre-existing custom model')
+    expect(world.env.get('ANTHROPIC_CUSTOM_MODEL_OPTION_NAME')).toBeUndefined()
+    expect(world.env.get('ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION')).toBeUndefined()
+    expect(world.runs.filter(([exe]) => exe !== 'ps')).toEqual([[GATEWAY_BIN, 'ensure', '--quiet'], [GATEWAY_BIN, 'env']])
   })
 })
 
@@ -1008,6 +1126,47 @@ describe('on at session start', () => {
     world.ensureGate = undefined
     await clock.advance(4000)
     expect(wiredEnvOf(world), 'the mode stayed on, so the watchdog wires once the gateway answers').toEqual(WIRED)
+  })
+
+  test('names the executable in the startup toast when it cannot start and remains able to wire', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    projectStarts(world, AUTO_ON_GROUP)
+    const requests = requestsOf(on, world)
+    world.unstartable = 'ensure'
+    await startSession($)
+    await firstRequest($)
+
+    const toast = world.toasts.at(-1)
+    expect(toast).toContain('could not be run')
+    expect(toast).toContain(GATEWAY_BIN)
+    expect(toast).toContain('requests stay on api.anthropic.com')
+    expect(requests).toEqual([undefined])
+    expect(world.sets).toEqual([])
+    expect(await gateway($, 'status')).toMatch(/^suspended:/)
+
+    world.unstartable = undefined
+    await clock.advance(4000)
+    expect(wiredEnvOf(world)).toEqual(WIRED)
+  })
+
+  test('ends the startup toast with the refusal from ensure when the gateway does not answer', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on)
+    projectStarts(world, AUTO_ON_GROUP)
+    const requests = requestsOf(on, world)
+    world.isReachable = false
+    world.ensureExitCode = 1
+    world.ensureStderr = ENSURE_STDERR
+    await startSession($)
+    await firstRequest($)
+
+    const toast = world.toasts.at(-1)
+    expect(toast).toMatch(/is not answering; requests stay on api\.anthropic\.com/)
+    expect(toast).not.toContain('earlier detail')
+    expect(toast).toMatch(ENSURE_REFUSAL)
+    expect(requests).toEqual([undefined])
+    expect(world.sets).toEqual([])
   })
 
   test('a /gateway off given before the switch at start runs stands', async ($, on) => {

@@ -1,8 +1,7 @@
 # gateway-switch
 
-A Claude Code mod that switches a running session between
-`api.anthropic.com` and a local
-[Model Gateway](https://github.com/Eigenwise/eigenwise-toolshed/tree/main/plugins/model-gateway):
+A Claude Code mod in `mods/gateway-switch` that switches a running session
+between `api.anthropic.com` and the local [Model Gateway](../../README.md):
 onto the gateway once Remote Control has registered, on `/gateway on`, or
 as the session starts after `/gateway setup`, and back to
 `api.anthropic.com` while the gateway does not answer.
@@ -12,23 +11,26 @@ points anywhere but `api.anthropic.com`, and Model Gateway works by setting
 that variable in the project's settings. This mod sets it on the running
 process instead, after Remote Control is up, so one session can have both.
 
-It does not replace Model Gateway. The gateway itself (the proxy and shim
-that route ChatGPT/Codex, Grok, Kimi, Cursor and OpenCode Go models), its
-supervisor, its CLI and its skill all stay with the model-gateway plugin,
-which must be installed. This mod only decides when the session uses it.
+It does not replace Model Gateway. It runs the Go binary at
+`~/.claude/claude-model-gateway/bin/model-gateway`, built and installed from
+this repository. The mod only decides when the session uses the gateway.
 
 ## Setup
 
-1. Install and set up the model-gateway plugin as its README says.
-2. Leave `ANTHROPIC_BASE_URL` out of every settings file the project
-   reads. The mod sets the whole env block itself, so the project's
-   `.claude/settings.local.json` can be empty. Run model-gateway's setup as
-   `setup --preserve-wiring`: plain `setup` writes the project's wiring,
-   and a session that starts wired cannot start Remote Control. A wiring it
-   wrote by mistake is undone by removing `ANTHROPIC_BASE_URL` from the
-   file. model-gateway's SessionStart line saying the project is not wired
-   is expected.
-3. Load this mod, for example `claude --plugin-dir mods/gateway-switch`.
+1. Build and install Model Gateway using the repository's
+   [Installation and Quick Start](../../README.md#installation-and-quick-start).
+   Use `setup --preserve-wiring` in place of `setup` if the mod should
+   manage wiring: plain `setup` writes the project's wiring, and a session
+   that starts wired cannot start Remote Control.
+2. Leave `ANTHROPIC_BASE_URL` out of the settings files the project reads.
+   The mod sets it on the running session. The gateway plugin's SessionStart
+   notice that the project is not wired is expected.
+3. In Claude Code, with this repository's marketplace added, install the mod:
+
+   ```text
+   /plugin install gateway-switch@claude-model-gateway
+   ```
+
 4. Optionally, run `/gateway setup` once in the project so that every
    session started there turns the gateway on at once (see
    [On at every start](#on-at-every-start)).
@@ -46,12 +48,17 @@ left alone; one already pointed at the gateway counts as wired.
   also listens on a messaging socket named after its own pid
   (`CLAUDE_CODE_MESSAGING_SOCKET`, `.../cc-socks/<pid>.sock`). When the
   pointer names this process, the mod wires the gateway.
-- **Wiring.** It runs `model-gateway.js ensure --quiet`, reads the env block
-  `model-gateway.js env` prints (the base URL, the fixed switches and the
+- **Wiring.** It runs `model-gateway ensure --quiet`, reads the env block
+  `model-gateway env` prints (the base URL, the fixed switches and the
   Claude alias pins), checks `/healthz`, remembers the values the session
   had, and sets the block on the process with `ANTHROPIC_BASE_URL` last.
   Claude Code builds its API client for every request and reads the
   variable each time, so the next request goes to the gateway.
+  If either command cannot run, `/gateway on` and the switch at session
+  start name the executable, leave requests on `api.anthropic.com`, and
+  let the watchdog retry. If `ensure --quiet` exits non-zero and the
+  gateway does not answer, the message ends with up to two of the last
+  non-empty stderr lines, trimmed and joined with `; `.
 - **Teammates.** Since 2.1.301 Claude Code starts a tmux teammate with every
   variable a person's plugin wrote set back to the value it had before the
   write, so `/gateway on` in a lead never reaches the teammates it spawns:
@@ -184,8 +191,8 @@ says so.
 - A request already retrying when the gateway goes down may keep retrying
   against it; requests that start after the switch go to
   `api.anthropic.com`.
-- `claude -p` and the Agent SDK never register Remote Control, so they are
-  wired only by `/gateway on`.
+- `claude -p` and the Agent SDK never register Remote Control. Use
+  `/gateway setup` in the project to wire those sessions at startup.
 - Only tmux teammates follow their lead. An in-process teammate or a
   subagent runs in the lead's own process and is wired with it.
 - The plugin API has no way to delete a file, so each lead's file stays in
@@ -208,6 +215,7 @@ says so.
 
 ## Tests
 
-`claude plugin test mods/gateway-switch` runs the tests in `tests/`
-without a session or network access: the environment, the gateway CLI, the
-health endpoint, the file system and the clock are answered from memory.
+From the repository root, prepare the mod's tools with `make mod-tools`,
+then run `make mod-check` to type-check, validate and test the mod. The tests
+in `tests/` need no live session or network access: the environment, the
+Go CLI, the health endpoint, the file system and the clock are mocked.
