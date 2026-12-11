@@ -191,7 +191,7 @@ func TestVersionVerificationRetainsHomeLock(t *testing.T) {
 			checkAbsent()
 			before := snapshot()
 			busyErr := WithEligibleHome(guard, opts.Paths, func(lockCtx context.Context) error {
-				return PublishCommand(lockCtx, opts.Paths, Publication{Home: f.home, Version: "2.0.0"})
+				return cpeTInitializeGoState(lockCtx, opts.Paths)
 			})
 			if !errors.Is(busyErr, unix.EWOULDBLOCK) {
 				t.Errorf("competing publisher = %v; want busy while version is held", busyErr)
@@ -235,13 +235,11 @@ func TestVersionVerificationRetainsHomeLock(t *testing.T) {
 				t.Errorf("Go bin lock not released after reaping: %v", err)
 			}
 			if err := WithEligibleHome(t.Context(), opts.Paths, func(lockCtx context.Context) error {
-				return PublishCommand(lockCtx, opts.Paths, Publication{Home: f.home, Version: "2.0.0"})
+				return cpeTInitializeGoState(lockCtx, opts.Paths)
 			}); err != nil {
 				t.Fatalf("publisher could not reacquire home lock after reaping: %v", err)
 			}
-			if info, err := os.Lstat(publicationTargets[0]); err != nil || !info.Mode().IsRegular() {
-				t.Errorf("command launcher after reacquiring home lock = %v, %v; want a regular file", info, err)
-			}
+			checkAbsent()
 		})
 	}
 }

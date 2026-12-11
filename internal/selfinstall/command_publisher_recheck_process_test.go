@@ -41,7 +41,6 @@ import (
 const (
 	cpeTBusy       = "model-gateway publication is busy at "
 	cpeTLockFailed = "cannot lock model-gateway publication at "
-	cpeTNotHeld    = "model-gateway publication lock is not held"
 )
 
 // cpeTContenderLimit bounds how long a row waits for a call made while another holder has the lock. A call that
@@ -93,12 +92,6 @@ const (
 	cpeTOpReplaceHome
 	// cpeTOpOtherHome publishes into a second eligible home, resolver and publication both, with this home's context.
 	cpeTOpOtherHome
-	// cpeTOpOtherPublication publishes with this home's context and resolver but a publication naming a second home.
-	cpeTOpOtherPublication
-	// cpeTOpLeak keeps the lock context, which the row uses after WithEligibleHome returned.
-	cpeTOpLeak
-	// cpeTOpDirect calls PublishCommand without WithEligibleHome at all.
-	cpeTOpDirect
 	// cpeTOpHolderDies runs WithEligibleHome in a child process that holds the lock until the row kills it.
 	cpeTOpHolderDies
 )
@@ -155,26 +148,12 @@ func TestCommandPublisherRecheck(t *testing.T) {
 		"error: eligibility withdrawn before the call is seen": {
 			history: cpeTCommitted, withdrawBefore: true, wantErr: cpeTRefusal,
 		},
-		// Catches a publication that trusts the path of the home instead of the identity it locked: the live context
-		// holds the moved inode, not the new directory at the home's path.
-		"error: a home replaced under the lock is not published into": {
-			operation: cpeTOpReplaceHome, wantRan: true, wantErr: cpeTNotHeld,
+		// The admitted anchor still names the moved inode, not the new directory at the home's path.
+		"error: a home replaced under the lock refuses Go state initialization": {
+			operation: cpeTOpReplaceHome, wantRan: true, wantErr: "configuration anchor changed",
 		},
-		// Catches a lock context accepted for a home it does not lock.
-		"error: a context holding another home's lock is refused": {
-			operation: cpeTOpOtherHome, wantRan: true, wantErr: cpeTNotHeld,
-		},
-		// Catches a publication that checks the resolver against the lock but writes where the publication points.
-		"error: a publication naming another home is refused under this home's lock": {
-			operation: cpeTOpOtherPublication, wantRan: true, wantErr: cpeTNotHeld,
-		},
-		// Catches a publication that needs no lock context.
-		"error: a context without any lock is refused": {
-			operation: cpeTOpDirect, wantErr: cpeTNotHeld,
-		},
-		// Catches a lock context that still authorizes after its lock was released.
-		"error: the lock context is refused after WithEligibleHome returns": {
-			operation: cpeTOpLeak, wantRan: true, wantErr: cpeTNotHeld,
+		"error: a different home cannot use the admitted anchor": {
+			operation: cpeTOpOtherHome, wantRan: true, wantErr: "configuration anchor changed",
 		},
 		// Catches a holder in another process ignored, and a lock that outlives its holder, such as a lock file or a
 		// marker that only an orderly return removes.
@@ -193,7 +172,6 @@ func TestCommandPublisherRecheck(t *testing.T) {
 				}
 			}
 			cpeTAge(t, h.root)
-			p := h.publication()
 			resolver := h.resolver()
 			if tt.withdrawBefore {
 				if allowed, err := cpeTEligibleCall(t, resolver); !allowed || err != nil {
@@ -203,16 +181,8 @@ func TestCommandPublisherRecheck(t *testing.T) {
 			}
 			before := cpeTTree(t, h.root)
 
-			switch tt.operation {
-			case cpeTOpHolderDies:
+			if tt.operation == cpeTOpHolderDies {
 				cpeTHolderDies(t, h)
-				return
-			case cpeTOpDirect:
-				err := cpeTPublishCommandCall(t, t.Context(), resolver, p)
-				if err == nil || !strings.Contains(err.Error(), cpeTNotHeld) {
-					t.Errorf("PublishCommand() without WithEligibleHome = %v; want %q", err, cpeTNotHeld)
-				}
-				cpeTUnchanged(t, "PublishCommand() without WithEligibleHome", h.root, before)
 				return
 			}
 
@@ -222,14 +192,13 @@ func TestCommandPublisherRecheck(t *testing.T) {
 			}
 			var other *cpeTHome
 			var otherBefore map[string]cpeTEntry
-			if tt.operation == cpeTOpOtherHome || tt.operation == cpeTOpOtherPublication {
+			if tt.operation == cpeTOpOtherHome {
 				other = cpeTNewHome(t)
 				cpeTAge(t, other.root)
 				otherBefore = cpeTTree(t, other.root)
 			}
 
 			ran := false
-			var leaked context.Context
 			var opErr error
 			// moved is the tree as the fixture's own move of the home left it, inside the operation.
 			var moved map[string]cpeTEntry
@@ -256,16 +225,11 @@ func TestCommandPublisherRecheck(t *testing.T) {
 						return err
 					}
 					moved = cpeTTree(t, h.root)
-					opErr = cpeTPublishCommandCall(t, ctx, resolver, p)
+					opErr = cpeTInitializeGoState(ctx, resolver)
 					return opErr
 				case cpeTOpOtherHome:
-					opErr = cpeTPublishCommandCall(t, ctx, other.resolver(), other.publication())
+					opErr = cpeTInitializeGoState(ctx, other.resolver())
 					return opErr
-				case cpeTOpOtherPublication:
-					opErr = cpeTPublishCommandCall(t, ctx, resolver, other.publication())
-					return opErr
-				case cpeTOpLeak:
-					leaked = ctx
 				}
 				return nil
 			}
@@ -305,7 +269,7 @@ func TestCommandPublisherRecheck(t *testing.T) {
 				if !errors.Is(err, errCpeTOperation) {
 					t.Errorf("WithEligibleHome() = %v; want the operation's error %v", err, errCpeTOperation)
 				}
-			case tt.operation == cpeTOpReplaceHome || tt.operation == cpeTOpOtherHome || tt.operation == cpeTOpOtherPublication:
+			case tt.operation == cpeTOpReplaceHome || tt.operation == cpeTOpOtherHome:
 				// The publication's path-free diagnosis is what WithEligibleHome returns.
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Errorf("WithEligibleHome() = %v; want the publication's %q", err, tt.wantErr)
@@ -339,22 +303,14 @@ func TestCommandPublisherRecheck(t *testing.T) {
 					}
 					// Neither the moved home, whose inode was locked, nor the new one at its path received anything.
 					want, unlocked = moved, []string{h.home + ".moved", h.home}
-				case cpeTOpOtherHome, cpeTOpOtherPublication:
+				case cpeTOpOtherHome:
 					if opErr == nil {
 						t.Errorf("PublishCommand() with this home's context into another home = nil; want an error")
 					}
 					if tt.wantErr != "" && (opErr == nil || !strings.Contains(opErr.Error(), tt.wantErr)) {
 						t.Errorf("PublishCommand() into another home = %v; want %q", opErr, tt.wantErr)
 					}
-					cpeTUnchanged(t, "PublishCommand() into another home", other.root, otherBefore)
-				case cpeTOpLeak:
-					if leaked == nil {
-						t.Fatalf("the operation kept no context")
-					}
-					err := cpeTPublishCommandCall(t, leaked, resolver, p)
-					if err == nil || !strings.Contains(err.Error(), cpeTNotHeld) {
-						t.Errorf("PublishCommand() with a context kept past WithEligibleHome = %v; want %q", err, cpeTNotHeld)
-					}
+					cpeTUnchanged(t, "Go state initialization into another home", other.root, otherBefore)
 				}
 			}
 			if tt.missingHome {

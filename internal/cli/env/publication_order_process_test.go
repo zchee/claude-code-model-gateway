@@ -52,19 +52,17 @@ func TestEnvPublicationOrder(t *testing.T) {
 			if diff := gocmp.Diff(envCLITOutcome{Code: 0, Stdout: wantOut}, got); diff != "" {
 				t.Fatalf("Run() (-want +got):\n%s", diff)
 			}
-			f.checkLauncherPublished(t)
+			if _, err := os.Lstat(f.legacyHome); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("--remove created legacy directory %s: %v", f.legacyHome, err)
+			}
 			if envMap := f.readEnvMap(t, f.sharedSettings); envMap["ANTHROPIC_BASE_URL"] != nil {
 				t.Errorf("shared settings still hold ANTHROPIC_BASE_URL: %v", envMap)
 			}
 		},
 
-		"error: launcher publication failure aborts before registry, pin refresh, or settings edits": func(t *testing.T) {
+		"error: unknown launcher aborts before registry, pin refresh, or settings edits": func(t *testing.T) {
 			f := envCLITNewFixture(t)
-			f.mkdir(t, f.legacyHome, 0o700)
-			if err := os.Chmod(f.legacyHome, 0o500); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(f.legacyHome, 0o700) })
+			f.writeFile(t, f.launcher, "not a recognized launcher\n", 0o600)
 			const initialLocal = `{"theme":"dark"}` + "\n"
 			f.writeFile(t, f.localSettings, initialLocal, 0o600)
 
@@ -72,9 +70,8 @@ func TestEnvPublicationOrder(t *testing.T) {
 			if got.Code != 1 || got.Stdout != "" {
 				t.Errorf("Run() = %+v, want exit 1 and empty stdout", got)
 			}
-			wantDiag := "model-gateway: cannot publish model-gateway command launcher at " + f.launcher
-			if !strings.HasPrefix(got.Stderr, wantDiag) {
-				t.Errorf("stderr = %q, want prefix %q", got.Stderr, wantDiag)
+			if !strings.Contains(got.Stderr, f.launcher) || !strings.Contains(got.Stderr, "unrecognized launcher image") {
+				t.Errorf("stderr = %q, want unknown image diagnostic naming %s", got.Stderr, f.launcher)
 			}
 			if _, err := os.Lstat(f.registry); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("registry created despite failed launcher publication: %v", err)

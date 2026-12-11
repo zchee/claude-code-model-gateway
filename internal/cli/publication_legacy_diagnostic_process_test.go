@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -48,29 +49,18 @@ func TestFatalDiagnosticsForWrappedLegacyPublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var publishing bool
-			var registryLookups int
 			lookup := func(name string) (string, bool) {
-				switch name {
-				case "HOME":
-					return home, true
-				case "CLAUDE_CODE_PLUGIN_CACHE_DIR":
-					if publishing {
-						registryLookups++
-						// The first check precedes the publication guard. Change the launcher during the guard.
-						if registryLookups == 2 {
-							if err := os.WriteFile(launcher, image, 0o600); err != nil {
-								t.Fatal(err)
-							}
-						}
-					}
-				}
-				return "", false
+				return home, name == "HOME"
 			}
 			resolver := paths.New(lookup, func() (string, error) { return home, nil }, func() (string, error) { return home, nil })
 			err = selfinstall.WithEligibleHome(t.Context(), resolver, func(ctx context.Context) error {
-				publishing = true
-				return selfinstall.PublishCommand(ctx, resolver, selfinstall.Publication{Home: home, Version: "0.57.0"})
+				if err := os.WriteFile(launcher, image, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := selfinstall.CheckAdmittedEvidence(ctx); err != nil {
+					return fmt.Errorf("install stable gateway: %w", err)
+				}
+				return nil
 			})
 			if !errors.Is(err, migrate.ErrLegacy) {
 				t.Fatalf("PublishCommand() = %v; want a wrapped legacy refusal", err)
@@ -79,7 +69,7 @@ func TestFatalDiagnosticsForWrappedLegacyPublication(t *testing.T) {
 			if err := reportFatal(&stderr, err); !errors.Is(err, errReported) {
 				t.Errorf("reportFatal() = %v; want errReported", err)
 			}
-			want := "model-gateway: cannot publish model-gateway command launcher at " + launcher + ": model-gateway: legacy installation detected; keep using the Node plugin.\n"
+			want := "model-gateway: install stable gateway: legacy installation detected; keep using the Node plugin.\n"
 			if diff := gocmp.Diff(want, stderr.String()); diff != "" {
 				t.Errorf("publication diagnostic (-want +got):\n%s", diff)
 			}

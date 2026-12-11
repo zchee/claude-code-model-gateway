@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -31,8 +30,6 @@ import (
 	"testing"
 
 	gocmp "github.com/google/go-cmp/cmp"
-
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const (
@@ -216,28 +213,6 @@ func (f *envCLITFixture) checkUnchanged(t *testing.T, label string, before map[s
 	t.Helper()
 	if diff := gocmp.Diff(before, f.tree(t)); diff != "" {
 		t.Errorf("%s modified tree (-before +after):\n%s", label, diff)
-	}
-}
-
-func (f *envCLITFixture) checkLauncherPublished(t *testing.T) {
-	t.Helper()
-	images, err := selfinstall.PublisherFiles(selfinstall.Publication{Home: f.home, Version: "1.2.3"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Lstat(f.launcher)
-	if err != nil {
-		t.Fatalf("command launcher %s: %v", f.launcher, err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Errorf("launcher mode = %v, want regular 0600", info.Mode())
-	}
-	got := f.readBytes(t, f.launcher)
-	if diff := gocmp.Diff(string(images[0].Data), string(got)); diff != "" {
-		t.Errorf("launcher bytes (-want +got):\n%s", diff)
-	}
-	if _, err := os.Lstat(filepath.Join(f.legacyHome, "update.js")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("update.js stat = %v, want absent", err)
 	}
 }
 

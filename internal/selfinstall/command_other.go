@@ -23,13 +23,9 @@ import (
 	"os"
 
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
-	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
-type homeLock struct {
-	anchor     *configanchor.Anchor
-	registries []registryObservation
-}
+type homeLock struct{}
 
 func inspectLegacyRuntime(context.Context, *configanchor.Anchor) (string, error) {
 	return "", errors.ErrUnsupported
@@ -37,18 +33,13 @@ func inspectLegacyRuntime(context.Context, *configanchor.Anchor) (string, error)
 
 func collectLegacyRuntime(context.Context, *configanchor.Anchor) []string { return nil }
 
-// readBoundedRegular returns errors.ErrUnsupported on non-Unix platforms.
-func readBoundedRegular(string, int64) ([]byte, bool, error) {
-	return nil, false, errors.ErrUnsupported
-}
-
 // readBoundedRegularAt returns errors.ErrUnsupported on non-Unix platforms.
 func readBoundedRegularAt(*os.File, string, int64) ([]byte, fs.FileInfo, error) {
 	return nil, nil, errors.ErrUnsupported
 }
 
 // acquireHomeLock returns errors.ErrUnsupported on non-Unix platforms.
-func acquireHomeLock(home, _ string, _ ...*configanchor.Anchor) (*homeLock, error) {
+func acquireHomeLock(home string, _ ...*configanchor.Anchor) (*homeLock, error) {
 	return nil, &prefixedPathError{
 		prefix: diagLockPrefix,
 		err:    &fs.PathError{Op: "lock", Path: home, Err: errors.ErrUnsupported},
@@ -61,10 +52,5 @@ func homeLockBusy(error) bool { return false }
 // releaseHomeLock is a no-op on non-Unix platforms.
 func releaseHomeLock(*homeLock) error { return nil }
 
-// revalidateHomeLock always reports false on non-Unix platforms.
-func revalidateHomeLock(*homeLock, string, string) bool { return false }
-
-// publishImagesAt returns errors.ErrUnsupported on non-Unix platforms.
-func publishImagesAt(_ context.Context, _ *homeLock, _ paths.Resolver, images []Image, _ int) (func() error, error) {
-	return nil, publishFailure(images[0].Path, errors.ErrUnsupported)
-}
+// CheckLegacyLauncherDirectory returns errors.ErrUnsupported where the home anchor cannot be observed.
+func CheckLegacyLauncherDirectory(*configanchor.Anchor) error { return errors.ErrUnsupported }

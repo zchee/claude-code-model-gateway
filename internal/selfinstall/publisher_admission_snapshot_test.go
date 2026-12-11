@@ -25,12 +25,10 @@ import (
 	"strings"
 	"testing"
 
-	gocmp "github.com/google/go-cmp/cmp"
-
 	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
-func TestPublisherUsesAdmittedRegistries(t *testing.T) {
+func TestGoStateInitializationUsesAdmittedRegistries(t *testing.T) {
 	const clean = `{"plugins":{}}` + " "
 	const otherClean = `{"plugins":{}}` + "\t"
 	alternateCache := func(h *cpeTHome) string {
@@ -125,21 +123,30 @@ func TestPublisherUsesAdmittedRegistries(t *testing.T) {
 		},
 	}
 	for name, tt := range tests {
-		for _, publisher := range []string{"PublishCommand", "PublishSessionStart"} {
-			t.Run(name+"/"+publisher, func(t *testing.T) {
-				h := cpeTNewHome(t)
+		for layout, linked := range map[string]bool{"direct configuration": false, "linked configuration": true} {
+			t.Run(name+"/"+layout, func(t *testing.T) {
+				h := racePublicationHome(t, linked)
 				h.placeRegistry(t, h.cacheRegistry, cpeTRegistry{data: clean})
 				// Keep the configuration binding present even when its registry is absent.
 				sinsTMkdir(t, filepath.Dir(h.configRegistry), 0o700)
 				if !tt.configAbsent {
 					h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: clean})
+				}
+				if tt.change != nil && !tt.configAbsent {
 					sinsTWrite(t, h.breadcrumb, []byte("{\"schemaVersion\":1,\"name\":\"model-gateway\"}\n"), 0o600)
 				}
 				if tt.prepare != nil {
 					tt.prepare(t, h)
 				}
 				cpeTAge(t, h.root)
-				_ = publishFromAdmission(t, h, publisher, tt.change)
+				_ = publishFromAdmission(t, h, "Go state initialization", tt.change)
+				if tt.change == nil {
+					for _, path := range []string{h.gatewayHome, filepath.Dir(filepath.Dir(h.breadcrumb))} {
+						if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+							t.Errorf("compatibility directory %s = %v; want absent", path, err)
+						}
+					}
+				}
 			})
 		}
 	}
@@ -209,11 +216,10 @@ func TestPublisherReadsHistoryAfterResolvingRegistries(t *testing.T) {
 		"error: command publication observes the rollback":       {},
 		"error: session-start publication observes the rollback": {sessionStart: true},
 	}
-	for name, tt := range tests {
+	for name := range tests {
 		t.Run(name, func(t *testing.T) {
 			h := cpeTNewHome(t)
 			cpeTPlaceHistory(t, h.gatewayHome, cpeTCommitted)
-			p := legacyTestPluginPublication(h)
 			var armed bool
 			var before map[string]cpeTEntry
 			r := paths.New(func(key string) (string, bool) {
@@ -228,11 +234,7 @@ func TestPublisherReadsHistoryAfterResolvingRegistries(t *testing.T) {
 			}, func() (string, error) { return h.home, nil }, func() (string, error) { return h.root, nil })
 			err := WithEligibleHome(t.Context(), r, func(ctx context.Context) error {
 				armed = true
-				if tt.sessionStart {
-					_, err := PublishSessionStart(ctx, r, p)
-					return err
-				}
-				return PublishCommand(ctx, r, p)
+				return cpeTInitializeGoState(ctx, r)
 			})
 			if before == nil {
 				t.Fatalf("publisher never resolved the registry after locked admission: %v", err)
@@ -243,63 +245,48 @@ func TestPublisherReadsHistoryAfterResolvingRegistries(t *testing.T) {
 	}
 }
 
-func publishFromAdmission(t *testing.T, h *cpeTHome, publisher string, change func(*testing.T, *cpeTHome)) error {
+func publishFromAdmission(t *testing.T, h *cpeTHome, effect string, change func(*testing.T, *cpeTHome)) error {
 	t.Helper()
-	p, r := legacyTestPluginPublication(h), h.resolver()
+	r := h.resolver()
 	var before map[string]cpeTEntry
-	var result SessionStartResult
 	err := WithEligibleHome(t.Context(), r, func(ctx context.Context) error {
-		// The synchronous callback begins after locked admission. Change the fixture here so
-		// publication sees the later state without relying on a concurrent writer or a sleep.
 		if change != nil {
 			change(t, h)
 		}
-		for _, path := range []string{h.launcher, h.updater} {
-			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("fixture: launcher %s must be absent before publication, lstat = %v", path, err)
-			}
-		}
 		before = cpeTTree(t, h.root)
-		if publisher == "PublishCommand" {
-			return PublishCommand(ctx, r, p)
-		}
-		var err error
-		result, err = PublishSessionStart(ctx, r, p)
-		return err
+		return cpeTInitializeGoState(ctx, r)
 	})
 	if before == nil {
-		t.Fatalf("publication was not reached after locked admission: %v", err)
+		t.Fatalf("%s was not reached after locked admission: %v", effect, err)
 	}
 	if change != nil {
-		if err == nil || result.BreadcrumbWritten {
-			t.Errorf("%s = %+v, %v; want refusal before writing any image", publisher, result, err)
+		if err == nil {
+			t.Errorf("%s succeeded; want refusal before initializing Go state", effect)
 		}
-		cpeTUnchanged(t, publisher, h.root, before)
+		cpeTUnchanged(t, effect, h.root, before)
 		return err
 	}
 	if err != nil {
-		t.Fatalf("%s with unchanged inputs: %v", publisher, err)
+		t.Fatalf("%s with unchanged inputs: %v", effect, err)
 	}
-	if publisher != "PublishCommand" {
-		if !result.BreadcrumbWritten {
-			t.Errorf("%s did not write a breadcrumb: %+v", publisher, result)
-		}
-		assertRacePublicationImages(t, h, p)
-		return nil
+	goHome, err := r.GoGatewayHome()
+	if err != nil {
+		t.Fatal(err)
 	}
-	command, _ := h.goImages(t)
-	assertRaceImage(t, command)
-	for _, path := range []string{h.updater, h.breadcrumb} {
-		rel, err := filepath.Rel(h.root, path)
+	if info, err := os.Lstat(goHome); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Errorf("Go state directory = %v, %v; want real mode 0700 directory", info, err)
+	}
+	for _, path := range []string{h.launcher, h.updater, h.breadcrumb} {
+		key, err := filepath.Rel(h.root, path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want, ok := before[rel]; ok {
-			if diff := gocmp.Diff(want, cpeTStat(t, path)); diff != "" {
-				t.Errorf("%s changed %s (-before +after):\n%s", publisher, path, diff)
+		if want, existed := before[key]; existed {
+			if got := cpeTStat(t, path); got != want {
+				t.Errorf("%s changed %s: got %+v, want %+v", effect, path, got, want)
 			}
 		} else if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("%s = %v after %s; want absent", path, err, publisher)
+			t.Errorf("%s = %v after %s; want absent", path, err, effect)
 		}
 	}
 	return nil

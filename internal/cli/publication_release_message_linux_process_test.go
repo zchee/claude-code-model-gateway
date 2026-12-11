@@ -113,51 +113,14 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 		// unlockFails makes the release of the lock fail.
 		unlockFails bool
 	}{
-		// Catches a failed release printed as an installation that cannot be verified, a release message that drops
-		// the unlock's cause, and a release that names another path than the home.
-		"error: ensure names the failed release of the publication with the unlock's cause after a publication that succeeded": {
-			command:     "ensure",
-			exit:        plmTReturn,
-			unlockFails: true,
-		},
-		// Catches a failed release dropped, or not named, when the publication's own error is printed, and the two
-		// printed in the other order.
-		"error: ensure names the failed release with the unlock's cause beside the publication's own error": {
-			command:     "ensure",
-			exit:        plmTFail,
-			unlockFails: true,
-		},
-		// Catches a cancellation and a failed release both lost behind a "cannot verify" line made from the unlock's
-		// path error, and a failed release dropped beside the cancellation.
-		"error: ensure names the failed release with the unlock's cause beside the cancellation found under the lock": {
-			command:     "ensure",
-			exit:        plmTCancelUnderLock,
-			unlockFails: true,
-		},
-		// Catches a failed release that vanishes behind the eligibility check's own path error, and an eligibility
-		// error that loses its operation or its path.
-		"error: ensure names the failed release with the unlock's cause beside the eligibility error found under the lock": {
-			command:     "ensure",
-			exit:        plmTCheckErrorUnderLock,
-			unlockFails: true,
-		},
-		// Catches a change to the diagnostic of an eligibility error when the release succeeds.
-		"error: ensure prints today's diagnostic for an eligibility error found under the lock when the release succeeds": {
-			command: "ensure",
-			exit:    plmTCheckErrorUnderLock,
-		},
-		// Catches a failed release printed as an installation that cannot be verified, a release message that drops
-		// the unlock's cause, and a release that names another path than the home.
-		"error: env --write-project names the failed release of the publication with the unlock's cause after a publication that succeeded": {
+		"error: ensure names the failed release after maintenance admission":   {command: "ensure", exit: plmTReturn, unlockFails: true},
+		"error: ensure preserves unlock failure before cancellation":           {command: "ensure", exit: plmTCancelUnderLock, unlockFails: true},
+		"error: ensure preserves unlock failure before eligibility failure":    {command: "ensure", exit: plmTCheckErrorUnderLock, unlockFails: true},
+		"error: ensure keeps the eligibility diagnostic when release succeeds": {command: "ensure", exit: plmTCheckErrorUnderLock},
+		// The release diagnostic remains part of the lock that protects writes to Go state.
+		"error: env --write-project names the failed release after initializing Go state": {
 			command:     "env",
 			exit:        plmTReturn,
-			unlockFails: true,
-		},
-		// Catches a failed release dropped, or not named, when the publication's own error is printed, and the two
-		// printed in the other order.
-		"error: env --write-project names the failed release with the unlock's cause beside the publication's own error": {
-			command:     "env",
-			exit:        plmTFail,
 			unlockFails: true,
 		},
 		// Catches a cancellation and a failed release both lost behind a "cannot verify" line made from the unlock's
@@ -183,17 +146,14 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			f := plmTNewFixture(t)
-			if tt.command == "env" {
+			if tt.command == "env" && tt.exit != plmTReturn {
 				f.blockPinState(t)
 			}
-			if tt.command == "ensure" && tt.unlockFails {
-				// ensure's bootstrap creates an absent configuration, compatibility or default state directory under a
-				// short hold of the home lock, and the gate would fire there. With all three present it takes no home
-				// lock, so the gate fires at the publication's hold.
-				for _, dir := range []string{filepath.Join(f.home, ".claude"), f.gatewayHome, filepath.Join(f.home, ".claude", "claude-model-gateway")} {
-					if err := os.Mkdir(dir, 0o700); err != nil {
-						t.Fatalf("fixture: create %s: %v", dir, err)
-					}
+			if tt.command == "ensure" {
+				// The short bootstrap lock is not the maintenance admission lock under test.
+				goHome := filepath.Join(f.home, ".claude", "claude-model-gateway")
+				if err := os.MkdirAll(goHome, 0o700); err != nil {
+					t.Fatal(err)
 				}
 			}
 			migrationRoot := filepath.Join(f.gatewayHome, "migration")
@@ -247,10 +207,10 @@ func TestPublicationReleaseFailureDiagnostics(t *testing.T) {
 			if tt.exit == plmTFail && !versionReached {
 				t.Fatalf("UNDETERMINED: %s did not ask for the release version, so its publication did not fail as set up; it printed %+v", tt.command, got)
 			}
-			if tt.exit == plmTReturn {
-				launcher := filepath.Join(f.gatewayHome, plmTLauncherName)
-				if info, err := os.Lstat(launcher); err != nil || !info.Mode().IsRegular() {
-					t.Fatalf("UNDETERMINED: %s did not publish the command launcher %s (lstat: %v), so the release did not follow a publication that succeeded; it printed %+v", tt.command, launcher, err, got)
+			if tt.command == "env" && tt.exit == plmTReturn {
+				goHome := filepath.Join(f.home, ".claude", "claude-model-gateway")
+				if info, err := os.Lstat(goHome); err != nil || !info.IsDir() {
+					t.Fatalf("%s did not initialize the Go state directory %s before releasing the lock: %v", tt.command, goHome, err)
 				}
 			}
 

@@ -220,8 +220,7 @@ func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
 		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
 		return 1
 	}
-	// The observation kept across the lifecycle wait is established, and the directories this command publishes
-	// into or keeps its default state in are created, under the short home lock before the wait.
+	// Observe the home and initialize default Go state under a short home lock before the lifecycle wait.
 	ctx, releaseHome, err := selfinstall.BootstrapHome(ctx, call.Paths)
 	if err != nil {
 		if !cmdctx.WriteLegacyRefusal(errStream, err) {
@@ -353,7 +352,7 @@ func runLocked(
 		return 1
 	}
 
-	if err := publishCommandLauncher(ctx, call); err != nil {
+	if err := selfinstall.WithEligibleHome(ctx, call.Paths, selfinstall.CheckAdmittedMaintenance); err != nil {
 		flushQuiet()
 		report(formatInstallError(err), err)
 		return 1
@@ -785,23 +784,6 @@ func isPluginDisabled(settings []readiness.Settings, pluginID string) bool {
 		}
 	}
 	return false
-}
-
-func publishCommandLauncher(ctx context.Context, call cmdctx.Call) error {
-	return selfinstall.WithEligibleHome(ctx, call.Paths, func(ctx context.Context) error {
-		home, err := call.Paths.HomeDir()
-		if err != nil {
-			return err
-		}
-		var ver string
-		if call.Version != nil {
-			ver = call.Version()
-		}
-		return selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{
-			Home:    home,
-			Version: ver,
-		})
-	})
 }
 
 func proxyBinaryPath(stateDir string) string {

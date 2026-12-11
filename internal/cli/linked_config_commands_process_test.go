@@ -53,7 +53,6 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/readiness"
 	"github.com/zchee/claude-model-gateway/internal/release"
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 	statuscore "github.com/zchee/claude-model-gateway/internal/status"
 )
 
@@ -383,102 +382,6 @@ func configLinkSuccess(t testing.TB, code int, out, stderr string) {
 	}
 }
 
-func configLinkLauncher(t testing.TB, path string) {
-	t.Helper()
-	body := configLinkFile(t, path, 0o600)
-	for _, fragment := range []string{"#!/usr/bin/env node\n", "join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway')", "const args = process.argv.slice(2);"} {
-		if !strings.Contains(body, fragment) {
-			t.Errorf("launcher %s is missing %q:\n%s", path, fragment, body)
-		}
-	}
-	if !strings.HasSuffix(body, "\n") {
-		t.Errorf("launcher %s is not LF-terminated", path)
-	}
-}
-
-func TestSessionStartPublishesActiveCatalogLocation(t *testing.T) {
-	tests := map[string]struct{ manifest, override bool }{
-		"success: valid manifest advertises the default Go catalog":       {manifest: true},
-		"success: valid manifest advertises an independent state catalog": {manifest: true, override: true},
-		"success: absent plugin manifest publishes launchers only":        {},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			for topologyName, topology := range configLinkTopologies(true, true) {
-				t.Run(topologyName, func(t *testing.T) {
-					f := newConfigLinkHome(t, topology.linked)
-					state := f.logicalGoGateway()
-					if tt.override {
-						state = filepath.Join(f.base, "external-state")
-						f.env["MODEL_GATEWAY_STATE_DIR"] = state
-					}
-					stable := filepath.Join(f.physicalGoGateway(), "bin", "model-gateway")
-					configLinkWrite(t, stable, "stable canary\n", 0o700)
-					var plugin string
-					if tt.manifest {
-						plugin = f.installManifest(t)
-					}
-					code, out, stderr := f.run(t.Context(), "hook", "session-start")
-					configLinkSuccess(t, code, out, stderr)
-					if out != "" {
-						t.Errorf("hook stdout=%q; want empty", out)
-					}
-					launcher, updater := filepath.Join(f.gateway, "model-gateway.js"), filepath.Join(f.gateway, "update.js")
-					pair, err := selfinstall.PublisherFiles(selfinstall.Publication{Home: f.home, Version: version.String()})
-					if err != nil || len(pair) != 2 {
-						t.Fatalf("render compatibility pair: got %d images, %v", len(pair), err)
-					}
-					for i, path := range []string{launcher, updater} {
-						configLinkBytes(t, path, string(pair[i].Data), 0o600)
-					}
-					entries, err := os.ReadDir(f.gateway)
-					if err != nil {
-						t.Fatal(err)
-					}
-					names := make([]string, len(entries))
-					for i, entry := range entries {
-						names[i] = entry.Name()
-					}
-					if diff := gocmp.Diff([]string{"model-gateway.js", "update.js"}, names); diff != "" {
-						t.Errorf("compatibility directory contents (-want +got):\n%s", diff)
-					}
-					configLinkLauncher(t, launcher)
-					configLinkBytes(t, stable, "stable canary\n", 0o700)
-					for _, path := range []string{
-						filepath.Join(f.physicalGoGateway(), "model-gateway.js"),
-						filepath.Join(f.physicalGoGateway(), "update.js"),
-						filepath.Join(f.gateway, "catalog.json"),
-						filepath.Join(f.gateway, "bin", "model-gateway"),
-					} {
-						configLinkAbsent(t, path)
-					}
-					commandBytes, updateBytes := configLinkFile(t, launcher, 0o600), configLinkFile(t, updater, 0o600)
-					if !strings.Contains(updateBytes, "const args = ['setup', '--preserve-wiring'];\n") || !strings.HasSuffix(updateBytes, "\n") {
-						t.Errorf("updater does not launch setup with preserved wiring: %q", updateBytes)
-					}
-					registry := filepath.Join(f.physical, "toolshed", "registry", "model-gateway.json")
-					if !tt.manifest {
-						configLinkAbsent(t, registry)
-						return
-					}
-					want := fmt.Sprintf("{\n  \"schemaVersion\": 1,\n  \"name\": \"model-gateway\",\n  \"version\": %q,\n  \"root\": %q,\n  \"capabilities\": [\n    \"model-catalog\"\n  ],\n  \"catalog\": {\n    \"path\": %q,\n    \"schemaVersion\": 4\n  }\n}\n", version.String(), plugin, filepath.Join(state, "catalog.json"))
-					configLinkBytes(t, registry, want, 0o600)
-					code, out, stderr = f.run(t.Context(), "hook", "session-start")
-					configLinkSuccess(t, code, out, stderr)
-					configLinkBytes(t, registry, want, 0o600)
-					const future = "{\"schemaVersion\":9,\"extra\":true}\n"
-					configLinkWrite(t, registry, future, 0o600)
-					code, out, stderr = f.run(t.Context(), "hook", "session-start")
-					configLinkSuccess(t, code, out, stderr)
-					configLinkBytes(t, registry, future, 0o600)
-					configLinkBytes(t, launcher, commandBytes, 0o600)
-					configLinkBytes(t, updater, updateBytes, 0o600)
-				})
-			}
-		})
-	}
-}
-
 func configLinkTopologies(directOK, linkedOK bool) map[string]struct{ linked bool } {
 	outcome := func(ok bool, layout string) string {
 		if ok {
@@ -504,7 +407,6 @@ func TestConfigLinkEnvWiring(t *testing.T) {
 				t.Run(topologyName, func(t *testing.T) {
 					f := newConfigLinkHome(t, topology.linked)
 					configLinkMkdir(t, f.physical)
-					launcher := filepath.Join(f.gateway, "model-gateway.js")
 					user, project := f.userSettings(), f.localSettings()
 					sibling := filepath.Join(f.base, "registered")
 					siblingSettings := filepath.Join(sibling, ".claude", "settings.local.json")
@@ -537,11 +439,7 @@ func TestConfigLinkEnvWiring(t *testing.T) {
 							configLinkAbsent(t, path)
 						}
 					}
-					if wantUser == nil && wantProject == nil {
-						configLinkAbsent(t, launcher)
-					} else {
-						configLinkLauncher(t, launcher)
-					}
+					configLinkNoCompatibilityDirs(t, f)
 				})
 			}
 		})
@@ -671,11 +569,13 @@ func configLinkSetup(t testing.TB, f configLinkHome, preserve bool, staged func(
 
 func TestConfigLinkOfflineSetup(t *testing.T) {
 	tests := map[string]struct {
-		linked    bool
-		proxyLink string
+		linked, preserve bool
+		proxyLink        string
 	}{
 		"success: direct configuration":                                              {},
 		"success: linked configuration":                                              {linked: true},
+		"success: direct configuration with preserved wiring":                        {preserve: true},
+		"success: linked configuration with preserved wiring":                        {linked: true, preserve: true},
 		"success: linked configuration and proxy leave both links intact":            {linked: true, proxyLink: "executable"},
 		"error: linked configuration refuses a dangling proxy without staging":       {linked: true, proxyLink: "dangling"},
 		"error: linked configuration refuses a group-writable proxy without staging": {linked: true, proxyLink: "group-writable"},
@@ -689,14 +589,17 @@ func TestConfigLinkOfflineSetup(t *testing.T) {
 				return
 			}
 			started, staged := false, false
-			code, out, stderr := configLinkSetup(t, f, false, func(string) { staged = true }, &started)
+			code, out, stderr := configLinkSetup(t, f, tt.preserve, func(string) { staged = true }, &started)
 			configLinkSuccess(t, code, out, stderr)
 			if !started || !staged {
 				t.Errorf("setup did not stage and reach start: stage=%v start=%v", staged, started)
 			}
 			configLinkBytes(t, filepath.Join(f.physicalGoGateway(), "bin", "model-gateway"), configLinkFile(t, f.source, 0o700), 0o755)
 			configLinkBytes(t, filepath.Join(f.physicalGoGateway(), "bin", "claude-code-proxy"), configLinkProxy, 0o755)
-			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+			configLinkNoCompatibilityDirs(t, f)
+			if tt.preserve {
+				configLinkAbsent(t, f.localSettings())
+			}
 		})
 	}
 }
@@ -778,7 +681,7 @@ func configLinkSetupWithProxyLink(t *testing.T, f configLinkHome, kind string) {
 		t.Errorf("setup did not reach start/status: start=%v stdout=%q", started, out)
 	}
 	configLinkCheckWiring(t, f.localSettings(), f.publicURL(), filepath.Join(f.logicalGoGateway(), "bin", "model-gateway"))
-	configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+	configLinkAbsent(t, f.gateway)
 }
 
 func TestConfigLinkLogin(t *testing.T) {
@@ -811,86 +714,11 @@ func TestConfigLinkLogin(t *testing.T) {
 	}
 }
 
-func configLinkCopyExecutable(t testing.TB, source, destination string) {
-	t.Helper()
-	input, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		t.Fatalf("indeterminate: open executable input %q: %v", source, err)
-	}
-	defer func() {
-		if err := input.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	info, err := input.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("indeterminate: not an executable file %q: %v, %v", source, info, err)
-	}
-	configLinkMkdir(t, filepath.Dir(destination))
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, copyErr := io.Copy(output, input)
-	if err := errors.Join(copyErr, output.Chmod(0o755), output.Close()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func configLinkRunNode(t *testing.T, f configLinkHome, js string, args ...string) (string, string, error) {
-	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatalf("indeterminate: Node is unavailable: %v", err)
-	}
-	node, err = filepath.EvalSymlinks(node)
-	if err != nil || !filepath.IsAbs(node) {
-		t.Fatalf("indeterminate: Node is not a resolved executable: %q (%v)", node, err)
-	}
-	runner := filepath.Join(f.env["PATH"], "node-fixture")
-	configLinkCopyExecutable(t, node, runner)
-	return configLinkRunFixture(t, f, runner, append([]string{js}, args...)...)
-}
-
-func configLinkRunFixture(t *testing.T, f configLinkHome, executable string, args ...string) (string, string, error) {
-	t.Helper()
-	var out, stderr bytes.Buffer
-	cmd := exec.CommandContext(t.Context(), executable, args...)
-	cmd.Dir, cmd.Stdout, cmd.Stderr = f.project, &out, &stderr
-	err := f.env.RunFixtureWithin(cmd, 20*time.Second)
-	if cmd.Process == nil {
-		t.Fatalf("indeterminate: sandbox runner refused %s: %v", executable, err)
-	}
-	return out.String(), stderr.String(), err
-}
-
-func configLinkRenderLaunchers(t testing.TB, f configLinkHome) {
-	t.Helper()
-	images, err := selfinstall.PublisherFiles(selfinstall.Publication{Home: f.home, Version: "1.2.3"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, image := range images {
-		rel, err := filepath.Rel(f.logicalGateway(), image.Path)
-		if err != nil || !filepath.IsLocal(rel) {
-			t.Fatalf("launcher renderer named a destination outside gateway state: %s", image.Path)
-		}
-		configLinkWrite(t, filepath.Join(f.gateway, rel), string(image.Data), image.Mode)
-	}
-}
-
-func TestConfigLinkUpdater(t *testing.T) {
+func TestConfigLinkPreserveWiring(t *testing.T) {
 	for name, topology := range configLinkTopologies(true, true) {
 		t.Run(name, func(t *testing.T) {
 			f := newConfigLinkHome(t, topology.linked)
-			configLinkRenderLaunchers(t, f)
 			stable := filepath.Join(f.physicalGoGateway(), "bin", "model-gateway")
-			configLinkWrite(t, stable, "#!/bin/sh\ncase \"$1\" in\nversion) printf '%s\\n' '0.9.0';;\nsetup) printf '%s\\n' \"$@\";;\n*) exit 2;;\nesac\n", 0o700)
-			// This observation exercises Node and the generated launcher. The offline setup observation below is separate.
-			argv, nodeStderr, err := configLinkRunNode(t, f, filepath.Join(f.logicalGateway(), "update.js"), "ignored")
-			if err != nil || argv != "setup\n--preserve-wiring\n" || nodeStderr != "" {
-				t.Fatalf("updater argv observation: stdout=%q stderr=%q err=%v", argv, nodeStderr, err)
-			}
 			const user = "{\"theme\":\"dark\",\"env\":{\"USER_KEEP\":\"yes\"}}\n"
 			const project = "{\"theme\":\"light\",\"env\":{\"PROJECT_KEEP\":\"yes\"}}\n"
 			configLinkWrite(t, f.userSettings(), user, 0o600)
@@ -1007,10 +835,7 @@ func TestConfigLinkFreshDirectories(t *testing.T) {
 				t.Fatalf("fresh initialization child stdout=%q stderr=%q err=%v", out, stderr, err)
 			}
 			configLinkPrivateDirs(t, f)
-			if info, err := os.Lstat(f.gateway); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-				t.Errorf("compatibility directory %s = %v, %v; want a real directory with mode 0700", f.gateway, info, err)
-			}
-			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+			configLinkAbsent(t, f.gateway)
 			if tt.linked {
 				after, err := os.Lstat(f.config)
 				link, readErr := os.Readlink(f.config)
@@ -1233,7 +1058,7 @@ func TestConfigLinkEnsureRepairsLauncher(t *testing.T) {
 			if !start || !status {
 				t.Errorf("ensure did not reach ready collaborators: start=%v status=%v stdout=%q", start, status, out.String())
 			}
-			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+			configLinkAbsent(t, f.gateway)
 		})
 	}
 }

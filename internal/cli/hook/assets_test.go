@@ -266,10 +266,10 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additional
 		"success: frontmatter reader accepts a quoted hexadecimal description": {
 			check: hookaTReaderRow("---\nname: model-gateway\ndescription: \"0xffffffffffffffff\"\n---\n", "model-gateway", "0xffffffffffffffff", ""),
 		},
-		"success: README gives a versioned checkout build, separate setup, and both launcher paths": {
+		"success: README gives a versioned checkout build, direct setup, and manual compatibility cleanup": {
 			check: hookaTInstallDoc("README.md"),
 		},
-		"success: skill gives a versioned checkout build, separate setup, and both launcher paths": {
+		"success: skill gives a versioned checkout build, direct setup, and manual compatibility cleanup": {
 			check: hookaTInstallDoc(hookaTSkillPath),
 		},
 		// Catches a skill whose subsequent commands run through the Node launcher, PATH or an
@@ -918,16 +918,23 @@ func hookaTDocSpans(line string, inComment *bool) []string {
 	return spans
 }
 
-// hookaTInstallDoc checks that an operator document gives the checkout recipe and both Node-root launcher paths.
+// hookaTInstallDoc checks the checkout recipe, the direct upgrade command, and manual cleanup guidance.
 func hookaTInstallDoc(name string) func(*testing.T, string) {
 	return func(t *testing.T, root string) {
 		text := hookaTAsset(t, root, name)
 		if err := hookaTInstallCommands(text, hookaTManifestVersion(t, root)); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
-		for _, path := range []string{"~/.claude/model-gateway/model-gateway.js", "~/.claude/model-gateway/update.js"} {
-			if !strings.Contains(text, "`"+path+"`") {
-				t.Errorf("%s: missing compatibility launcher path %s", name, path)
+		folded := strings.ToLower(strings.Join(strings.Fields(text), " "))
+		for _, passage := range []string{
+			"`setup --preserve-wiring`",
+			"`~/.claude/toolshed/registry/model-gateway.json`",
+			"read-only installation eligibility check",
+			"nothing deletes them automatically",
+			"no settings file names",
+		} {
+			if !strings.Contains(folded, passage) {
+				t.Errorf("%s: missing operator guidance %q", name, passage)
 			}
 		}
 	}

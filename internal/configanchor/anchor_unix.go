@@ -506,12 +506,8 @@ func (a *Anchor) Check() (err error) {
 	return nil
 }
 
-// LockHome takes a nonblocking flock on the already-observed home; safeMode
-// keeps the publisher's stricter direct-home rule separate from migration's.
-func (a *Anchor) LockHome(safeMode bool) (err error) {
-	if a.locked {
-		return failure(a.homePath, unix.EBUSY)
-	}
+// CheckHomeTrust verifies the observed home as LockHome does, without taking a flock.
+func (a *Anchor) CheckHomeTrust(safeMode bool) error {
 	if err := a.Check(); err != nil {
 		return err
 	}
@@ -521,6 +517,18 @@ func (a *Anchor) LockHome(safeMode bool) (err error) {
 	st, err := stat(a.Home())
 	if err != nil || st.Nlink == 0 || st.Uid != uint32(os.Geteuid()) || (safeMode && !trusted(st, true)) {
 		return failure(a.homePath, errors.Join(errTrust, err))
+	}
+	return nil
+}
+
+// LockHome takes a nonblocking flock on the already-observed home; safeMode
+// keeps the publisher's stricter direct-home rule separate from migration's.
+func (a *Anchor) LockHome(safeMode bool) (err error) {
+	if a.locked {
+		return failure(a.homePath, unix.EBUSY)
+	}
+	if err := a.CheckHomeTrust(safeMode); err != nil {
+		return err
 	}
 	if err := retryErr(func() error { return unix.Flock(int(a.Home().Fd()), unix.LOCK_EX|unix.LOCK_NB) }); err != nil {
 		return failure(a.homePath, err)

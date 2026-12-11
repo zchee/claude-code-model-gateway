@@ -31,6 +31,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 )
@@ -153,9 +154,6 @@ const (
 	cpeTOlder  = "20261101T000000.000000001Z"
 	cpeTLatest = "20261128T060000.000000001Z"
 )
-
-// cpeTVersion is the release every publication in these tests names.
-const cpeTVersion = "1.2.3"
 
 // cpeTRefusal is the refusal WithEligibleHome reports for a home whose history or legacy installation forbids
 // publication.
@@ -331,37 +329,21 @@ func cpeTNewHomeAt(t *testing.T, dir string) *cpeTHome {
 func (h *cpeTHome) resolver() paths.Resolver { return sinsTResolver(h.env) }
 
 // publication is the command-only publication of this home.
-func (h *cpeTHome) publication() Publication { return Publication{Home: h.home, Version: cpeTVersion} }
-
-// goImages returns the renderer's command launcher and updater for this home.
-func (h *cpeTHome) goImages(t *testing.T) (command, updater Image) {
-	t.Helper()
-	images, err := PublisherFiles(h.publication())
-	if err != nil {
-		t.Fatalf("fixture: PublisherFiles() = %v", err)
-	}
-	if len(images) < 2 || images[0].Path != h.launcher || images[1].Path != h.updater {
-		t.Fatalf("fixture precondition: PublisherFiles() paths do not start with %s and %s", h.launcher, h.updater)
-	}
-	return images[0], images[1]
-}
-
-// imageBytes returns the bytes of kind. The Node images are the package's checked-in pinned fixtures, read relative to
-// the package directory go test runs in; no environment variable or production path decides where they are read.
+// imageBytes returns fixture bytes for the specified launcher image.
 func (h *cpeTHome) imageBytes(t *testing.T, kind cpeTImage) []byte {
 	t.Helper()
-	command, updater := h.goImages(t)
 	switch kind {
 	case cpeTGoCommand:
-		return command.Data
+		return legacyImgTRead(t, "go-0.57.0-command-launcher.js")
 	case cpeTGoUpdater:
-		return updater.Data
+		return legacyImgTRead(t, "go-0.57.0-update-launcher.js")
 	case cpeTFormerGoCommand, cpeTFormerGoUpdater:
-		body := pubTLauncher
+		name := "go-0.57.0-command-launcher.js"
 		if kind == cpeTFormerGoUpdater {
-			body = pubTUpdater
+			name = "go-0.57.0-update-launcher.js"
 		}
-		return []byte(strings.Replace(body, "join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway')", "join(__dirname, 'bin', 'model-gateway')", 1))
+		body := legacyImgTRead(t, name)
+		return []byte(strings.Replace(string(body), "join(__dirname, '..', 'claude-model-gateway', 'bin', 'model-gateway')", "join(__dirname, 'bin', 'model-gateway')", 1))
 	case cpeTNodeCommand:
 		return legacyImgTRead(t, legacyImgTCommandFile)
 	case cpeTNodeUpdater:
@@ -370,9 +352,10 @@ func (h *cpeTHome) imageBytes(t *testing.T, kind cpeTImage) []byte {
 		data := legacyImgTRead(t, legacyImgTCommandFile)
 		return data[:len(data)/2]
 	case cpeTGoCommandPart:
-		return command.Data[:len(command.Data)/2]
+		data := legacyImgTRead(t, "go-0.57.0-command-launcher.js")
+		return data[:len(data)/2]
 	case cpeTGoCommandAltered:
-		return append(slices.Clone(command.Data), "// altered\n"...)
+		return append(legacyImgTRead(t, "go-0.57.0-command-launcher.js"), "// altered\n"...)
 	case cpeTUnknown:
 		return []byte("#!/usr/bin/env node\n'use strict';\nconsole.log('written by neither publisher');\n")
 	default:
@@ -553,9 +536,20 @@ func cpeTWithEligibleHomeCall(t *testing.T, ctx context.Context, resolver paths.
 	return WithEligibleHome(ctx, resolver, operation)
 }
 
-func cpeTPublishCommandCall(t *testing.T, ctx context.Context, resolver paths.Resolver, p Publication) (err error) {
-	defer sinsTRecover(t, "PublishCommand", &err)
-	return PublishCommand(ctx, resolver, p)
+// cpeTInitializeGoState uses the same admitted check and anchored initialization as env writes.
+func cpeTInitializeGoState(ctx context.Context, resolver paths.Resolver) error {
+	gateway, err := resolver.GoGatewayHome()
+	if err != nil {
+		return err
+	}
+	anchor := configanchor.From(ctx, gateway)
+	if anchor == nil {
+		return &fs.PathError{Op: "initialize", Path: gateway, Err: configanchor.ErrChanged}
+	}
+	if err := CheckAdmittedEvidence(ctx); err != nil {
+		return err
+	}
+	return anchor.InitializeGoGateway()
 }
 
 // cpeTUnchanged fails when the tree below root differs from before.

@@ -98,7 +98,7 @@ func TestConfigLinkPublisherIdentity(t *testing.T) {
 				_ = tt.replace(t, f)
 				boundary := configLinkSnapshot(t, f.base)
 				defer configLinkUnchanged(t, f.base, boundary)
-				return selfinstall.PublishCommand(ctx, resolver, selfinstall.Publication{Home: f.home, Version: "1.2.3"})
+				return selfinstall.CheckAdmittedEvidence(ctx)
 			})
 			if !run {
 				t.Fatalf("did not reach the operation under the home lock: %v", err)
@@ -205,7 +205,7 @@ func TestConfigLinkEnvBoundary(t *testing.T) {
 	var boundary map[string]configLinkTreeEntry
 	call.Environ = func() []string {
 		if !reached {
-			configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+			configLinkAbsent(t, f.gateway)
 			configLinkAbsent(t, receipt)
 			reached = true
 			configLinkReplace(t, f, "../other")
@@ -243,7 +243,7 @@ func TestConfigLinkSetupBoundary(t *testing.T) {
 	}
 	code, out, stderr := configLinkSetup(t, f, false, func(staged string) {
 		reached = true
-		configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+		configLinkAbsent(t, f.gateway)
 		goGateway := f.physicalGoGateway()
 		rel, err := filepath.Rel(f.logicalGoGateway(), staged)
 		if err != nil || !filepath.IsLocal(rel) {
@@ -338,15 +338,11 @@ func TestConfigLinkFreshEligibility(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	err := selfinstall.WithEligibleHome(ctx, resolver, func(ctx context.Context) error {
-		return selfinstall.PublishCommand(ctx, resolver, selfinstall.Publication{Home: f.home, Version: "1.2.3"})
+		return selfinstall.CheckAdmittedEvidence(ctx)
 	})
 	if err != nil {
-		t.Fatalf("publish in fresh home: %v", err)
+		t.Fatalf("check eligibility in fresh home: %v", err)
 	}
-	for _, dir := range []string{f.config, f.gateway} {
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-			t.Errorf("%s = %v, %v; want a real directory", dir, info, err)
-		}
-	}
-	configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
+	configLinkAbsent(t, f.config)
+	configLinkAbsent(t, f.gateway)
 }

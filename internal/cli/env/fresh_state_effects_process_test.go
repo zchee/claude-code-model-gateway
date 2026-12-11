@@ -68,7 +68,9 @@ func TestEnvFreshStateEffects(t *testing.T) {
 				if diff := gocmp.Diff([]string{f.proj}, f.readProjects(t)); diff != "" {
 					t.Errorf("independent project registry (-want +got):\n%s", diff)
 				}
-				f.checkLauncherPublished(t)
+				if _, err := os.Lstat(f.legacyHome); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("legacy directory lstat = %v, want absent", err)
+				}
 				if !strings.Contains(string(f.readBytes(t, f.localSettings)), filepath.Join(f.gatewayHome, "bin", "model-gateway")) {
 					t.Error("project settings do not name the stable Go command")
 				}

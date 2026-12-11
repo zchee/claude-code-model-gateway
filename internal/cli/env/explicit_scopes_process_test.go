@@ -56,7 +56,8 @@ func TestEnvExplicitScopes(t *testing.T) {
   },
   "hooks": {
     "Stop": [{"hooks": [{"type": "command", "command": "echo personal"}]}],
-    "SessionStart": [{"hooks": [{"type": "command", "command": "node \"` + f.launcher + `\" readiness-gate"}]}]
+    "SessionStart": [{"hooks": [{"type": "command", "command": "node \"` + f.launcher + `\" readiness-gate"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "node \"` + f.launcher + `\" readiness-gate"}]}]
   }
 }` + "\n"
 			f.writeFile(t, f.localSettings, initial, 0o640)
@@ -67,7 +68,9 @@ func TestEnvExplicitScopes(t *testing.T) {
 				t.Fatalf("Run() (-want +got):\n%s", diff)
 			}
 
-			f.checkLauncherPublished(t)
+			if _, err := os.Lstat(filepath.Dir(f.launcher)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("legacy directory lstat = %v, want absent", err)
+			}
 			raw := f.readBytes(t, f.localSettings)
 			if !bytes.HasPrefix(raw, []byte("\xef\xbb\xbf")) {
 				t.Errorf("settings.local.json lost UTF-8 BOM")
@@ -114,8 +117,17 @@ func TestEnvExplicitScopes(t *testing.T) {
 			if _, ok := hooks["Stop"]; !ok {
 				t.Errorf("personal Stop hook lost")
 			}
-			if !strings.Contains(string(raw), filepath.Join(f.gatewayHome, "bin", "model-gateway")) {
-				t.Errorf("exec-form readiness hook missing from settings.local.json")
+			wantCommands := []any{map[string]any{
+				"type": "command", "command": filepath.Join(f.gatewayHome, "bin", "model-gateway"),
+				"args": []any{"readiness-gate"}, "timeout": float64(35),
+			}}
+			for event, wantGroup := range map[string]map[string]any{
+				"SessionStart":     {"hooks": wantCommands, "matcher": "startup|resume"},
+				"UserPromptSubmit": {"hooks": wantCommands},
+			} {
+				if diff := gocmp.Diff([]any{wantGroup}, hooks[event]); diff != "" {
+					t.Errorf("%s readiness hooks (-want +got):\n%s", event, diff)
+				}
 			}
 		},
 
@@ -167,7 +179,13 @@ func TestEnvExplicitScopes(t *testing.T) {
 
 		"success: --write-project migrates shared legacy wiring to local and cleans owned shared keys": func(t *testing.T) {
 			f := envCLITNewFixture(t)
-			f.writeFile(t, f.sharedSettings, `{"env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","SHARED_KEEP":"yes"}}`+"\n", 0o600)
+			f.writeFile(t, f.sharedSettings, `{
+  "env":{"ANTHROPIC_BASE_URL":"http://api.anthropic.com","SHARED_KEEP":"yes"},
+  "hooks":{
+    "SessionStart":[{"hooks":[{"type":"command","command":"node \"`+f.launcher+`\" readiness-gate"},{"type":"command","command":"echo shared"}]}],
+    "UserPromptSubmit":[{"hooks":[{"type":"command","command":"node \"`+f.launcher+`\" readiness-gate"},{"type":"command","command":"echo shared"}]}]
+  }
+}`+"\n", 0o600)
 
 			got := f.run(t, nil, map[string]bool{"--write-project": true})
 			wantOut := "written to " + f.localSettings + "\n" + envCLITRestartLine
@@ -184,6 +202,13 @@ func TestEnvExplicitScopes(t *testing.T) {
 			}
 			if sharedEnv["SHARED_KEEP"] != "yes" {
 				t.Errorf("shared settings lost SHARED_KEEP: %v", sharedEnv)
+			}
+			sharedHooks, _ := f.readJSON(t, f.sharedSettings)["hooks"].(map[string]any)
+			wantHooks := []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "echo shared"}}}}
+			for _, event := range []string{"SessionStart", "UserPromptSubmit"} {
+				if diff := gocmp.Diff(wantHooks, sharedHooks[event]); diff != "" {
+					t.Errorf("shared %s hooks (-want +got):\n%s", event, diff)
+				}
 			}
 		},
 

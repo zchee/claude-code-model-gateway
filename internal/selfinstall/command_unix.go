@@ -25,24 +25,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
-	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
 type homeLock struct {
-	file        *os.File
-	anchor      *configanchor.Anchor
-	ownAnchor   bool
-	home        string
-	gatewayHome string
-	id          identity
-	released    atomic.Bool
-	registries  []registryObservation // Evidence admitted under this flock.
+	anchor    *configanchor.Anchor
+	ownAnchor bool
+	home      string
 }
 
 var legacyRuntimeNames = [...]string{"guardian.pid", "guardian.pid.json", "shim.pid", "shim.pid.json", "proxy.pid", "proxy.pid.json", "lifecycle.lock", "gateway.sock", "intentionally-stopped.json"}
@@ -138,12 +130,6 @@ func inspectLegacyProxy(ctx context.Context, anchor *configanchor.Anchor, parent
 	return filepath.Join(path, "claude-code-proxy"), nil
 }
 
-// readBoundedRegular opens a diagnostic path without following its final entry.
-func readBoundedRegular(path string, limit int64) ([]byte, bool, error) {
-	data, info, err := readBoundedRegularAt(nil, path, limit)
-	return data, info != nil, err
-}
-
 // readBoundedRegularAt uses path only for diagnostics when parent is supplied.
 // A nil file info without an error means the named entry was observed absent.
 func readBoundedRegularAt(parent *os.File, path string, limit int64) ([]byte, fs.FileInfo, error) {
@@ -216,7 +202,7 @@ func readBoundedRegularAt(parent *os.File, path string, limit int64) ([]byte, fs
 
 // acquireHomeLock opens the existing user home directory without following a symlink, verifies ownership and
 // permissions, and acquires a nonblocking exclusive flock on it.
-func acquireHomeLock(home, gatewayHome string, anchors ...*configanchor.Anchor) (*homeLock, error) {
+func acquireHomeLock(home string, anchors ...*configanchor.Anchor) (*homeLock, error) {
 	lockFail := func(op string, err error) (*homeLock, error) {
 		return nil, &prefixedPathError{prefix: diagLockPrefix, err: &fs.PathError{Op: op, Path: home, Err: err}}
 	}
@@ -243,8 +229,7 @@ func acquireHomeLock(home, gatewayHome string, anchors ...*configanchor.Anchor) 
 		}
 		return lockFail("lock", err)
 	}
-	file := anchor.Home()
-	st, err := fstatFile(file)
+	_, err := fstatFile(anchor.Home())
 	if err != nil {
 		unlockErr := anchor.UnlockHome()
 		if owns {
@@ -252,7 +237,7 @@ func acquireHomeLock(home, gatewayHome string, anchors ...*configanchor.Anchor) 
 		}
 		return lockFail("verify", errors.Join(err, unlockErr))
 	}
-	return &homeLock{file: file, home: home, gatewayHome: gatewayHome, id: identityOf(&st), anchor: anchor, ownAnchor: owns}, nil
+	return &homeLock{home: home, anchor: anchor, ownAnchor: owns}, nil
 }
 
 // releaseHomeLock marks the lock released, unlocks the flock on the descriptor that took it and then closes that
@@ -262,10 +247,6 @@ func acquireHomeLock(home, gatewayHome string, anchors ...*configanchor.Anchor) 
 // flock at once. A failed unlock is returned with its cause, because the lock may then still be held.
 func releaseHomeLock(lock *homeLock) error {
 	if lock == nil {
-		return nil
-	}
-	lock.released.Store(true)
-	if lock.file == nil {
 		return nil
 	}
 	err := lock.anchor.UnlockHome()
@@ -278,191 +259,22 @@ func releaseHomeLock(lock *homeLock) error {
 	return nil
 }
 
-// revalidateHomeLock verifies that lock is still active, matches home and gatewayHome, and refers to the same
-// live directory inode with trusted ownership and permissions.
-func revalidateHomeLock(lock *homeLock, home, gatewayHome string) bool {
-	if lock == nil || lock.released.Load() || lock.file == nil {
-		return false
-	}
-	if lock.home != home || lock.gatewayHome != gatewayHome {
-		return false
-	}
-	heldSt, err := fstatFile(lock.file)
-	if err != nil || heldSt.Nlink == 0 || identityOf(&heldSt) != lock.id {
-		return false
-	}
-	if checkOwned(&heldSt, home, "home directory", unix.S_IFDIR) != nil {
-		return false
-	}
-	return lock.anchor.HomeMatches()
-}
-
 // homeLockBusy reports whether err is a nonblocking home lock attempt that found the lock held.
 func homeLockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }
 
-// publishImagesAt classifies both launchers before creating either requested image. Every commit guard compares the
-// selected registry paths and the registries with the observations admitted under the home lock, then the history
-// veto, both launcher roles, the runtime residue and the bindings; it never takes a new baseline. A launcher this call
-// found or created must keep its identity until the breadcrumb commits. The returned check revalidates the settled
-// inputs before a breadcrumb commit.
-func publishImagesAt(ctx context.Context, lock *homeLock, resolver paths.Resolver, images []Image, count int) (func() error, error) {
-	anchor := lock.anchor
-	evidence := admittedEvidence{resolver: resolver, anchor: anchor, registries: lock.registries, pinned: true}
-	if err := evidence.check(ctx); err != nil {
-		return nil, err
-	}
-	settled := make(map[string]identity, len(images))
-	guard := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := evidence.check(ctx); err != nil {
-			return err
-		}
-		gateway := anchor.LegacyGateway()
-		st, err := fstatFile(gateway)
-		if err != nil {
-			return err
-		}
-		if err := checkOwned(&st, lock.gatewayHome, "launcher directory", unix.S_IFDIR); err != nil {
-			return err
-		}
-		for _, img := range images {
-			want, ok := settled[img.Path]
-			if !ok {
-				continue
-			}
-			if err := checkSettledLauncher(gateway, img, want); err != nil {
-				return err
-			}
-		}
+// CheckLegacyLauncherDirectory verifies the legacy launcher parent when it exists, without creating it.
+func CheckLegacyLauncherDirectory(anchor *configanchor.Anchor) error {
+	if anchor == nil || anchor.LegacyGateway() == nil {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	dir := anchor.LegacyGatewayPath()
+	st, err := fstatFile(anchor.LegacyGateway())
+	if err == nil {
+		err = checkOwned(&st, dir, "launcher directory", unix.S_IFDIR)
 	}
-	if err := anchor.InitializeLegacyGateway(); err != nil {
-		return nil, publishFailure(images[0].Path, err)
+	if err == nil {
+		return nil
 	}
-	if err := guard(); err != nil {
-		return nil, publishFailure(images[0].Path, err)
-	}
-	gateway := anchor.LegacyGateway()
-	var pending []Image
-	for i, img := range images {
-		if filepath.Dir(img.Path) != lock.gatewayHome {
-			return nil, publishFailure(img.Path, errors.New("unexpected launcher directory"))
-		}
-		found, err := inspectLauncher(gateway, img)
-		if err != nil {
-			return nil, publishFailure(img.Path, err)
-		}
-		if found {
-			id, err := entryIdentity(gateway, filepath.Base(img.Path))
-			if err != nil {
-				return nil, publishFailure(img.Path, err)
-			}
-			settled[img.Path] = id
-		} else if i < count {
-			pending = append(pending, img)
-		}
-	}
-	if len(pending) != 0 {
-		if err := createLaunchers(ctx, gateway, pending, guard, settled); err != nil {
-			return nil, err
-		}
-	}
-	verifySettled := func() error {
-		if err := guard(); err != nil {
-			return err
-		}
-		for i, img := range images {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := checkLauncher(gateway, img, i < count); err != nil {
-				return err
-			}
-		}
-		return anchor.Check()
-	}
-	if err := verifySettled(); err != nil {
-		return nil, err
-	}
-	return verifySettled, nil
-}
-
-// checkSettledLauncher requires the exact trusted image of img at the identity observed when it was found or created.
-func checkSettledLauncher(gateway *os.File, img Image, want identity) error {
-	found, err := inspectLauncher(gateway, img)
-	if err == nil && !found {
-		err = fs.ErrNotExist
-	}
-	if err != nil {
-		return publishFailure(img.Path, err)
-	}
-	id, err := entryIdentity(gateway, filepath.Base(img.Path))
-	if err != nil {
-		return publishFailure(img.Path, err)
-	}
-	if id != want {
-		return publishFailure(img.Path, configanchor.ErrChanged)
-	}
-	return nil
-}
-
-func checkLauncher(gateway *os.File, img Image, required bool) error {
-	found, err := inspectLauncher(gateway, img)
-	if err == nil && !found && required {
-		err = fs.ErrNotExist
-	}
-	if err != nil {
-		return publishFailure(img.Path, err)
-	}
-	return nil
-}
-
-// createLaunchers creates each pending launcher exclusively. The test hook for the create boundary runs before the
-// final commit checks, so the guard (admitted evidence, both launcher roles and bindings) is the last check before
-// the link. An exact image another writer linked first is accepted unchanged; anything else at the name refuses.
-func createLaunchers(ctx context.Context, gateway *os.File, pending []Image, guard func() error, settled map[string]identity) error {
-	dir, err := atomicfile.DupDir(gateway)
-	if err != nil {
-		return publishFailure(pending[0].Path, err)
-	}
-	defer func() { _ = dir.Close() }()
-	for _, img := range pending {
-		hook, _ := ctx.Value(beforeLauncherCreateKey{}).(func(string))
-		beforeCommit := func() error {
-			if hook != nil {
-				call := hook
-				hook = nil // A retried commit must not invoke the hook again.
-				call(img.Path)
-			}
-			return nil
-		}
-		err := dir.CreateExclusive(filepath.Base(img.Path), img.Data, img.Mode, atomicfile.Guarded(guard), atomicfile.BeforeCommit(beforeCommit))
-		if errors.Is(err, fs.ErrExist) {
-			if _, cleanupFailed := errors.AsType[*atomicfile.StageCleanupError](err); cleanupFailed {
-				return publishFailure(img.Path, err)
-			}
-			if err := checkLauncher(gateway, img, true); err != nil {
-				return err
-			}
-		} else if err != nil {
-			return publishFailure(img.Path, err)
-		}
-		id, err := entryIdentity(gateway, filepath.Base(img.Path))
-		if err != nil {
-			return publishFailure(img.Path, err)
-		}
-		settled[img.Path] = id
-		if err := gateway.Sync(); err != nil {
-			return publishFailure(img.Path, err)
-		}
-		if err := guard(); err != nil {
-			return publishFailure(img.Path, err)
-		}
-	}
-	return nil
+	target := filepath.Join(dir, commandLauncherName)
+	return &prefixedPathError{prefix: "cannot publish model-gateway command launcher at ", err: &fs.PathError{Op: "publish", Path: target, Err: err}}
 }

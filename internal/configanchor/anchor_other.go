@@ -34,6 +34,9 @@ func Observe(string) (*Anchor, error) { return nil, errors.ErrUnsupported }
 func (*Anchor) Check() error { return errors.ErrUnsupported }
 
 // LockHome is unsupported on this platform.
+// CheckHomeTrust returns errors.ErrUnsupported when a home cannot be observed.
+func (*Anchor) CheckHomeTrust(bool) error { return errors.ErrUnsupported }
+
 func (*Anchor) LockHome(bool) error { return errors.ErrUnsupported }
 
 // PinLink is unsupported on this platform.

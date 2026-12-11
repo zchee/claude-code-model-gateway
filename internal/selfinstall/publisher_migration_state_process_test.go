@@ -20,8 +20,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -183,7 +185,6 @@ func TestPublisherMigrationState(t *testing.T) {
 			cpeTAge(t, h.root)
 			before := cpeTTree(t, h.root)
 			resolver := h.resolver()
-			p := h.publication()
 
 			allowed, err := cpeTEligibleCall(t, resolver)
 			switch tt.outcome {
@@ -196,7 +197,7 @@ func TestPublisherMigrationState(t *testing.T) {
 				ran := false
 				werr := cpeTWithEligibleHomeCall(t, t.Context(), resolver, func(ctx context.Context) error {
 					ran = true
-					return cpeTPublishCommandCall(t, ctx, resolver, p)
+					return cpeTInitializeGoState(ctx, resolver)
 				})
 				if ran {
 					t.Errorf("WithEligibleHome() ran publication on an ineligible home")
@@ -216,7 +217,7 @@ func TestPublisherMigrationState(t *testing.T) {
 				ran := false
 				werr := cpeTWithEligibleHomeCall(t, t.Context(), resolver, func(ctx context.Context) error {
 					ran = true
-					return cpeTPublishCommandCall(t, ctx, resolver, p)
+					return cpeTInitializeGoState(ctx, resolver)
 				})
 				if ran || werr == nil {
 					t.Errorf("WithEligibleHome() ran=%v err=%v; want no run and an error", ran, werr)
@@ -229,24 +230,8 @@ func TestPublisherMigrationState(t *testing.T) {
 				}
 				cpeTUnchanged(t, "Eligible() allowed", h.root, before)
 
-				images, rerr := PublisherFiles(p)
-				if rerr != nil {
-					t.Fatalf("PublisherFiles() = %v; want nil", rerr)
-				}
-				wantPaths := []string{h.launcher, h.updater}
-				var gotPaths []string
-				for _, img := range images {
-					gotPaths = append(gotPaths, img.Path)
-					if img.Mode != 0o600 {
-						t.Errorf("PublisherFiles() image %s mode = %v; want 0600", img.Path, img.Mode)
-					}
-				}
-				if diff := gocmp.Diff(wantPaths, gotPaths); diff != "" {
-					t.Errorf("PublisherFiles() paths with uninstalled Go plugin (-want +got):\n%s", diff)
-				}
-
 				if werr := cpeTWithEligibleHomeCall(t, t.Context(), resolver, func(ctx context.Context) error {
-					return cpeTPublishCommandCall(t, ctx, resolver, p)
+					return cpeTInitializeGoState(ctx, resolver)
 				}); werr != nil {
 					t.Fatalf("WithEligibleHome(PublishCommand) = %v; want nil", werr)
 				}
@@ -258,13 +243,9 @@ func TestPublisherMigrationState(t *testing.T) {
 					}
 					return r
 				}
-				gotLauncher, ok := after[rel(h.launcher)]
-				if !ok {
-					t.Fatalf("command launcher %s was not published", h.launcher)
-				}
-				if gotLauncher.Mode != images[0].Mode || gotLauncher.Digest != sinsTDigest(images[0].Data) {
-					t.Errorf("published launcher = mode %v digest %s; want mode %v digest %s",
-						gotLauncher.Mode, gotLauncher.Digest, images[0].Mode, sinsTDigest(images[0].Data))
+				hlrTCheckInitialized(t, h)
+				if _, exists := after[rel(h.launcher)]; exists {
+					t.Errorf("command launcher %s was created", h.launcher)
 				}
 				if prevBC, hadBC := before[rel(h.breadcrumb)]; hadBC {
 					if diff := gocmp.Diff(prevBC, after[rel(h.breadcrumb)]); diff != "" {
@@ -373,7 +354,7 @@ func pmsTRunConcurrentContenders(t *testing.T) {
 	go func() {
 		parentDone <- cpeTWithEligibleHomeCall(t, t.Context(), h.resolver(), func(ctx context.Context) error {
 			pubRan.Store(true)
-			return cpeTPublishCommandCall(t, ctx, h.resolver(), h.publication())
+			return cpeTInitializeGoState(ctx, h.resolver())
 		})
 	}()
 	timer := time.NewTimer(cpeTContenderLimit)
@@ -401,27 +382,15 @@ func pmsTRunConcurrentContenders(t *testing.T) {
 	}
 
 	if err := cpeTWithEligibleHomeCall(t, t.Context(), h.resolver(), func(ctx context.Context) error {
-		return cpeTPublishCommandCall(t, ctx, h.resolver(), h.publication())
+		return cpeTInitializeGoState(ctx, h.resolver())
 	}); err != nil {
 		t.Fatalf("WithEligibleHome(PublishCommand) after holder exited = %v; want nil", err)
 	}
-	images, err := PublisherFiles(h.publication())
-	if err != nil {
-		t.Fatalf("PublisherFiles() = %v", err)
+	hlrTCheckInitialized(t, h)
+	if _, err := os.Lstat(h.launcher); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("command launcher %s = %v; want absent", h.launcher, err)
 	}
 	after := cpeTTree(t, h.root)
-	rel, err := filepath.Rel(h.root, h.launcher)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := after[rel]
-	if !ok {
-		t.Fatalf("published launcher %s missing after holder release", h.launcher)
-	}
-	if got.Mode != images[0].Mode || got.Digest != sinsTDigest(images[0].Data) {
-		t.Errorf("published launcher after release = mode %v digest %s; want mode %v digest %s",
-			got.Mode, got.Digest, images[0].Mode, sinsTDigest(images[0].Data))
-	}
 	// Verify no stray staging or lock files remain under h.home.
 	for entry := range after {
 		if strings.Contains(entry, ".tmp") || strings.Contains(entry, ".lock") {

@@ -37,11 +37,8 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/claude-model-gateway/internal/cli"
-	"github.com/zchee/claude-model-gateway/internal/cli/version"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
-	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 const configLinkPriorStable = "#!/bin/sh\n[ \"$1\" = version ] || exit 2\nprintf '%s\\n' '0.9.0'\n"
@@ -425,41 +422,26 @@ func TestConfigLinkRegistryDescendants(t *testing.T) {
 				t.Run(topologyName, func(t *testing.T) {
 					linked := topology.linked
 					f := newConfigLinkHome(t, linked)
-					plugin := f.installManifest(t)
-					code, out, stderr := f.run(t.Context(), "hook", "session-start")
-					configLinkSuccess(t, code, out, stderr)
+					f.installManifest(t)
 					breadcrumb := filepath.Join(f.physical, "toolshed", "registry", "model-gateway.json")
-					if err := os.Remove(breadcrumb); err != nil {
-						t.Fatal(err)
-					}
+					body := fmt.Sprintf(`{"schemaVersion":1,"name":"model-gateway","capabilities":["model-catalog"],"catalog":{"path":%q,"schemaVersion":4}}`, filepath.Join(f.logicalGoGateway(), "catalog.json"))
+					configLinkWrite(t, breadcrumb, body, 0o600)
 					leaf := filepath.Join(f.physical, tt.leaf)
 					destination := filepath.Join(f.base, "registry-destination")
 					configLinkMove(t, leaf, destination)
 					configLinkSymlink(t, destination, leaf)
-					before := configLinkSnapshot(t, destination)
-					logicalLeaf := filepath.Join(f.config, tt.leaf)
-					code, out, stderr = f.run(t.Context(), "hook", "session-start")
-					if code != 1 || out != "" || stderr != "model-gateway: cannot publish "+logicalLeaf+".\n" {
-						t.Errorf("hook exit=%d stdout=%q stderr=%q; want publication refusal", code, out, stderr)
+					before := configLinkRefusalSnapshot(t, f)
+					code, out, stderr := f.run(t.Context(), "hook", "session-start")
+					if code != 0 || out != "" || stderr != "" {
+						t.Errorf("hook exit=%d stdout=%q stderr=%q; want silent success", code, out, stderr)
 					}
-					p := f.process()
-					resolver := paths.New(p.Lookup, p.Home, p.Cwd)
-					manifest := configLinkFile(t, filepath.Join(plugin, ".claude-plugin", "plugin.json"), 0o600)
-					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-					defer cancel()
-					err := selfinstall.WithEligibleHome(ctx, resolver, func(ctx context.Context) error {
-						_, err := selfinstall.PublishSessionStart(ctx, resolver, selfinstall.Publication{Home: f.home, Version: version.String(), PluginRoot: plugin, Manifest: []byte(manifest), CatalogPath: filepath.Join(f.logicalGoGateway(), "catalog.json")})
-						return err
-					})
-					if pe, ok := errors.AsType[*fs.PathError](err); !ok || pe.Path != logicalLeaf {
-						t.Errorf("publication error=%v; want exact refused PathError component %s", err, logicalLeaf)
+					_, out, stderr = f.run(t.Context(), "doctor")
+					if strings.Contains(out+stderr, "retired compatibility file") {
+						t.Errorf("doctor reported a breadcrumb behind a descendant symlink: stdout=%q stderr=%q", out, stderr)
 					}
-					configLinkUnchanged(t, destination, before)
-					rel, err := filepath.Rel(leaf, breadcrumb)
-					if err != nil || !filepath.IsLocal(rel) {
-						t.Fatalf("fixture breadcrumb does not lie under link: %v", err)
+					if diff := gocmp.Diff(before, configLinkRefusalSnapshot(t, f), gocmp.AllowUnexported(configLinkTreeEntry{})); diff != "" {
+						t.Errorf("hook or doctor changed the fixture (-before +after):\n%s", diff)
 					}
-					configLinkAbsent(t, filepath.Join(destination, rel))
 				})
 			}
 		})

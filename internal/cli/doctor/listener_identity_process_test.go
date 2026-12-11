@@ -46,7 +46,6 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-model-gateway/internal/ownership"
 	"github.com/zchee/claude-model-gateway/internal/procinfo"
-	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
 
 // The rows in this file and in the listener tables of legacy_matrix_process_test.go and
@@ -2512,11 +2511,8 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			w := docLstTArrange(t, docLstTSceneOf(docLstTUnknown, docLstTNoJournal))
-			images, err := selfinstall.PublisherFiles(selfinstall.Publication{Home: w.f.home, Version: docCliTVersion})
-			if err != nil || len(images) < 2 {
-				t.Fatalf("fixture error: the publisher's launcher images: %d images, %v", len(images), err)
-			}
 			var reported []string
+			var retired []docLstTLine
 			for i, kind := range tt.launchers {
 				path := filepath.Join(w.f.legacyHome, [...]string{"model-gateway.js", "update.js"}[i])
 				switch kind {
@@ -2524,8 +2520,14 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 					docCliTWriteFile(t, path, string(nodeImages[i]), 0o600)
 					reported = append(reported, path)
 				case "trampoline":
-					docCliTWriteFile(t, path, string(images[i].Data), images[i].Mode)
-					if err := os.Chmod(path, images[i].Mode); err != nil {
+					role := [...]string{"command", "update"}[i]
+					image, err := os.ReadFile(filepath.Join("..", "..", "selfinstall", "testdata", "go-0.57.0-"+role+"-launcher.js"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					docCliTWriteFile(t, path, string(image), 0o600)
+					retired = append(retired, docLstTLine{docLstTLog, fmt.Sprintf("%q is a retired compatibility file; you can delete it once no settings file names it.", path)})
+					if err := os.Chmod(path, 0o600); err != nil {
 						t.Fatalf("fixture error: chmod %s: %v", path, err)
 					}
 				}
@@ -2552,6 +2554,7 @@ func TestDoctorReportsLegacyInstallationResidue(t *testing.T) {
 			launchers, each := docLstTLauncherFamily(reported)
 			e := w.facts().expect(docLstTCell{code: 0}).also(launchers).also(docLstTHookFamilies(files[tt.legacyHook], docLstTLegacyHookCommand(w.f.legacyHome))...)
 			e.present = append(e.present, each...)
+			e.present = append(e.present, retired...)
 			docLstTAssert(t, res, e)
 		})
 	}

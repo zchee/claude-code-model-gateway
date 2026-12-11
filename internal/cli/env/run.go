@@ -108,8 +108,8 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 	if err != nil {
 		return fail(1, err)
 	}
-	// Verify installation eligibility before inspecting settings, and publish before any wiring mutation.
-	if err := ensureCommandPublished(ctx, call, remove, scope, projDir, stateDir); err != nil {
+	// Verify installation eligibility before inspecting or changing settings.
+	if err := prepareWiringState(ctx, call, remove, scope, projDir, stateDir); err != nil {
 		if cmdctx.WriteLegacyRefusal(streams.Error, err) {
 			return 1
 		}
@@ -440,22 +440,14 @@ func hasRemovalTarget(resolver paths.Resolver, scope, projDir string) (bool, err
 	return true, nil
 }
 
-func ensureCommandPublished(ctx context.Context, call cmdctx.Call, remove bool, scope, projDir, stateDir string) error {
+func prepareWiringState(ctx context.Context, call cmdctx.Call, remove bool, scope, projDir, stateDir string) error {
 	return selfinstall.WithEligibleHome(ctx, call.Paths, func(ctx context.Context) error {
 		if remove {
 			if hasTarget, err := hasRemovalTarget(call.Paths, scope, projDir); err != nil || !hasTarget {
 				return err
 			}
 		}
-		home, err := call.Paths.HomeDir()
-		if err != nil {
-			return err
-		}
-		var ver string
-		if call.Version != nil {
-			ver = call.Version()
-		}
-		if err := selfinstall.PublishCommand(ctx, call.Paths, selfinstall.Publication{Home: home, Version: ver}); err != nil {
+		if err := selfinstall.CheckAdmittedMaintenance(ctx); err != nil {
 			return err
 		}
 		if remove {

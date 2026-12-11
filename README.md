@@ -56,7 +56,9 @@ The repository ships a Claude Code plugin marketplace (`.claude-plugin/marketpla
 - `plugin/hooks/hooks.json` & `plugin/hooks/session-start.sh`: runs `model-gateway hook session-start` on `SessionStart` when `HOME` is a clean absolute path and the wrapper finds a regular executable at the expected path. Otherwise its JSON notice says `Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built.`
 - `plugin/skills/model-gateway/SKILL.md`: operator guidance for setup, sign-in, model routing, and troubleshooting.
 
-Node state stays in `~/.claude/model-gateway`. On an eligible home, `setup` publishes `~/.claude/model-gateway/model-gateway.js`. The session-start hook publishes that launcher and `~/.claude/model-gateway/update.js`, both of which call the Go binary in the separate install directory. With a valid `model-gateway` manifest matching the running version, the hook also publishes `~/.claude/toolshed/registry/model-gateway.json` with the effective Go catalog path. Consumers that hard-code the old catalog path will not follow it. Old Go binaries and hooks pointing to `~/.claude/model-gateway/bin/model-gateway` are not owned by the current installation.
+Node state stays in `~/.claude/model-gateway`. Run operator commands directly with the stable Go binary at `~/.claude/claude-model-gateway/bin/model-gateway`. To upgrade without changing recorded wiring, run `setup --preserve-wiring` on the newly built binary instead of using the old updater.
+
+Go no longer creates `~/.claude/model-gateway/model-gateway.js`, `~/.claude/model-gateway/update.js`, or `~/.claude/toolshed/registry/model-gateway.json`. `doctor` identifies retired Go compatibility files; nothing deletes them automatically. Before removing a retired file, switch any callers to the stable Go binary and check that no settings file names it. `doctor` cannot check unregistered projects. The supported `catalog.json` stays in the effective Go state directory. Old Go binaries and hooks pointing to `~/.claude/model-gateway/bin/model-gateway` are not owned by the current installation.
 
 On macOS these operations support one caller-owned link at `~/.claude` to a caller-owned directory. Both routes must pass the ownership and POSIX mode checks; ACL grants are not evaluated. Do not administer the same target concurrently through different homes.
 
@@ -79,7 +81,7 @@ On macOS these operations support one caller-owned link at `~/.claude` to a call
 | `migrate (--start \| --keep-stopped \| --rollback) [--sessions-closed]` | Unavailable. Valid invocations exit 1 without changing the installation. |
 | `shadow (preflight \| report)` | Inspect the proposed shadow resources or evaluate an existing evidence file; neither command starts a gateway. |
 | `readiness-gate` | Internal hook command reading JSON hook input on stdin and restoring readiness within bounded deadlines. |
-| `hook session-start` | Internal plugin hook publisher for compatibility launchers and breadcrumb metadata. |
+| `hook session-start` | Read-only installation eligibility check invoked by the plugin; silent on success. |
 | `serve-shim` / `serve-worker` | Foreground supervisor and request worker entrypoints. |
 | `version` / `completions` | Print build version or shell completion scripts. |
 

@@ -59,6 +59,19 @@ func CheckAdmittedEvidence(ctx context.Context) error {
 	return e.check(ctx)
 }
 
+// CheckAdmittedMaintenance rechecks pinned evidence and the existing legacy launcher directory
+// before a Go maintenance effect.
+func CheckAdmittedMaintenance(ctx context.Context) error {
+	if err := CheckAdmittedEvidence(ctx); err != nil {
+		return err
+	}
+	evidence, ok := ctx.Value(evidenceKey{}).(admittedEvidence)
+	if !ok {
+		return nil
+	}
+	return CheckLegacyLauncherDirectory(evidence.anchor)
+}
+
 // check repeats the admission decision against the admitted observations. The history decision is a permit or veto
 // re-evaluated on the retained legacy directory: a veto or an observation error refuses, and a change between two
 // permitting histories is not detected.
@@ -160,15 +173,13 @@ func InitializeAdmittedState(ctx context.Context, resolver paths.Resolver) error
 	if anchor == nil || anchor.Gateway() != nil {
 		return ctx.Err()
 	}
-	return initializeHome(ctx, anchor, &resolver, true, false)
+	return initializeHome(ctx, anchor, &resolver)
 }
 
-// BootstrapHome observes the home for ensure, which publishes the compatibility launchers, and establishes the
-// observation it keeps across the state lifecycle wait. It decides the legacy evidence read-only and creates, under a
-// short home lock with eligibility repeated under that lock, the compatibility directory when it is absent and the Go
-// gateway directory when it is absent and is the operation's state directory. The lifecycle lock rechecks the
-// retained observation while it waits, so a directory a cooperating command creates later would refuse the wait;
-// creating them here, before the observation is retained, keeps cooperating commands from changing it.
+// BootstrapHome observes the home for ensure and establishes the observation it keeps across the state lifecycle
+// wait. It decides the legacy evidence read-only and creates the missing Go gateway directory when it holds the
+// operation's state, under a short home lock with eligibility repeated under that lock. The lifecycle lock rechecks
+// the retained observation while it waits, so a directory a cooperating command creates later would refuse the wait.
 //
 // Until the observation is retained nothing has been done with it, so a busy home lock, or a changed-binding error
 // from the observation, from the read-only eligibility decision or from the locked initialization, is retried with a
@@ -238,10 +249,9 @@ func bootstrapHome(ctx context.Context, resolver paths.Resolver, installsGateway
 		scoped := configanchor.With(ctx, anchor)
 		_, err = eligibleAt(scoped, resolver, anchor)
 		if err == nil {
-			needGo := (installsGateway || state == anchor.GatewayPath()) && anchor.Gateway() == nil
-			needLegacy := anchor.LegacyGateway() == nil
-			if needGo || needLegacy {
-				err = initializeHome(scoped, anchor, &resolver, needGo, needLegacy)
+			// Only creating missing Go state needs the short home lock; an absent legacy directory stays absent.
+			if (installsGateway || state == anchor.GatewayPath()) && anchor.Gateway() == nil {
+				err = initializeHome(scoped, anchor, &resolver)
 			}
 			if err == nil {
 				return scoped, func() { _ = anchor.Close() }, nil

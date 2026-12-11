@@ -28,8 +28,8 @@ import (
 // AnchorChangedDiagnostic is the stderr line for a changed configuration anchor during session start.
 const AnchorChangedDiagnostic = "model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.\n"
 
-// Run validates the hook arguments and invokes the guarded publisher once.
-func Run(ctx context.Context, args []string, publish func(context.Context) (string, error), stderr io.Writer) int {
+// Run validates the hook arguments and checks installation eligibility without writing state.
+func Run(ctx context.Context, args []string, check func(context.Context) (string, error), stderr io.Writer) int {
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -37,11 +37,11 @@ func Run(ctx context.Context, args []string, publish func(context.Context) (stri
 		_, _ = io.WriteString(stderr, "usage: model-gateway hook session-start\n")
 		return 2
 	}
-	if publish == nil {
+	if check == nil {
 		_, _ = io.WriteString(stderr, "model-gateway: cannot publish.\n")
 		return 1
 	}
-	path, err := publish(ctx)
+	path, err := check(ctx)
 	if err == nil {
 		return 0
 	}

@@ -46,12 +46,12 @@ spelling or filesystem identity:
 `version`, raw completion generation and `migrate` do not consume state.
 
 For a working Node installation, keep using the Node plugin and its own commands (see "Moving from the Node plugin").
-Node state stays in `~/.claude/model-gateway`. On an eligible Go home, the compatibility files
-`~/.claude/model-gateway/model-gateway.js` and `~/.claude/model-gateway/update.js` execute the stable Go binary
-in `~/.claude/claude-model-gateway/bin`, not an adjacent binary. The command launcher forwards its arguments;
-`update.js` ignores caller arguments and runs `setup --preserve-wiring`. Use the stable Go binary for operator
-commands. An old Go binary or readiness hook pointing to `~/.claude/model-gateway/bin/model-gateway` is not
-owned by the current installation. The exact Node hook command is `node "<expanded home>/.claude/model-gateway/model-gateway.js" readiness-gate` with type `command` and no `args` member.
+Node state stays in `~/.claude/model-gateway`. Run operator commands directly with the stable Go binary
+in `~/.claude/claude-model-gateway/bin`. To upgrade without changing recorded wiring, run `setup --preserve-wiring`
+on the newly built binary instead of using `~/.claude/model-gateway/update.js`. An old Go binary or readiness
+hook pointing to `~/.claude/model-gateway/bin/model-gateway` is not owned by the current installation. The
+exact Node hook command is `node "<expanded home>/.claude/model-gateway/model-gateway.js" readiness-gate` with
+type `command` and no `args` member.
 
 ## First-time setup
 
@@ -123,39 +123,34 @@ picker cache: wiring and new model rows still need a full restart of Claude Code
 
 ### What the plugin's own SessionStart hook does
 
-The plugin's hook only publishes files. The shell wrapper requires a clean absolute `HOME` and a regular
-executable at the expected path. Otherwise it prints one JSON notice and exits 0:
+The plugin's hook is a read-only installation eligibility check. The shell wrapper requires a clean absolute
+`HOME` and a regular executable at the expected path. Otherwise it prints one JSON notice and exits 0:
 `Model Gateway binary is missing. Build claude-model-gateway from a local checkout as the README section Installation and Quick Start shows, then run its setup command through the full path of the binary you built.`
-If the home uses Node, keep using Node rather than following the fresh-install guidance. When the wrapper runs
-the Go hook, it checks eligibility, creates missing compatibility launchers and publishes the Sidequest
-breadcrumb when it has a valid `model-gateway` manifest matching the running version. Matching launchers and
-newer-schema breadcrumbs are left alone. Conflicting launcher bytes or permissions cause a refusal rather than
-replacement. The two launcher files are not published as a pair: a refusal can leave an already created
-launcher in place, but does not update the breadcrumb. The breadcrumb names `catalog.json` in the effective
-Go state directory; a consumer that hard-codes the old path will not follow it. On success the hook exits 0
-with no output. It never starts or recovers the gateway, wires a project, discovers models or changes an endpoint.
+If the home uses Node, keep using Node rather than following the fresh-install guidance. On an eligible Go
+home the hook exits 0 with no output. It does not load the plugin manifest, write files, start or recover the
+gateway, wire a project, discover models, or change an endpoint.
 
-SessionStart admission and publication errors go to stderr and exit 1. Common diagnostics:
+SessionStart admission errors go to stderr and exit 1. Common diagnostics:
 
 - `model-gateway: legacy installation detected; keep using the Node plugin.`: Node evidence or a readable
-  unfinished or rolled-back journal blocks publication. When followed by a `model-gateway: cause:` line, read it
+  unfinished or rolled-back journal blocks admission. When followed by a `model-gateway: cause:` line, read it
   for the first finding. If it reports more causes, use `model-gateway doctor` to inspect the evidence it can read.
   If either registry path fails to resolve, doctor lists no registry causes. A registration can still block
-  publication if its install path is missing. Keep using Node if installed and leave the files unchanged.
+  admission if its install path is missing. Keep using Node if installed and leave the files unchanged.
 - `model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.`
-  The hook detected a change while publishing or checking an explicit state-directory override. This can happen
-  when another command creates a gateway directory during first use. The hook does not retry on its own.
+  The hook detected a change while checking the installation or an explicit state-directory override. This can
+  happen when another command creates a gateway directory during first use. The hook does not retry on its own.
   If initialization was the only change, retry once it finishes; otherwise inspect the directory layout first.
-- `model-gateway: cannot publish <path>.` (or `model-gateway: cannot publish.` if no path is available):
-  publication could not proceed. Possible causes include a busy home lock, malformed or unreadable migration
-  history, unknown launcher contents or unsafe permissions, or a failed write.
+- `model-gateway: cannot publish <path>.`: The hook could not verify the named path. This diagnostic does not
+  mean the hook tried to write. Inspect unreadable files, unknown launcher contents, and unsafe permissions
+  with `model-gateway doctor`.
 
-`setup`, `ensure` and the mutating `env` operations also check for a legacy installation. A committed
-migration journal does not override Node evidence or authorize replacing launchers.
-
-Superseded: the Node plugin's documentation said its SessionStart hook waited up to 12 seconds for the gateway
-and ran `ensure --quiet`. The Node hook itself only wrote the launchers and the breadcrumb, and the Go hook does
-not wait or run `ensure` either.
+`setup`, `ensure` and the mutating `env` operations also check for a legacy installation. A committed migration
+journal does not override Node evidence. Go no longer creates `~/.claude/model-gateway/model-gateway.js`,
+`~/.claude/model-gateway/update.js`, or `~/.claude/toolshed/registry/model-gateway.json`. `doctor` names retired
+Go compatibility files. Nothing deletes them automatically. Switch callers to the stable Go binary first and
+check that no settings file names a retired file before deleting it; unregistered projects cannot be checked
+by `doctor`. The supported `catalog.json` remains in the effective Go state directory.
 
 ## Readiness before a model request
 

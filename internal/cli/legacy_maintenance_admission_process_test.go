@@ -28,12 +28,12 @@ func TestMaintenanceChecksResidueBeforeInitializingDefaultState(t *testing.T) {
 		command string
 		legacy  bool
 	}{
-		"error: public setup sees only one legacy record":  {command: "setup", legacy: true},
-		"success: public setup reaches pre-fetch trap":     {command: "setup"},
-		"error: offline setup sees only one legacy record": {command: "offline setup", legacy: true},
-		"success: offline setup stages and starts":         {command: "offline setup"},
-		"error: wired ensure sees only one legacy record":  {command: "ensure", legacy: true},
-		"success: wired ensure reaches publication":        {command: "ensure"},
+		"error: public setup sees only one legacy record":               {command: "setup", legacy: true},
+		"success: public setup reaches pre-fetch trap":                  {command: "setup"},
+		"error: offline setup sees only one legacy record":              {command: "offline setup", legacy: true},
+		"success: offline setup stages and starts":                      {command: "offline setup"},
+		"error: wired ensure sees only one legacy record":               {command: "ensure", legacy: true},
+		"success: wired ensure initializes Go state without a launcher": {command: "ensure"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -81,13 +81,10 @@ func TestMaintenanceChecksResidueBeforeInitializingDefaultState(t *testing.T) {
 					t.Errorf("offline setup = (%d, %q, %q); stage=%d start=%t; want one stage and start", code, out, stderr, stages, started)
 				}
 			case "ensure":
-				// Publication is the first semantic maintenance write; requiring the actual
-				// new image avoids counting a temporary lock's directory mtime as progress.
-				if body := configLinkFile(t, launcher, 0o600); !strings.Contains(body, "const args = process.argv.slice(2);") {
-					t.Errorf("maintenance did not publish a command launcher: %q", body)
-				}
+				configLinkAbsent(t, f.gateway)
+				configLinkAbsent(t, filepath.Join(f.physical, "toolshed"))
 				if code != 1 || !strings.Contains(stderr, "claude-code-proxy is missing") {
-					t.Errorf("wired ensure = (%d, %q, %q); want publication then missing proxy", code, out, stderr)
+					t.Errorf("wired ensure = (%d, %q, %q); want maintenance then missing proxy", code, out, stderr)
 				}
 				if info, err := os.Stat(state); err != nil || !info.IsDir() {
 					t.Errorf("default Go state = %v, %v; want initialized directory", info, err)

@@ -38,39 +38,20 @@ func TestSessionStartRefusesExistingUpdaterBeforeCreatingCommand(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := cpeTNewHome(t)
 			sinsTMkdir(t, h.gatewayHome, 0o700)
-			r, p := h.resolver(), legacyTestPluginPublication(h)
-			var before map[string]cpeTEntry
-			var res SessionStartResult
-			// Admit and lock the clean home first. A writer ignoring the home flock leaves a conflicting
-			// updater before either publication slot is inspected, so the command must never be created.
-			err := WithEligibleHome(t.Context(), r, func(ctx context.Context) error {
-				h.place(t, h.updater, tt.updater)
-				cpeTAge(t, h.root)
-				before = cpeTTree(t, h.root)
-				var err error
-				res, err = PublishSessionStart(ctx, r, p)
-				return err
-			})
-			if before == nil {
-				t.Fatalf("clean home did not reach the publication callback: %v", err)
-			}
-			if err == nil || res.BreadcrumbWritten {
-				t.Errorf("publication = %+v, %v; want refusal and no breadcrumb", res, err)
+			h.place(t, h.updater, tt.updater)
+			before := cpeTTree(t, h.root)
+			err := CheckLegacy(t.Context(), h.resolver())
+			if tt.updater == cpeTNodeUpdater {
+				cpeTCheckRefusal(t, "CheckLegacy()", err)
+			} else {
+				h.checkInput(t, "CheckLegacy()", err, cpeTInputUpdater)
 			}
 			if _, err := os.Lstat(h.launcher); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("command launcher exists after updater conflict: lstat = %v", err)
+				t.Errorf("command launcher exists after updater refusal: lstat = %v", err)
 			}
-			cpeTUnchanged(t, "updater refusal before command publication", h.root, before)
+			cpeTUnchanged(t, "updater refusal", h.root, before)
 		})
 	}
-}
-
-func legacyTestPluginPublication(h *cpeTHome) Publication {
-	p := h.publication()
-	p.PluginRoot = filepath.Join(h.root, "plugin")
-	p.Manifest = []byte(`{"name":"model-gateway","version":"` + cpeTVersion + `"}`)
-	p.CatalogPath = filepath.Join(h.stateOverride, "catalog.json")
-	return p
 }
 
 func TestPublisherRefusesNodeEvidenceWithHistory(t *testing.T) {

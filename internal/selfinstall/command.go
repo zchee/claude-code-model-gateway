@@ -35,13 +35,28 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/paths"
 )
 
-// Pinned Node plugin images checked in under testdata.
+// Pinned Node and retired Go launcher images. Each is recognized only at its original name.
 var (
 	//go:embed testdata/node-command-launcher.js
 	nodeCommandLauncherImage []byte
 	//go:embed testdata/node-update-launcher.js
 	nodeUpdateLauncherImage []byte
+	//go:embed testdata/go-0.57.0-command-launcher.js
+	retiredCommandLauncherImage []byte
+	//go:embed testdata/go-0.57.0-update-launcher.js
+	retiredUpdateLauncherImage []byte
 )
+
+type launcherRole struct {
+	name          string
+	node, retired []byte
+}
+
+// Observe the command launcher before the updater, as in the original admission check.
+var launcherRoles = [...]launcherRole{
+	{name: commandLauncherName, node: nodeCommandLauncherImage, retired: retiredCommandLauncherImage},
+	{name: updateLauncherName, node: nodeUpdateLauncherImage, retired: retiredUpdateLauncherImage},
+}
 
 const (
 	legacyPluginID      = "model-gateway@eigenwise-toolshed"
@@ -53,14 +68,7 @@ const (
 	diagBusyPrefix    = "model-gateway publication is busy at "
 	diagLockPrefix    = "cannot lock model-gateway publication at "
 	diagReleasePrefix = "cannot release model-gateway publication at "
-	diagPublishPrefix = "cannot publish model-gateway command launcher at "
 )
-
-var errPublicationLockNotHeld = errors.New("model-gateway publication lock is not held")
-
-type homeLockKey struct{}
-
-type beforeLauncherCreateKey struct{}
 
 // beforeInitializeHomeLockKey carries a func() error that a short home initialization calls immediately before it
 // takes the home lock; a non-nil error ends the initialization without taking the lock.
@@ -143,14 +151,14 @@ func observeHome(resolver paths.Resolver) (*configanchor.Anchor, error) {
 // InitializeHome creates the missing default Go state directory under a temporary home lock. Eligibility is decided
 // again under that lock, before anything is created: with the registries of the admission ctx carries, or from the
 // observed legacy directory alone (history, both launchers and runtime residue) without one. It does not authorize
-// publication or installation and releases the lock before returning, so no lifecycle wait happens under it.
+// installation and releases the lock before returning, so no lifecycle wait happens under it.
 func InitializeHome(ctx context.Context, anchor *configanchor.Anchor) error {
-	return initializeHome(ctx, anchor, nil, true, false)
+	return initializeHome(ctx, anchor, nil)
 }
 
-// initializeHome creates the requested absent gateway directories through anchor under a short home lock, after
+// initializeHome creates the absent Go gateway directory through anchor under a short home lock, after
 // deciding eligibility under that lock. A nil resolver uses the admission ctx carries, if any.
-func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *paths.Resolver, goGateway, legacyGateway bool) (err error) {
+func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *paths.Resolver) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -165,7 +173,7 @@ func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *
 		}
 		return err
 	}
-	// A failed release is reported as the publication lock reports it and leads the join, so callers that print the
+	// A failed release is reported with the home lock diagnostic and leads the join, so callers that print the
 	// first message or the first path error keep it beside the operation's own error.
 	defer func() {
 		if unlockErr := anchor.UnlockHome(); unlockErr != nil {
@@ -186,13 +194,8 @@ func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *
 	} else if err := eligibleLegacyAt(ctx, anchor); err != nil {
 		return err
 	}
-	if goGateway && anchor.GoGateway() == nil {
+	if anchor.GoGateway() == nil {
 		if err := anchor.InitializeGoGateway(); err != nil {
-			return err
-		}
-	}
-	if legacyGateway && anchor.LegacyGateway() == nil {
-		if err := anchor.InitializeLegacyGateway(); err != nil {
 			return err
 		}
 	}
@@ -279,7 +282,7 @@ func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanch
 	return registries, nil
 }
 
-// WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
+// WithEligibleHome repeats eligibility under the home lock and holds it through the operation. The operation's
 // work must not outlive the call: the release is attempted once the operation and its deferred work have returned, on
 // every path that took the lock, a panic included. A release that fails on a returning path is reported first, joined
 // with the call's own error.
@@ -306,7 +309,7 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if err != nil {
 		return err
 	}
-	lock, err := acquireHomeLock(home, anchor.LegacyGatewayPath(), anchor)
+	lock, err := acquireHomeLock(home, anchor)
 	if err != nil {
 		return err
 	}
@@ -328,54 +331,15 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 	if operation == nil {
 		return errors.New("model-gateway: missing operation")
 	}
-	lock.registries = registries
 	ctx = configanchor.With(ctx, anchor)
 	ctx = context.WithValue(ctx, evidenceKey{}, admittedEvidence{resolver: resolver, anchor: anchor, registries: registries, pinned: true})
-	err = operation(context.WithValue(ctx, homeLockKey{}, lock))
-	if errors.Is(err, errPublicationLockNotHeld) || errors.Is(err, configanchor.ErrChanged) {
+	err = operation(ctx)
+	if errors.Is(err, configanchor.ErrChanged) {
 		return err
 	}
 	if checkErr := anchor.Check(); checkErr != nil {
 		return errors.Join(err, checkErr)
 	}
-	return err
-}
-
-// validatePublicationLock confirms ctx holds an active home publication lock for the resolved home and gateway home.
-func validatePublicationLock(ctx context.Context, resolver paths.Resolver, p Publication) (*homeLock, string, error) {
-	lock, ok := ctx.Value(homeLockKey{}).(*homeLock)
-	if !ok || lock == nil || lock.anchor == nil {
-		return nil, "", errPublicationLockNotHeld
-	}
-	home, err := resolver.HomeDir()
-	if err != nil {
-		return nil, "", errPublicationLockNotHeld
-	}
-	gatewayHome := lock.anchor.LegacyGatewayPath()
-	if p.Home != home || !revalidateHomeLock(lock, home, gatewayHome) {
-		return nil, "", errPublicationLockNotHeld
-	}
-	if err := lock.anchor.Check(); err != nil {
-		return nil, "", publishFailure(filepath.Join(gatewayHome, commandLauncherName), err)
-	}
-	return lock, gatewayHome, nil
-}
-
-// PublishCommand publishes only the shared renderer's command image while the matching home lock is held.
-func PublishCommand(ctx context.Context, resolver paths.Resolver, p Publication) error {
-	lock, gatewayHome, err := validatePublicationLock(ctx, resolver, p)
-	if err != nil {
-		return err
-	}
-	target := filepath.Join(gatewayHome, commandLauncherName)
-	images, err := PublisherFiles(p)
-	if err != nil {
-		return publishFailure(target, err)
-	}
-	if len(images) < 2 || images[0].Path != target || images[1].Path != filepath.Join(gatewayHome, updateLauncherName) {
-		return publishFailure(target, errors.New("unexpected launcher images"))
-	}
-	_, err = publishImagesAt(ctx, lock, resolver, images[:2], 1)
 	return err
 }
 
@@ -471,79 +435,54 @@ func summarizeRegistry(data []byte, path string) (legacyCauseSummary, error) {
 
 func inspectLegacyLaunchers(anchor *configanchor.Anchor) (legacyCauseSummary, error) {
 	var causes legacyCauseSummary
-	if anchor.LegacyGateway() == nil {
+	parent := anchor.LegacyGateway()
+	if parent == nil {
 		return causes, nil
 	}
-	home := filepath.Dir(filepath.Dir(anchor.LegacyGatewayPath()))
-	images, err := PublisherFiles(Publication{Home: home, Version: "0.0.0"})
-	if err != nil {
-		return causes, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
-	}
-	for _, img := range images {
-		if _, err := inspectLauncher(anchor.LegacyGateway(), img); err != nil {
-			if !errors.Is(err, migrate.ErrLegacy) {
-				return causes, err
-			}
-			causes.add(legacyCause{kind: legacyLauncher, path: img.Path})
+	for _, role := range launcherRoles {
+		path := filepath.Join(anchor.LegacyGatewayPath(), role.name)
+		kind, err := classifyLauncher(parent, path, role, "verify")
+		if err != nil {
+			return causes, err
+		}
+		switch kind {
+		case "node":
+			causes.add(legacyCause{kind: legacyLauncher, path: path})
+		case "unknown":
+			return causes, &fs.PathError{Op: "verify", Path: path, Err: errors.New("unrecognized launcher image")}
 		}
 	}
 	return causes, nil
 }
 
-// inspectLauncher accepts only absence or the exact trusted Go image for the requested role.
-func inspectLauncher(parent *os.File, img Image) (bool, error) {
-	data, info, err := readBoundedRegularAt(parent, img.Path, launcherReadLimit)
-	if err != nil {
-		return false, ensurePathError("verify", img.Path, err)
-	}
-	if info == nil {
-		return false, nil
-	}
-	nodeImage := nodeCommandLauncherImage
-	if filepath.Base(img.Path) == updateLauncherName {
-		nodeImage = nodeUpdateLauncherImage
-	}
+func classifyLauncher(parent *os.File, path string, role launcherRole, op string) (string, error) {
+	data, info, err := readBoundedRegularAt(parent, path, launcherReadLimit)
 	switch {
-	case bytes.Equal(data, nodeImage):
-		return false, &legacyInstallationError{first: legacyCause{kind: legacyLauncher, path: img.Path}}
-	case !bytes.Equal(data, img.Data):
-		return false, &fs.PathError{Op: "verify", Path: img.Path, Err: errors.New("unrecognized launcher image")}
-	case info.Mode() != img.Mode:
-		return false, &fs.PathError{Op: "verify", Path: img.Path, Err: fs.ErrPermission}
+	case err != nil:
+		return "", ensurePathError(op, path, err)
+	case info == nil:
+		return "", nil
+	case bytes.Equal(data, role.node):
+		return "node", nil
+	case !bytes.Equal(data, role.retired):
+		return "unknown", nil
+	case info.Mode() != 0o600:
+		return "", &fs.PathError{Op: op, Path: path, Err: fs.ErrPermission}
 	default:
-		return true, nil
+		return "retired", nil
 	}
 }
 
-// RecognizeLauncher reads the launcher at path as inspectLauncher does, without following a link, and says what it
-// holds: "node" for the pinned Node plugin image of its role, "trampoline" for the published Go launcher, "unknown" for
-// any other bytes, and "" when nothing is there. The role is the file name, model-gateway.js or update.js; any other
-// name is an error. It changes nothing, and eligibility does not use it.
+// RecognizeLauncher reads the old launcher without following its final entry. It returns "node" for the pinned
+// Node image of its role, "retired" for the exact retired Go file of its role, "unknown" for any other bytes,
+// and "" when absent. It changes nothing.
 func RecognizeLauncher(path string) (string, error) {
-	role, nodeImage := 0, nodeCommandLauncherImage
-	switch filepath.Base(path) {
-	case commandLauncherName:
-	case updateLauncherName:
-		role, nodeImage = 1, nodeUpdateLauncherImage
-	default:
-		return "", &fs.PathError{Op: "recognize", Path: path, Err: errors.New("not a launcher name")}
+	for _, role := range launcherRoles {
+		if filepath.Base(path) == role.name {
+			return classifyLauncher(nil, path, role, "recognize")
+		}
 	}
-	goImages, err := PublisherFiles(Publication{Home: "/", Version: "0.0.0"})
-	if err != nil || len(goImages) < 2 {
-		return "", &fs.PathError{Op: "recognize", Path: path, Err: cmp.Or(err, errors.New("missing renderer images"))}
-	}
-	data, found, err := readBoundedRegular(path, launcherReadLimit)
-	switch {
-	case err != nil:
-		return "", ensurePathError("recognize", path, err)
-	case !found:
-		return "", nil
-	case bytes.Equal(data, goImages[role].Data):
-		return "trampoline", nil
-	case bytes.Equal(data, nodeImage):
-		return "node", nil
-	}
-	return "unknown", nil
+	return "", &fs.PathError{Op: "recognize", Path: path, Err: errors.New("not a launcher name")}
 }
 
 // inspectRegistryJSON validates an installed_plugins.json payload, visiting rows of the exact legacy plugin.
@@ -704,12 +643,4 @@ func ensurePathError(op, path string, err error) error {
 		return err
 	}
 	return &fs.PathError{Op: op, Path: path, Err: err}
-}
-
-// publishFailure returns a diagnostic reporting failure to publish the command launcher at target.
-func publishFailure(target string, err error) error {
-	return &prefixedPathError{
-		prefix: diagPublishPrefix,
-		err:    &fs.PathError{Op: "publish", Path: target, Err: err},
-	}
 }

@@ -66,7 +66,6 @@ func WithLifecycle(ctx context.Context, lc Lifecycle) context.Context {
 }
 
 type setupConfig struct {
-	home       string
 	stateDir   string
 	publicPort uint16
 	proxyPort  uint16
@@ -88,10 +87,8 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 	}
 
 	call.Paths = call.Paths.WithStateDir(cfg.stateDir)
-	// The observation kept across the lifecycle wait is established, and the directories this command publishes
-	// into or keeps its default state in are created, under the short home lock before the wait.
-	// setup installs the stable binary into the Go gateway directory whatever the state directory is, so the
-	// bootstrap creates that directory too.
+	// Observe the home and initialize the Go gateway directory under the short home lock before the lifecycle wait.
+	// Setup installs the stable binary there even when the active state directory is elsewhere.
 	ctx, releaseHome, err := selfinstall.BootstrapInstallHome(ctx, call.Paths)
 	if err != nil {
 		// A failed release of the short home lock leads a joined error; print it with its other cause on one line.
@@ -130,7 +127,7 @@ func runLocked(
 	environ := callEnviron(call)
 	version := callVersion(call)
 
-	if err := installAndPublish(ctx, call, cfg.home, version, environ); err != nil {
+	if err := installStableGateway(ctx, call, version, environ); err != nil {
 		return err
 	}
 
@@ -329,8 +326,7 @@ func runLocked(
 }
 
 func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
-	home, err := call.Paths.HomeDir()
-	if err != nil {
+	if _, err := call.Paths.HomeDir(); err != nil {
 		return setupConfig{}, err
 	}
 	stateDir, err := call.Paths.StateDir()
@@ -368,7 +364,6 @@ func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
 		return setupConfig{}, err
 	}
 	return setupConfig{
-		home:       home,
 		stateDir:   stateDir,
 		publicPort: publicPort,
 		proxyPort:  proxyPort,
@@ -378,31 +373,31 @@ func resolveSetupConfig(call cmdctx.Call) (setupConfig, error) {
 	}, nil
 }
 
-func installAndPublish(ctx context.Context, call cmdctx.Call, home, version string, environ []string) error {
-	return selfinstall.WithEligibleHome(ctx, call.Paths, func(pubCtx context.Context) error {
-		if call.Executable != nil {
-			execPath, err := call.Executable()
-			if err != nil {
-				return err
-			}
-			if err := selfinstall.CheckAdmittedEvidence(pubCtx); err != nil {
-				return err
-			}
-			if execPath != "" {
-				if _, err := selfinstall.Install(pubCtx, selfinstall.Options{
-					Paths:      call.Paths,
-					Executable: execPath,
-					Version:    version,
-					Environ:    environ,
-				}); err != nil {
-					return err
-				}
-			}
+func installStableGateway(ctx context.Context, call cmdctx.Call, version string, environ []string) error {
+	return selfinstall.WithEligibleHome(ctx, call.Paths, func(installCtx context.Context) error {
+		if call.Executable == nil {
+			return selfinstall.CheckAdmittedMaintenance(installCtx)
 		}
-		return selfinstall.PublishCommand(pubCtx, call.Paths, selfinstall.Publication{
-			Home:    home,
-			Version: version,
+		execPath, err := call.Executable()
+		if err != nil {
+			return err
+		}
+		if err := selfinstall.CheckAdmittedEvidence(installCtx); err != nil {
+			return err
+		}
+		if execPath == "" {
+			return selfinstall.CheckAdmittedMaintenance(installCtx)
+		}
+		_, err = selfinstall.Install(installCtx, selfinstall.Options{
+			Paths:      call.Paths,
+			Executable: execPath,
+			Version:    version,
+			Environ:    environ,
 		})
+		if err != nil {
+			return err
+		}
+		return selfinstall.CheckAdmittedMaintenance(installCtx)
 	})
 }
 

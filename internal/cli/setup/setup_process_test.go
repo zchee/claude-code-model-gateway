@@ -606,8 +606,8 @@ func TestSetupAutomaticWiring(t *testing.T) {
 			wantCode:      0,
 			wantLogSubstr: []string{"written to ", "Restart Claude Code"},
 			checkAfter: func(t *testing.T, f *setupCliTFixture) {
-				if _, err := os.Stat(filepath.Join(filepath.Dir(f.gatewayHome), "model-gateway", "model-gateway.js")); err != nil {
-					t.Errorf("expected published command launcher, stat err=%v", err)
+				if _, err := os.Lstat(filepath.Join(filepath.Dir(f.gatewayHome), "model-gateway")); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("legacy directory lstat = %v, want absent", err)
 				}
 				if _, err := os.Stat(f.localSettings); err != nil {
 					t.Errorf("expected project wiring created at %s, err=%v", f.localSettings, err)

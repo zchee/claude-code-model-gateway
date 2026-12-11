@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,9 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"github.com/zchee/claude-model-gateway/internal/atomicfile"
 	"github.com/zchee/claude-model-gateway/internal/config"
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	doctordomain "github.com/zchee/claude-model-gateway/internal/doctor"
 	"github.com/zchee/claude-model-gateway/internal/install"
 	"github.com/zchee/claude-model-gateway/internal/jsonx"
@@ -692,11 +695,89 @@ func flattenErrors(err error) []error {
 	return []error{err}
 }
 
+func reportRetiredFile(logf func(string, ...any), path string) {
+	logf("%q is a retired compatibility file; you can delete it once no settings file names it.", path)
+}
+
+func reportRetiredBreadcrumb(logf func(string, ...any), home, goHome, stateDir, legacyHome string) {
+	if home == "" {
+		return
+	}
+	anchor, err := configanchor.Observe(filepath.Clean(home))
+	if err != nil {
+		return
+	}
+	defer func() { _ = anchor.Close() }()
+	if anchor.Config() == nil {
+		return
+	}
+	configDir, err := atomicfile.DupDir(anchor.Config())
+	if err != nil {
+		return
+	}
+	defer func() { _ = configDir.Close() }()
+	toolshed, err := configDir.OpenChildDirNoFollow("toolshed", false, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = toolshed.Close() }()
+	registry, err := toolshed.OpenChildDirNoFollow("registry", false, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = registry.Close() }()
+	const name = "model-gateway.json"
+	f, err := registry.OpenRegular(name)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	const limit = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit {
+		return
+	}
+	var breadcrumb struct {
+		SchemaVersion int      `json:"schemaVersion"`
+		Name          string   `json:"name"`
+		Capabilities  []string `json:"capabilities"`
+		Catalog       struct {
+			Path          string `json:"path"`
+			SchemaVersion int    `json:"schemaVersion"`
+		} `json:"catalog"`
+	}
+	if err := json.Unmarshal(data, &breadcrumb); err != nil || breadcrumb.SchemaVersion != 1 ||
+		breadcrumb.Name != "model-gateway" || !slices.Contains(breadcrumb.Capabilities, "model-catalog") ||
+		breadcrumb.Catalog.SchemaVersion != 4 {
+		return
+	}
+	path := breadcrumb.Catalog.Path
+	if legacyHome != "" {
+		if rel, err := filepath.Rel(legacyHome, path); err == nil && filepath.IsLocal(rel) {
+			return
+		}
+	}
+	if (goHome != "" && path == filepath.Join(goHome, "catalog.json") ||
+		stateDir != "" && path == filepath.Join(stateDir, "catalog.json")) && anchor.Check() == nil {
+		current, err := registry.OpenRegular(name)
+		if err != nil {
+			return
+		}
+		defer func() { _ = current.Close() }()
+		readInfo, readErr := f.Stat()
+		currentInfo, currentErr := current.Stat()
+		if readErr != nil || currentErr != nil || !os.SameFile(readInfo, currentInfo) {
+			return
+		}
+		reportRetiredFile(logf, filepath.Join(home, ".claude", "toolshed", "registry", name))
+	}
+}
+
 // reportResidue reports what a Node installation left behind; no finding is a failure, because a launcher or a hook
 // can outlast the Node process and proves neither who holds the port nor that anything is failing. A command or update
 // launcher in the gateway home is recognized without following a link: the pinned Node image is reported as a legacy
 // launcher, any other content, or an entry that cannot be read as a regular file, as an unrecognized launcher; the
-// trampoline and an absent launcher are not reported. Every hook of the user settings, of the current
+// retired Go image is reported separately, and an absent launcher is not reported. Every hook of the user settings, of the current
 // project's and of each registered project's two settings files whose shell command is this install's legacy
 // readiness gate is reported with its file and complete command, once per file; the scan cannot reach projects that
 // are not registered, which is said once beside any finding. A registry, active or legacy, that exists but cannot be
@@ -711,6 +792,8 @@ func reportResidue(ctx context.Context, logf func(string, ...any), store wiring.
 		switch kind, err := selfinstall.RecognizeLauncher(launcher); {
 		case err != nil:
 			logf("unrecognized launcher %s: %s", strconv.Quote(launcher), strconv.Quote(cmp.Or(err.Error(), "unreadable")))
+		case kind == "retired":
+			reportRetiredFile(logf, launcher)
 		case kind == "node":
 			logf("legacy launcher %s is not the trampoline", strconv.Quote(launcher))
 		case kind == "unknown":

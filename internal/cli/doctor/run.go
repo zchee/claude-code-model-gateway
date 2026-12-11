@@ -271,6 +271,7 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		failed = true
 	}
 	reportResidue(ctx, logf, store, docs, gatewayHome, legacyHome)
+	reportRetiredBreadcrumb(logf, home, gatewayHome, stateDir, legacyHome)
 	if causes := selfinstall.CollectLegacyCauses(ctx, resolver); len(causes) != 0 {
 		logf("legacy installation causes:")
 		for _, cause := range causes {

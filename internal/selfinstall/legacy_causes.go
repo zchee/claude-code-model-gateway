@@ -173,15 +173,13 @@ func CollectLegacyCauses(ctx context.Context, resolver paths.Resolver) []string 
 		return out
 	}
 	if parent := anchor.LegacyGateway(); parent != nil {
-		home := filepath.Dir(filepath.Dir(anchor.LegacyGatewayPath()))
-		if images, err := PublisherFiles(Publication{Home: home, Version: "0.0.0"}); err == nil {
-			for _, img := range images {
-				if ctx.Err() != nil {
-					return out
-				}
-				if _, err := inspectLauncher(parent, img); errors.Is(err, migrate.ErrLegacy) {
-					out = append(out, (legacyCause{kind: legacyLauncher, path: img.Path}).describe())
-				}
+		for _, role := range launcherRoles {
+			if ctx.Err() != nil {
+				return out
+			}
+			path := filepath.Join(anchor.LegacyGatewayPath(), role.name)
+			if kind, err := classifyLauncher(parent, path, role, "verify"); err == nil && kind == "node" {
+				out = append(out, (legacyCause{kind: legacyLauncher, path: path}).describe())
 			}
 		}
 	}

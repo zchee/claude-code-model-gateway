@@ -15,28 +15,22 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/zchee/claude-model-gateway/internal/cli/hook"
-	"github.com/zchee/claude-model-gateway/internal/cli/version"
-	"github.com/zchee/claude-model-gateway/internal/config"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 	"github.com/zchee/claude-model-gateway/internal/paths"
 	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 )
-
-const maxHookManifestBytes = 1 << 20
 
 func newHookCommand(p Process) *cobra.Command {
 	return &cobra.Command{
@@ -60,7 +54,7 @@ func newHookCommand(p Process) *cobra.Command {
 				proc.Cwd = sync.OnceValues(proc.Cwd)
 			}
 			resolver := paths.New(proc.Lookup, proc.Home, proc.Cwd)
-			// filepath.Join cleans the directory part of the catalog path, so admission also checks that cleaned spelling.
+			// Keep admitting the cleaned spelling as well as the original state path.
 			state, explicit, err := proc.admitStateDir(proc.Cwd, filepath.Clean)
 			if err != nil {
 				switch {
@@ -73,8 +67,8 @@ func newHookCommand(p Process) *cobra.Command {
 				}
 				return statusError(1)
 			}
-			status := hook.Run(ctx, args, func(pubCtx context.Context) (string, error) {
-				return publishSessionStart(pubCtx, p, resolver.WithStateDir(state), filepath.Join(state, "catalog.json"))
+			status := hook.Run(ctx, args, func(checkCtx context.Context) (string, error) {
+				return checkSessionStartHome(checkCtx, resolver.WithStateDir(state))
 			}, stderr)
 			if status != 0 {
 				return statusError(status)
@@ -84,80 +78,32 @@ func newHookCommand(p Process) *cobra.Command {
 	}
 }
 
-func publishSessionStart(ctx context.Context, p Process, resolver paths.Resolver, catalogPath string) (string, error) {
+func checkSessionStartHome(ctx context.Context, resolver paths.Resolver) (string, error) {
 	home, err := resolver.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	gatewayHome := filepath.Join(home, ".claude", paths.LegacyGatewayDirName)
+	legacyHome := filepath.Join(home, ".claude", paths.LegacyGatewayDirName)
 	anchor, err := configanchor.Observe(home)
 	if err != nil {
-		return gatewayHome, err
+		return legacyHome, err
 	}
 	defer func() { _ = anchor.Close() }()
-	ctx = configanchor.With(ctx, anchor)
-	pub := sessionStartPublication(p.Lookup, home, cmp.Or(version.String(), "0.0.0-dev"), catalogPath)
 	if err := anchor.Check(); err != nil {
-		return gatewayHome, err
+		return legacyHome, err
 	}
-	err = selfinstall.WithEligibleHome(ctx, resolver, func(lockCtx context.Context) error {
-		_, pubErr := selfinstall.PublishSessionStart(lockCtx, resolver, pub)
-		return pubErr
-	})
+	err = selfinstall.CheckLegacy(configanchor.With(ctx, anchor), resolver)
+	if err == nil {
+		if err := anchor.CheckHomeTrust(true); err != nil {
+			return home, err
+		}
+		err = selfinstall.CheckLegacyLauncherDirectory(anchor)
+	}
 	if err != nil {
 		if pathErr, ok := errors.AsType[*fs.PathError](err); ok && pathErr.Path != "" {
 			return pathErr.Path, err
 		}
-		return gatewayHome, err
+		return legacyHome, err
 	}
 	return "", nil
-}
-
-func sessionStartPublication(lookup func(string) (string, bool), home, ver, catalogPath string) selfinstall.Publication {
-	base := selfinstall.Publication{Home: home, Version: ver}
-	pluginRoot := config.PluginRoot.Get(lookup)
-	if pluginRoot == "" || !filepath.IsAbs(pluginRoot) || filepath.Clean(pluginRoot) != pluginRoot {
-		return base
-	}
-	manifest, ok := readBoundedPluginManifest(pluginRoot)
-	if !ok {
-		return base
-	}
-	candidate := selfinstall.Publication{
-		Home:        home,
-		PluginRoot:  pluginRoot,
-		Version:     ver,
-		Manifest:    manifest,
-		CatalogPath: catalogPath,
-	}
-	if _, err := selfinstall.PublisherFiles(candidate); err != nil {
-		return base
-	}
-	return candidate
-}
-
-func readBoundedPluginManifest(pluginRoot string) ([]byte, bool) {
-	dirInfo, err := os.Lstat(pluginRoot)
-	if err != nil || !dirInfo.IsDir() {
-		return nil, false
-	}
-	root, err := os.OpenRoot(pluginRoot)
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = root.Close() }()
-	f, err := root.Open(".claude-plugin/plugin.json")
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxHookManifestBytes {
-		return nil, false
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxHookManifestBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxHookManifestBytes {
-		return nil, false
-	}
-	return data, true
 }

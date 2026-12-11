@@ -65,9 +65,6 @@ var errHlrTOperation = errors.New("operation failed while a child kept a duplica
 // hlrTPanicValue is what the panicking operation panics with.
 const hlrTPanicValue = "operation panicked while a child kept a duplicate of the lock"
 
-// hlrTPublishedMode is the mode the publication gives the command launcher.
-const hlrTPublishedMode fs.FileMode = 0o600
-
 // hlrTExit is how a release row leaves WithEligibleHome.
 type hlrTExit int
 
@@ -217,7 +214,7 @@ func TestHomeLockReleasedDespiteInheritedDescriptor(t *testing.T) {
 						deferred = hlrTProbe(h.home)
 						want = cpeTTree(t, h.root)
 					}()
-					return cpeTPublishCommandCall(t, ctx, resolver, h.publication())
+					return cpeTInitializeGoState(ctx, resolver)
 				default:
 					// The under-lock exits must not reach the operation; it honours the cancellation if it is reached.
 					return ctx.Err()
@@ -292,7 +289,7 @@ func TestHomeLockReleasedDespiteInheritedDescriptor(t *testing.T) {
 				if !errors.Is(deferred, unix.EWOULDBLOCK) {
 					t.Errorf("fresh flock of the home from the operation's deferred work after publication = %v; want it refused while the operation has not returned", deferred)
 				}
-				hlrTCheckPublished(t, h)
+				hlrTCheckInitialized(t, h)
 			}
 
 			// The call has returned, and the child keeps its duplicates until it is joined below.
@@ -392,7 +389,7 @@ func TestHomeLockRefusesLiveHolder(t *testing.T) {
 			if diff := gocmp.Diff([]string{"ran operation", "returned <nil>"}, hlrTReports(publisher.lines)); diff != "" || runErr != nil {
 				t.Errorf("publication after the holder left (-want +got reports):\n%s\nall lines: %q\nrun: %v\nstderr: %s", diff, publisher.lines, runErr, publisher.stderr.String())
 			}
-			hlrTCheckPublished(t, h)
+			hlrTCheckInitialized(t, h)
 		})
 	}
 }
@@ -440,12 +437,16 @@ func hlrTInside(sandbox, path string) error {
 	return nil
 }
 
-// hlrTCheckPublished requires the command launcher of h to be a regular file with the publication's mode.
-func hlrTCheckPublished(t *testing.T, h *cpeTHome) {
+// hlrTCheckInitialized requires the admitted initialization to create the Go state directory.
+func hlrTCheckInitialized(t *testing.T, h *cpeTHome) {
 	t.Helper()
-	info, err := os.Lstat(h.launcher)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != hlrTPublishedMode {
-		t.Errorf("published launcher %s = %v, %v; want a regular file with mode %v", h.launcher, info, err, hlrTPublishedMode)
+	state, err := h.resolver().GoGatewayHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(state)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Errorf("Go state %s = %v, %v; want a real directory with mode 0700", state, info, err)
 	}
 }
 
@@ -821,7 +822,7 @@ func hlrTTakerChild(t testing.TB, args []string) {
 	publish := func(prefix string) func(context.Context) error {
 		return func(ctx context.Context) error {
 			report(prefix + "ran operation")
-			return PublishCommand(ctx, resolver, Publication{Home: home, Version: cpeTVersion})
+			return cpeTInitializeGoState(ctx, resolver)
 		}
 	}
 	switch args[0] {

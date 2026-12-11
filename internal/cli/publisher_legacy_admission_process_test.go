@@ -102,10 +102,8 @@ func TestPublisherCommandsRefuseNodeBeforeMutation(t *testing.T) {
 				} else {
 					configLinkSuccess(t, code, out.String(), stderr.String())
 				}
-				configLinkLauncher(t, filepath.Join(f.gateway, "model-gateway.js"))
-				if args[0] == "hook" {
-					configLinkFile(t, filepath.Join(f.physical, "toolshed", "registry", "model-gateway.json"), 0o600)
-				}
+				configLinkAbsent(t, f.gateway)
+				configLinkAbsent(t, filepath.Join(f.physical, "toolshed"))
 				configLinkNoServeInvocations(t, f, args[0])
 			})
 		}
