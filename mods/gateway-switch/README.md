@@ -23,8 +23,7 @@ this repository. The mod only decides when the session uses the gateway.
    manage wiring: plain `setup` writes the project's wiring, and a session
    that starts wired cannot start Remote Control.
 2. Leave `ANTHROPIC_BASE_URL` out of the settings files the project reads.
-   The mod sets it on the running session. The gateway plugin's SessionStart
-   notice that the project is not wired is expected.
+   The mod sets it on the running session.
 3. In Claude Code, with this repository's marketplace added, install the mod:
 
    ```text
@@ -54,11 +53,13 @@ left alone; one already pointed at the gateway counts as wired.
   had, and sets the block on the process with `ANTHROPIC_BASE_URL` last.
   Claude Code builds its API client for every request and reads the
   variable each time, so the next request goes to the gateway.
-  If either command cannot run, `/gateway on` and the switch at session
-  start name the executable, leave requests on `api.anthropic.com`, and
-  let the watchdog retry. If `ensure --quiet` exits non-zero and the
-  gateway does not answer, the message ends with up to two of the last
-  non-empty stderr lines, trimmed and joined with `; `.
+  If either command cannot start or fails to finish within its time limit,
+  `/gateway on` and the switch at session start name the executable and
+  say it "could not be run". That message and the one for a gateway that
+  does not answer say requests stay on the endpoint the session already
+  used (`api.anthropic.com` if none was set). If `ensure --quiet` exits
+  non-zero and the gateway does not answer, the message ends with up to
+  two of the last non-empty stderr lines, trimmed and joined with `; `.
 - **Teammates.** Since 2.1.301 Claude Code starts a tmux teammate with every
   variable a person's plugin wrote set back to the value it had before the
   write, so `/gateway on` in a lead never reaches the teammates it spawns:
@@ -83,9 +84,11 @@ left alone; one already pointed at the gateway counts as wired.
 - **Health watchdog.** Two checks in a row that get no answer within three
   seconds restore the remembered values, which sends requests back to
   `api.anthropic.com`. Two answering checks wire the gateway again. While
-  it is down, `ensure --quiet` runs at most every 30 seconds. A gateway that
-  answers with `ok: false` stays wired, since only the proxy behind it is
-  down and Claude models still pass through; a toast says so once.
+  it is down, `ensure --quiet` runs at most every 30 seconds. If the
+  binary could not run at first, the mod reads the gateway's address again
+  after a retry of `ensure --quiet` completes. A gateway that answers with
+  `ok: false` stays wired, since only the proxy behind it is down and
+  Claude models still pass through; a toast says so once.
 
 ## `/gateway`
 

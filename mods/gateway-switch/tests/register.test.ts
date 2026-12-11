@@ -3,6 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 const GATEWAY = 'http://127.0.0.1:18764'
+const OTHER_GATEWAY = 'http://127.0.0.1:19000'
 const GATEWAY_BIN = '/home/me/.claude/claude-model-gateway/bin/model-gateway'
 const SESSION = 'session-1'
 const PID = 4242
@@ -13,7 +14,7 @@ const LEADS = '/home/me/.claude/gateway-switch/leads'
 /** `ps -o command=` of a tmux teammate as Claude Code 2.1.303 starts it. */
 const TEAMMATE_COMMAND = `/Users/me/.local/bin/claude --agent-id envprobe@session-lead --agent-name envprobe --team-name session-lead --agent-color blue --parent-session-id ${LEAD} --dangerously-skip-permissions --model claude-gpt-6.1-sol-fast[1m]\n`
 
-/** What `model-gateway env` prints in Go gateway v0.57.0. */
+/** Go gateway v0.57.0 output with the detected Fable 5.2 pin; a clean install prints the Fable 5.1 default. */
 const ENV_STDOUT = `add this to the "env" block of this project's .claude/settings.local.json:
 {
   "env": {
@@ -47,16 +48,20 @@ const ENSURE_REFUSAL = /legacy installation found; remove the old plugin first$/
 type World = {
   env: Map<string, string>
   isReachable: boolean
+  reachableGateway?: string
+  probes: string[]
   isOk: boolean
   pointerPid: number | undefined
   runs: string[][]
   timeouts: (number | undefined)[]
   toasts: string[]
+  leadFilesAtToasts: (string | undefined)[]
   logs: string[]
   isRcListed: boolean
   commands: { command: string; baseUrl: string | undefined }[]
   duringRc: (() => Promise<void>) | undefined
   sets: string[]
+  rejectedSets: Set<string>
   held: Set<string>
   isHanging: boolean
   deniedWrites: Set<string>
@@ -85,16 +90,19 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
       ...env,
     })),
     isReachable: true,
+    probes: [],
     isOk: true,
     pointerPid: undefined,
     runs: [],
     timeouts: [],
     toasts: [],
+    leadFilesAtToasts: [],
     logs: [],
     isRcListed: true,
     commands: [],
     duringRc: undefined,
     sets: [],
+    rejectedSets: new Set(),
     held: new Set(),
     isHanging: false,
     deniedWrites: new Set(),
@@ -116,6 +124,7 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
   on('env.get', async ($, e) => ({ value: world.env.get(e.name) }))
   on('env.set', async ($, e) => {
     world.sets.push(e.name)
+    if (world.rejectedSets.has(e.name)) return { deny: `cannot write ${e.name}` }
     if (world.held.has(e.name)) return { value: { deny: `${e.name} is managed by your organization` } }
     if (e.value === undefined) world.env.delete(e.name)
     else world.env.set(e.name, e.value)
@@ -139,10 +148,11 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     world.files.set(e.path, e.text)
     return { value: undefined }
   })
-  on('http.fetch', async () => {
+  on('http.fetch', async ($, e) => {
+    world.probes.push(e.url)
     if (world.isHanging) await new Promise(() => {})
     await world.probeGate
-    if (!world.isReachable) return { deny: 'connect ECONNREFUSED 127.0.0.1:18764' }
+    if (!world.isReachable || (world.reachableGateway !== undefined && e.url !== `${world.reachableGateway}/healthz`)) return { deny: `connection refused: ${e.url}` }
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ ok: world.isOk }) } }
   })
   on('session.id', async () => ({ value: world.sessionId }))
@@ -170,6 +180,7 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
   })
   on('ui.toast', async ($, e) => {
     world.toasts.push(e.text)
+    world.leadFilesAtToasts.push(world.files.get(`${LEADS}/${world.sessionId}.json`))
     return { value: undefined }
   })
   on('command.register', async ($, e) => ({ value: { command: e.name } }))
@@ -353,6 +364,70 @@ describe('health watchdog', () => {
     expect(wiredEnvOf(world)).toEqual(WIRED)
   })
 
+  for (const trigger of ['manual on', 'session start', 'Remote Control registration'] as const) {
+    test(`discovers the non-default address after a binary rejection during ${trigger}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on)
+      world.isReachable = false
+      world.reachableGateway = OTHER_GATEWAY
+      world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+      world.unstartable = trigger === 'session start' ? 'env' : 'ensure'
+      if (trigger === 'session start') world.files.set(LOCAL_SETTINGS, JSON.stringify({ hooks: { SessionStart: [AUTO_ON_GROUP] } }))
+      if (trigger === 'Remote Control registration') world.pointerPid = PID
+      await startSession($)
+      if (trigger === 'manual on') await gateway($, 'on')
+      if (trigger === 'Remote Control registration') await clock.advance(2000)
+      await clock.settle()
+      expect(await gateway($, 'status')).toMatch(/^suspended:/)
+
+      await clock.advance(2000)
+      expect(world.probes.at(-1), 'probes the default address before the next ensure').toBe(`${GATEWAY}/healthz`)
+      const envRuns = () => world.runs.filter((argv) => argv.includes('env')).length
+      const beforeDiscovery = envRuns()
+      const ensuresBeforeDiscovery = world.runs.filter((argv) => argv.includes('ensure')).length
+      world.unstartable = undefined
+      world.ensureExitCode = 1
+      await clock.advance(30_000)
+      expect(world.runs.filter((argv) => argv.includes('ensure'))).toHaveLength(ensuresBeforeDiscovery + 1)
+      expect(envRuns(), 'a completed periodic ensure permits discovery even when it exits non-zero').toBe(beforeDiscovery + 1)
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+
+      await clock.advance(30_000)
+      expect(envRuns(), 'no further discovery while the known address is still down').toBe(beforeDiscovery + 1)
+      world.envStdout = ENV_STDOUT
+      world.isReachable = true
+      await clock.advance(2000)
+      expect(world.env.get('ANTHROPIC_BASE_URL'), 'one reachable check is not enough').toBeUndefined()
+      await clock.advance(2000)
+      expect(wiredEnvOf(world), 'recovery wires the env block that supplied the reachable address').toEqual({ ...WIRED, ANTHROPIC_BASE_URL: OTHER_GATEWAY })
+      expect(await gateway($, 'status')).toBe(`on: requests go through ${OTHER_GATEWAY}`)
+    })
+  }
+
+  test('handles a rejected wiring run after two reachable checks and retries later', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    await startSession($)
+    await gateway($, 'on')
+    world.isReachable = false
+    await clock.advance(4000)
+    expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+
+    world.isReachable = true
+    world.unstartable = 'ensure'
+    const beforeRewire = world.runs.length
+    await clock.advance(4000)
+    expect(world.runs.slice(beforeRewire)).toEqual([[GATEWAY_BIN, 'ensure', '--quiet']])
+    expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+    expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    expect(world.logs.filter((text) => text.startsWith('gateway: check failed:'))).toEqual([])
+
+    world.unstartable = undefined
+    await clock.advance(4000)
+    expect(wiredEnvOf(world)).toEqual(WIRED)
+  })
+
   test('counts a check that gets no answer within three seconds as unreachable', async ($, on) => {
     const clock = mock.clock(on)
     const world = worldOf(on)
@@ -432,6 +507,33 @@ describe('/gateway', () => {
     expect(text).not.toContain('earlier detail')
     expect(text).toMatch(ENSURE_REFUSAL)
     expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+  })
+
+  for (const failure of ['the gateway does not answer', 'the binary cannot run'] as const) {
+    test(`on names the endpoint left in use when ${failure}`, async ($, on) => {
+      mock.clock(on)
+      const endpoint = 'https://llm.example.com'
+      const world = worldOf(on, { ANTHROPIC_BASE_URL: endpoint })
+      await startSession($)
+      world.isReachable = false
+      if (failure === 'the binary cannot run') world.unstartable = 'ensure'
+
+      const text = await gateway($, 'on')
+      expect(text).toContain(failure === 'the binary cannot run' ? 'could not be run' : 'is not answering')
+      expect(text).toContain(`requests stay on ${endpoint}`)
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBe(endpoint)
+      expect(world.sets).toEqual([])
+    })
+  }
+
+  test('on omits stderr from a successful ensure when the gateway does not answer', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on)
+    world.isReachable = false
+    world.ensureStderr = ENSURE_STDERR
+    await startSession($)
+
+    expect(await gateway($, 'on')).toBe(`the gateway at ${GATEWAY} is not answering; requests stay on api.anthropic.com`)
   })
 
   test('on sets ANTHROPIC_BASE_URL after every other gateway variable', async ($, on) => {
@@ -528,6 +630,36 @@ describe('/gateway rc', () => {
     expect(wiredEnvOf(world), 'wired again once the dialog closed').toEqual(WIRED)
     expect(await gateway($, 'status')).toMatch(/^on:/)
   })
+
+  for (const failure of ['a binary rejection', 'an env write rejection'] as const) {
+    test(`reports ${failure} during restore in one toast after the dialog closes`, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on)
+      await startSession($)
+      await gateway($, 'on')
+      expect(wiredEnvOf(world)).toEqual(WIRED)
+      world.duringRc = async () => {
+        if (failure === 'a binary rejection') world.unstartable = 'ensure'
+        else world.rejectedSets.add('CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY')
+      }
+
+      expect(await gateway($, 'rc')).toBe('opening /remote-control with the gateway paused')
+      await clock.settle()
+
+      expect(world.commands.map((c) => c.command)).toEqual(['reload-plugins', 'remote-control'])
+      expect(world.toasts).toHaveLength(1)
+      const [toast] = world.toasts
+      expect(toast).toMatch(/^gateway: /)
+      if (failure === 'a binary rejection') {
+        expect(toast).toContain(GATEWAY_BIN)
+        expect(toast).toContain('could not be run')
+      } else {
+        expect(toast).toContain('cannot write CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY')
+      }
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+      expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    })
+  }
 
   test('holds the watchdog while the dialog is open', async ($, on) => {
     const clock = mock.clock(on)
@@ -640,6 +772,50 @@ describe('teammate following its lead', () => {
     expect(world.env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'), 'the teammate gets back what it had').toBe('32000')
     expect(world.toasts.at(-1)).toMatch(/the lead turned the gateway off; requests now go to api\.anthropic\.com/)
     expect(await gateway($, 'status')).toMatch(/^following the lead session/)
+  })
+
+  for (const when of ['at session start', 'after session start'] as const) {
+    test(`probes the non-default address from the lead env published ${when}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on)
+      world.psStdout = TEAMMATE_COMMAND
+      world.isReachable = false
+      world.reachableGateway = OTHER_GATEWAY
+      const path = `${LEADS}/${LEAD}.json`
+      const env = { ...WIRED, ANTHROPIC_BASE_URL: OTHER_GATEWAY }
+      const withEnv = JSON.stringify({ mode: 'on', gateway: OTHER_GATEWAY, env })
+      world.files.set(path, when === 'at session start' ? withEnv : leadFileOf('on'))
+      await startSession($)
+      expect(await gateway($, 'status')).toMatch(/^suspended:/)
+
+      if (when === 'after session start') world.files.set(path, withEnv)
+      world.isReachable = true
+      await clock.advance(2000)
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+      expect(world.env.get('ANTHROPIC_BASE_URL'), 'one reachable check is not enough').toBeUndefined()
+      await clock.advance(2000)
+      expect(wiredEnvOf(world)).toEqual(env)
+    })
+  }
+
+  test('keeps checking when an env-less lead is on but the teammate cannot run the binary at start', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    world.psStdout = TEAMMATE_COMMAND
+    world.files.set(`${LEADS}/${LEAD}.json`, leadFileOf('on'))
+    world.unstartable = 'ensure'
+    await startSession($)
+    await clock.settle()
+
+    expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    expect(world.toasts).toHaveLength(1)
+    expect(world.toasts[0]).toContain(GATEWAY_BIN)
+    expect(world.toasts[0]).toContain('could not be run')
+    const readsAtStart = world.leadReads
+    world.unstartable = undefined
+    await clock.advance(4000)
+    expect(world.leadReads).toBeGreaterThan(readsAtStart)
+    expect(wiredEnvOf(world)).toEqual(WIRED)
   })
 
   test('leaves a teammate alone when its lead wrote no file', async ($, on) => {
@@ -1141,6 +1317,9 @@ describe('on at session start', () => {
     expect(toast).toContain('could not be run')
     expect(toast).toContain(GATEWAY_BIN)
     expect(toast).toContain('requests stay on api.anthropic.com')
+    expect(world.toasts).toHaveLength(1)
+    expect(JSON.parse(world.leadFilesAtToasts[0] ?? '{}').mode, 'the lead file still says waiting when the toast is sent').toBe('waiting')
+    expect(JSON.parse(world.files.get(`${LEADS}/${SESSION}.json`) ?? '{}').mode, 'the lead publishes its on intent after the toast').toBe('on')
     expect(requests).toEqual([undefined])
     expect(world.sets).toEqual([])
     expect(await gateway($, 'status')).toMatch(/^suspended:/)
@@ -1148,6 +1327,23 @@ describe('on at session start', () => {
     world.unstartable = undefined
     await clock.advance(4000)
     expect(wiredEnvOf(world)).toEqual(WIRED)
+  })
+
+  test('names the executable at startup when ensure completes but env cannot run', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on)
+    projectStarts(world, AUTO_ON_GROUP)
+    const requests = requestsOf(on, world)
+    world.unstartable = 'env'
+    await startSession($)
+    await firstRequest($)
+
+    expect(world.runs.filter(([exe]) => exe !== 'ps')).toEqual([[GATEWAY_BIN, 'ensure', '--quiet'], [GATEWAY_BIN, 'env']])
+    expect(world.toasts).toHaveLength(1)
+    expect(world.toasts[0]).toContain(GATEWAY_BIN)
+    expect(world.toasts[0]).toContain('could not be run')
+    expect(requests).toEqual([undefined])
+    expect(world.sets).toEqual([])
   })
 
   test('ends the startup toast with the refusal from ensure when the gateway does not answer', async ($, on) => {

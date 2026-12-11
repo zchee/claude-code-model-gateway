@@ -77,6 +77,8 @@ type GatewayEnv = {
   ANTHROPIC_DEFAULT_FABLE_MODEL?: string
 }
 
+const DEFAULT_ENV = { ...STATIC_ENV, ANTHROPIC_BASE_URL: DEFAULT_GATEWAY }
+
 /** The values the session had before wiring, restored by `unwire`. */
 type Snapshot = Record<keyof GatewayEnv, string | undefined>
 
@@ -91,6 +93,10 @@ const state = {
   mode: 'waiting' as Mode,
   wired: false,
   gateway: DEFAULT_GATEWAY,
+  /** Only a rejected first wiring needs discovery before it can watch a non-default address. */
+  discovery: 'idle' as 'idle' | 'pending' | 'done',
+  /** A block found during discovery must supply both the probes and the recovery wiring. */
+  recoveryEnv: undefined as GatewayEnv | undefined,
   saved: undefined as Snapshot | undefined,
   failures: 0,
   successes: 0,
@@ -139,11 +145,16 @@ function serially<T>(change: () => Promise<T>): Promise<T> {
 
 class GatewayRunError extends Error {}
 
+/** Names the endpoint that a failed wiring attempt leaves in use. */
+async function currentEndpointOf($: EngineInterface): Promise<string> {
+  return (await $.env.get('ANTHROPIC_BASE_URL')) ?? 'api.anthropic.com'
+}
+
 /** Distinguishes a rejected process call from a command that ran and exited non-zero. */
 async function runGateway($: EngineInterface, args: string[], timeoutMs: number): Promise<ProcessRunResult> {
   const binary = `${await $.env.get('HOME')}/.claude/claude-model-gateway/bin/model-gateway`
-  return $.process.run([binary, ...args], { timeoutMs }).catch((error: unknown) => {
-    throw new GatewayRunError(`${binary} ${args.join(' ')} could not be run; requests stay on api.anthropic.com`, { cause: error })
+  return $.process.run([binary, ...args], { timeoutMs }).catch(async (error: unknown) => {
+    throw new GatewayRunError(`${binary} ${args.join(' ')} could not be run; requests stay on ${await currentEndpointOf($)}`, { cause: error })
   })
 }
 
@@ -281,17 +292,17 @@ function stringsOf(env: unknown): Partial<GatewayEnv> {
   return block as Partial<GatewayEnv>
 }
 
-async function gatewayEnvOf($: EngineInterface): Promise<GatewayEnv> {
+async function readGatewayEnvBlock($: EngineInterface): Promise<Partial<GatewayEnv> | undefined> {
   const run = await runGateway($, ['env'], 30_000)
-  const block = run.exitCode === 0 ? envBlockOf(run.stdout) : undefined
-  if (block === undefined) $.ui.log('gateway: `model-gateway env` printed no env block; using the fixed values without pins', { to: 'debug' })
-  return {
-    ...STATIC_ENV,
-    ...block,
-    ANTHROPIC_BASE_URL: block?.ANTHROPIC_BASE_URL ?? DEFAULT_GATEWAY,
-  }
+  return run.exitCode === 0 ? envBlockOf(run.stdout) : undefined
 }
 
+async function gatewayEnvOf($: EngineInterface): Promise<GatewayEnv> {
+  const block = await readGatewayEnvBlock($)
+  if (block === undefined) $.ui.log('gateway: `model-gateway env` printed no env block; using the fixed values without pins', { to: 'debug' })
+  if (block?.ANTHROPIC_BASE_URL) state.discovery = 'done'
+  return { ...DEFAULT_ENV, ...block }
+}
 
 /**
  * Asks the shim's health endpoint. `reachable` is whether anything answered
@@ -369,20 +380,29 @@ async function applyEnv($: EngineInterface, env: GatewayEnv | Snapshot): Promise
  * session as it was and says why when it does not. A held write turns the
  * gateway off, since checking again would only meet the same hold.
  *
- * `given` is the env block a lead wired, which a teammate takes in place of
- * asking the gateway CLI: the lead already started the gateway.
+ * `given` is the env block already read during discovery or wired by a lead,
+ * so recovery does not ask the gateway CLI for a different address.
  */
 async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
   if (state.wired) return `requests already go through ${state.gateway}`
-  const ensured = given === undefined ? await ensureGateway($) : undefined
-  const env = given ?? (await gatewayEnvOf($))
+  let ensured: ProcessRunResult | undefined
+  let env = given
+  if (env === undefined) {
+    try {
+      ensured = await ensureGateway($)
+      env = await gatewayEnvOf($)
+    } catch (error) {
+      if (error instanceof GatewayRunError && state.discovery === 'idle') state.discovery = 'pending'
+      throw error
+    }
+  }
   const health = await probe($, env.ANTHROPIC_BASE_URL)
   state.gateway = env.ANTHROPIC_BASE_URL
   if (!health.reachable) {
     const detail = ensured !== undefined && ensured.exitCode !== 0
       ? ensured.stderr.split(/\r\n?|\n/).map((line) => line.trim()).filter(Boolean).slice(-2).join('; ')
       : ''
-    return `the gateway at ${env.ANTHROPIC_BASE_URL} is not answering; requests stay on api.anthropic.com${detail === '' ? '' : `; ${detail}`}`
+    return `the gateway at ${env.ANTHROPIC_BASE_URL} is not answering; requests stay on ${await currentEndpointOf($)}${detail === '' ? '' : `; ${detail}`}`
   }
   state.saved ??= await snapshotOf($)
   const held = await applyEnv($, env)
@@ -395,6 +415,8 @@ async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
   }
   state.gateway = env.ANTHROPIC_BASE_URL
   state.env = env
+  state.discovery = 'done'
+  state.recoveryEnv = undefined
   state.wired = true
   state.failures = 0
   state.successes = 0
@@ -464,6 +486,10 @@ async function follow($: EngineInterface, leader: string): Promise<boolean> {
   // A `/gateway on` or `off` while the file was read ended the following.
   if (lead === undefined || state.leader !== leader) return false
   state.leadEnv = lead.env
+  if (lead.mode === 'on' && !state.wired && lead.env !== undefined && lead.env.ANTHROPIC_BASE_URL !== state.gateway) {
+    state.gateway = lead.env.ANTHROPIC_BASE_URL
+    state.successes = 0
+  }
   if (lead.mode === 'on' && state.mode !== 'on') {
     state.mode = 'on'
     $.ui.toast(`gateway: the lead routes through the gateway; ${await wire($, lead.env)}`)
@@ -511,12 +537,27 @@ async function tick($: EngineInterface): Promise<void> {
   }
   if (!health.reachable) {
     state.successes = 0
-    if ((await $.clock.now()) - state.lastEnsureMs >= ENSURE_INTERVAL_MS) await ensureGateway($)
+    if ((await $.clock.now()) - state.lastEnsureMs < ENSURE_INTERVAL_MS) return
+    await ensureGateway($)
+    if (state.discovery === 'pending' && (state.leader === undefined || state.leadEnv === undefined)) {
+      const block = await readGatewayEnvBlock($)
+      const address = block?.ANTHROPIC_BASE_URL
+      if (address) {
+        state.discovery = 'done'
+        state.recoveryEnv = { ...DEFAULT_ENV, ...block, ANTHROPIC_BASE_URL: address }
+        if (address !== state.gateway) {
+          state.gateway = address
+          if ((await probe($, address)).reachable) state.successes = 1
+        }
+      }
+    }
     return
   }
   state.successes += 1
   if (state.successes < SUCCESSES_TO_REWIRE) return
-  $.ui.toast(`gateway: the gateway answers again; ${await wire($, state.leader === undefined ? undefined : state.leadEnv)}`)
+  const leadEnv = state.leader === undefined ? undefined : state.leadEnv
+  const recoveryEnv = state.recoveryEnv?.ANTHROPIC_BASE_URL === state.gateway ? state.recoveryEnv : undefined
+  $.ui.toast(`gateway: the gateway answers again; ${await wire($, leadEnv ?? recoveryEnv)}`)
 }
 
 /**
@@ -699,7 +740,9 @@ async function setUp($: EngineInterface): Promise<void> {
     state.wired = true
     state.gateway = current
     state.env = env
+    state.discovery = 'done'
   } else if (current !== undefined) {
+    if (env !== undefined) state.gateway = env.ANTHROPIC_BASE_URL
     state.mode = 'off'
     state.leader = undefined
     $.ui.log(`gateway: ANTHROPIC_BASE_URL is already ${current}; this session is left alone`, { to: 'debug' })
@@ -772,7 +815,7 @@ export const register: Register = (on) => {
     if (arg === 'rc') {
       if (state.rcHold) return { text: '/remote-control is already open' }
       $.clock.after(0, () => {
-        void remoteControlThroughFirstParty($)
+        void remoteControlThroughFirstParty($).catch((error: unknown) => $.ui.toast(`gateway: could not restore the gateway: ${String(error)}`))
       })
       return { text: state.wired ? 'opening /remote-control with the gateway paused' : 'opening /remote-control' }
     }
