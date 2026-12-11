@@ -34,6 +34,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mod:
+    # Keep the Claude Code test binary out of the Go and rehearsal environments.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - xcode-27
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - name: Install pinned mod tools
+        run: make mod-tools
+      - name: Type-check, validate, and test the mod
+        run: make mod-check
+
   checks:
     permissions:
       contents: read

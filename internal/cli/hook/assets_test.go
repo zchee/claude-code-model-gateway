@@ -47,7 +47,7 @@ func TestPluginAssets(t *testing.T) {
 		check func(t *testing.T, root string)
 	}{
 		// Catches a compact one-line rendering, another key order, a missing final LF,
-		// another marketplace name or owner, and a plugin source other than ./plugin.
+		// another marketplace name or owner, and changes to the plugin entries.
 		"success: marketplace manifest bytes": {
 			check: hookaTExact(".claude-plugin/marketplace.json", `{
   "name": "claude-model-gateway",
@@ -58,6 +58,10 @@ func TestPluginAssets(t *testing.T) {
     {
       "name": "model-gateway",
       "source": "./plugin"
+    },
+    {
+      "name": "gateway-switch",
+      "source": "./mods/gateway-switch"
     }
   ]
 }

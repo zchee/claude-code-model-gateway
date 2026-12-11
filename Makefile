@@ -179,6 +179,30 @@ toolschema-goldens toolschema-supplement:
 		npm --prefix "$$deps" ci --include=dev --ignore-scripts --no-audit --no-fund >&2 && \
 		node hack/toolschema-goldens.mjs "$$plugin" "$$deps" "$@"
 
+.PHONY: mod-tools mod-check
+
+# npm ci rejects a lockfile missing an optional dependency named by the CLI.
+# Claude Code 2.1.345 names an unpublished Windows arm64 package at that version,
+# so mods/package.json overrides that child to the newest published version.
+# Remove the override when the CLI pin changes or that package is published.
+mod-tools:
+	npm --prefix mods ci --include=dev --include=optional --no-audit --no-fund
+
+# Run outside the checkout so Claude Code does not require workspace trust.
+mod-check:
+	@npm --prefix mods run typecheck && ( \
+		root=$$(pwd -P) && \
+		base=$$(CDPATH= cd -- "$${RUNNER_TEMP:-$${TMPDIR:-/tmp}}" && pwd -P) || exit 1; \
+		case "$$base/" in "$$root/"*) \
+			printf '%s\n' 'mod-check: temporary directory must be outside the checkout' >&2; exit 1 ;; \
+		esac; \
+		d=$$(mktemp -d "$${base%/}/gateway-switch.XXXXXXXX") || exit 1; \
+		trap 'rm -rf -- "$$d"' EXIT; trap 'exit 1' HUP INT TERM; \
+		mkdir "$$d/home" && cd "$$d" && \
+		env -i HOME="$$d/home" PATH="$$PATH" "$$root/mods/node_modules/.bin/claude" plugin validate --strict "$$root/mods/gateway-switch" && \
+		env -i HOME="$$d/home" PATH="$$PATH" "$$root/mods/node_modules/.bin/claude" plugin test "$$root/mods/gateway-switch" \
+	)
+
 fuzz-settings:
 	@$(require_test_venue) && go test -run='^$$' -fuzz='^FuzzSettingsNoEdit$$' -parallel=4 -fuzztime=60s -fuzzminimizetime=1s ./internal/jsonx
 

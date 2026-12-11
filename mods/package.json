@@ -1,0 +1,16 @@
+{
+  "name": "claude-model-gateway-mods",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.345",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@anthropic-ai/claude-code@2.1.345": {
+      "@anthropic-ai/claude-code-win32-arm64": "2.1.341"
+    }
+  }
+}

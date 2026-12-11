@@ -7,6 +7,10 @@
     {
       "name": "model-gateway",
       "source": "./plugin"
+    },
+    {
+      "name": "gateway-switch",
+      "source": "./mods/gateway-switch"
     }
   ]
 }
