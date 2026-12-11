@@ -40,6 +40,9 @@ Use env --write-user only when you deliberately want the same fallback URL in ev
 
 const ENSURE_STDERR = 'earlier detail\r\n\r\n  legacy installation found  \r\n\t\r\n\tremove the old plugin first \r\n\r\n'
 const ENSURE_REFUSAL = /legacy installation found; remove the old plugin first$/
+const PRIVATE_ENDPOINT_PART = 'private-fixture-value'
+const CUSTOM_ORIGIN = 'https://llm.example.com:8443'
+const CUSTOM_ENDPOINT = `https://fixture-user:${PRIVATE_ENDPOINT_PART}@llm.example.com:8443/${PRIVATE_ENDPOINT_PART}?key=${PRIVATE_ENDPOINT_PART}#${PRIVATE_ENDPOINT_PART}`
 
 /**
  * The machine beneath the plugin: its environment, the gateway's health,
@@ -56,11 +59,13 @@ type World = {
   timeouts: (number | undefined)[]
   toasts: string[]
   leadFilesAtToasts: (string | undefined)[]
+  leadWrites: string[]
   logs: string[]
   isRcListed: boolean
   commands: { command: string; baseUrl: string | undefined }[]
   duringRc: (() => Promise<void>) | undefined
   sets: string[]
+  rejectBaseUrlRead: boolean
   rejectedSets: Set<string>
   held: Set<string>
   isHanging: boolean
@@ -97,11 +102,13 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     timeouts: [],
     toasts: [],
     leadFilesAtToasts: [],
+    leadWrites: [],
     logs: [],
     isRcListed: true,
     commands: [],
     duringRc: undefined,
     sets: [],
+    rejectBaseUrlRead: false,
     rejectedSets: new Set(),
     held: new Set(),
     isHanging: false,
@@ -121,7 +128,10 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
     sessionId: SESSION,
     filesAtSpawn: undefined,
   }
-  on('env.get', async ($, e) => ({ value: world.env.get(e.name) }))
+  on('env.get', async ($, e) => {
+    if (world.rejectBaseUrlRead && e.name === 'ANTHROPIC_BASE_URL') return { deny: 'cannot read ANTHROPIC_BASE_URL' }
+    return { value: world.env.get(e.name) }
+  })
   on('env.set', async ($, e) => {
     world.sets.push(e.name)
     if (world.rejectedSets.has(e.name)) return { deny: `cannot write ${e.name}` }
@@ -146,6 +156,7 @@ function worldOf(on: On, env: Record<string, string> = {}): World {
   on('fs.write', async ($, e) => {
     if (world.deniedWrites.has(e.path)) return { deny: `EACCES: permission denied, open '${e.path}'` }
     world.files.set(e.path, e.text)
+    if (e.path.startsWith(`${LEADS}/`)) world.leadWrites.push(e.text)
     return { value: undefined }
   })
   on('http.fetch', async ($, e) => {
@@ -210,6 +221,19 @@ async function gateway($: Engine, args: string): Promise<string | undefined> {
 
 function wiredEnvOf(world: World): Record<string, string | undefined> {
   return Object.fromEntries(Object.keys(WIRED).map((key) => [key, world.env.get(key)]))
+}
+
+function gatewayRunsOf(world: World): string[][] {
+  return world.runs.filter(([exe]) => exe === GATEWAY_BIN).map(([, ...args]) => args)
+}
+
+function expectPrivateEndpointOmitted(world: World, answer: string | undefined): void {
+  expect({
+    command: answer?.includes(PRIVATE_ENDPOINT_PART) ?? false,
+    toasts: world.toasts.some((text) => text.includes(PRIVATE_ENDPOINT_PART)),
+    logs: world.logs.some((text) => text.includes(PRIVATE_ENDPOINT_PART)),
+    leadFiles: world.leadWrites.some((text) => text.includes(PRIVATE_ENDPOINT_PART)),
+  }, 'private endpoint components in output').toEqual({ command: false, toasts: false, logs: false, leadFiles: false })
 }
 
 const WIRED = {
@@ -395,15 +419,149 @@ describe('health watchdog', () => {
 
       await clock.advance(30_000)
       expect(envRuns(), 'no further discovery while the known address is still down').toBe(beforeDiscovery + 1)
-      world.envStdout = ENV_STDOUT
+      const beforeRecovery = gatewayRunsOf(world)
+      expect(beforeRecovery.filter(([cmd]) => cmd === 'ensure')).toHaveLength(3)
+      expect(beforeRecovery.filter(([cmd]) => cmd === 'env')).toHaveLength(trigger === 'session start' ? 2 : 1)
+      const freshPin = 'claude-fable-5-1[1m]'
+      world.envStdout = world.envStdout.replaceAll(WIRED.ANTHROPIC_DEFAULT_FABLE_MODEL, freshPin)
       world.isReachable = true
       await clock.advance(2000)
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
       expect(world.env.get('ANTHROPIC_BASE_URL'), 'one reachable check is not enough').toBeUndefined()
+      expect(gatewayRunsOf(world), 'one reachable check runs neither ensure nor env').toEqual(beforeRecovery)
       await clock.advance(2000)
-      expect(wiredEnvOf(world), 'recovery wires the env block that supplied the reachable address').toEqual({ ...WIRED, ANTHROPIC_BASE_URL: OTHER_GATEWAY })
+      expect(wiredEnvOf(world), 'recovery wires the fresh model pin at the discovered address').toEqual({
+        ...WIRED,
+        ANTHROPIC_BASE_URL: OTHER_GATEWAY,
+        ANTHROPIC_DEFAULT_FABLE_MODEL: freshPin,
+      })
+      expect(gatewayRunsOf(world), 'two reachable checks add just the ordinary wiring commands').toEqual([
+        ...beforeRecovery, ['ensure', '--quiet'], ['env'],
+      ])
       expect(await gateway($, 'status')).toBe(`on: requests go through ${OTHER_GATEWAY}`)
     })
   }
+
+  test('does not read env for discovery until the periodic ensure settles', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    world.isReachable = false
+    world.unstartable = 'env'
+    await startSession($)
+    await gateway($, 'on')
+    const initial = gatewayRunsOf(world)
+    world.unstartable = undefined
+    world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+    let release = () => {}
+    world.ensureGate = new Promise<void>((resolve) => { release = resolve })
+
+    try {
+      await clock.advance(30_000)
+      expect(gatewayRunsOf(world), 'periodic ensure has begun but env has not run').toEqual([...initial, ['ensure', '--quiet']])
+    } finally {
+      release()
+    }
+    await clock.settle()
+    expect(gatewayRunsOf(world), 'discovery follows the completed ensure').toEqual([...initial, ['ensure', '--quiet'], ['env']])
+  })
+
+  test('does not read env for discovery after the periodic ensure rejects', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    world.isReachable = false
+    world.unstartable = 'env'
+    await startSession($)
+    await gateway($, 'on')
+    const initial = gatewayRunsOf(world)
+    world.unstartable = 'ensure'
+    world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+
+    await clock.advance(30_000)
+    expect(gatewayRunsOf(world), 'a rejected periodic ensure does not permit discovery').toEqual([...initial, ['ensure', '--quiet']])
+    expect(world.probes.at(-1)).toBe(`${GATEWAY}/healthz`)
+
+    world.unstartable = undefined
+    await clock.advance(30_000)
+    expect(gatewayRunsOf(world)).toEqual([...initial, ['ensure', '--quiet'], ['ensure', '--quiet'], ['env']])
+    expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+  })
+
+  for (const [failure, result] of Object.entries({
+    'exits non-zero': { exitCode: 1, stdout: ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY) },
+    'prints no block': { exitCode: 0, stdout: 'no wiring is configured\n' },
+    'omits the base URL': { exitCode: 0, stdout: '{\n  "env": { "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1[1m]" }\n}\n' },
+  })) {
+    test(`retries discovery at the next periodic ensure when env ${failure}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on)
+      world.isReachable = false
+      world.unstartable = 'env'
+      await startSession($)
+      await gateway($, 'on')
+      const initial = gatewayRunsOf(world)
+      world.unstartable = undefined
+      world.envExitCode = result.exitCode
+      world.envStdout = result.stdout
+
+      await clock.advance(30_000)
+      const afterFailure = [...initial, ['ensure', '--quiet'], ['env']]
+      expect(gatewayRunsOf(world)).toEqual(afterFailure)
+      expect(world.probes.at(-1), 'unusable discovery leaves the default address selected').toBe(`${GATEWAY}/healthz`)
+
+      world.envExitCode = 0
+      world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+      await clock.advance(28_000)
+      expect(gatewayRunsOf(world), 'discovery does not retry within the same ensure interval').toEqual(afterFailure)
+      await clock.advance(2000)
+      expect(gatewayRunsOf(world)).toEqual([...afterFailure, ['ensure', '--quiet'], ['env']])
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+    })
+  }
+
+  test('does not start discovery when the first env run completes but a later one rejects', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    world.isReachable = false
+    world.envExitCode = 1
+    await startSession($)
+    expect(await gateway($, 'on')).toContain('is not answering')
+
+    world.unstartable = 'env'
+    expect(await gateway($, 'on')).toContain('could not be run')
+    const beforePeriodic = gatewayRunsOf(world)
+    world.unstartable = undefined
+    world.envExitCode = 0
+    world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+
+    await clock.advance(30_000)
+    expect(gatewayRunsOf(world), 'only a rejected first env attempt arms discovery').toEqual([
+      ...beforePeriodic, ['ensure', '--quiet'],
+    ])
+    expect(world.probes.at(-1)).toBe(`${GATEWAY}/healthz`)
+  })
+
+  test('never runs discovery after normal wiring, even if a later recovery env run rejects', async ($, on) => {
+    const clock = mock.clock(on)
+    const world = worldOf(on)
+    await startSession($)
+    await gateway($, 'on')
+    expect(wiredEnvOf(world)).toEqual(WIRED)
+
+    world.isReachable = false
+    await clock.advance(4000)
+    world.unstartable = 'env'
+    world.isReachable = true
+    await clock.advance(4000)
+    expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+    expect(gatewayRunsOf(world)).toEqual([['ensure', '--quiet'], ['env'], ['ensure', '--quiet'], ['env']])
+
+    world.unstartable = undefined
+    world.isReachable = false
+    await clock.advance(30_000)
+    expect(gatewayRunsOf(world), 'the periodic ensure does not rediscover after a later rejected env run').toEqual([
+      ['ensure', '--quiet'], ['env'], ['ensure', '--quiet'], ['env'], ['ensure', '--quiet'],
+    ])
+  })
 
   test('handles a rejected wiring run after two reachable checks and retries later', async ($, on) => {
     const clock = mock.clock(on)
@@ -525,6 +683,59 @@ describe('/gateway', () => {
       expect(world.sets).toEqual([])
     })
   }
+
+  for (const failure of ['the gateway does not answer', 'the binary cannot run'] as const) {
+    const reason = failure === 'the binary cannot run' ? 'could not be run' : 'is not answering'
+
+    test(`on exposes only the endpoint origin when ${failure}`, async ($, on) => {
+      mock.clock(on)
+      const world = worldOf(on, { ANTHROPIC_BASE_URL: CUSTOM_ENDPOINT })
+      await startSession($)
+      world.isReachable = false
+      if (failure === 'the binary cannot run') world.unstartable = 'ensure'
+
+      const text = await gateway($, 'on')
+      expectPrivateEndpointOmitted(world, text)
+      expect(text).toContain(`${reason}; requests stay on ${CUSTOM_ORIGIN}`)
+      expect(world.logs.some((line) => line.includes(`ANTHROPIC_BASE_URL is already ${CUSTOM_ORIGIN};`))).toBe(true)
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBe(CUSTOM_ENDPOINT)
+      expect(world.sets).toEqual([])
+    })
+
+    for (const [kind, endpoint, label] of [
+      ['an empty value', '', 'api.anthropic.com'],
+      ['a non-HTTP URL', 'ftp://llm.example.com/v1', 'the configured endpoint'],
+      ['an invalid URL', 'not a URL', 'the configured endpoint'],
+    ] as const) {
+      test(`on labels ${kind} when ${failure}`, async ($, on) => {
+        mock.clock(on)
+        const world = worldOf(on, { ANTHROPIC_BASE_URL: endpoint })
+        await startSession($)
+        world.isReachable = false
+        if (failure === 'the binary cannot run') world.unstartable = 'ensure'
+
+        const text = await gateway($, 'on')
+        expect(text).toContain(`${reason}; requests stay on ${label}`)
+        if (endpoint !== '') expect(world.logs.some((line) => line.includes(`ANTHROPIC_BASE_URL is already ${label};`))).toBe(true)
+        expect(world.env.get('ANTHROPIC_BASE_URL')).toBe(endpoint)
+        expect(world.sets).toEqual([])
+      })
+    }
+  }
+
+  test('on preserves the binary failure when the current endpoint read rejects', async ($, on) => {
+    mock.clock(on)
+    const world = worldOf(on)
+    await startSession($)
+    world.unstartable = 'ensure'
+    world.rejectBaseUrlRead = true
+
+    const text = await gateway($, 'on').catch(() => undefined)
+    expect(text).toContain(GATEWAY_BIN)
+    expect(text).toContain('could not be run; requests stay on the current endpoint')
+    expect(world.sets).toEqual([])
+    expect(await gateway($, 'status')).toMatch(/^suspended:/)
+  })
 
   test('on omits stderr from a successful ensure when the gateway does not answer', async ($, on) => {
     mock.clock(on)
@@ -658,6 +869,27 @@ describe('/gateway rc', () => {
       }
       expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
       expect(await gateway($, 'status')).toMatch(/^suspended:/)
+    })
+  }
+
+  for (const failure of ['the gateway does not answer', 'the binary cannot run'] as const) {
+    test(`restore toasts show only the endpoint origin when ${failure}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on, { ANTHROPIC_BASE_URL: CUSTOM_ENDPOINT })
+      await startSession($)
+      expect(await gateway($, 'on')).toMatch(/^requests now go through/)
+      world.duringRc = async () => {
+        if (failure === 'the binary cannot run') world.unstartable = 'ensure'
+        else world.isReachable = false
+      }
+
+      const text = await gateway($, 'rc')
+      await clock.settle()
+      expectPrivateEndpointOmitted(world, text)
+      expect(world.toasts).toHaveLength(1)
+      const reason = failure === 'the binary cannot run' ? 'could not be run' : 'is not answering'
+      expect(world.toasts[0]).toContain(`${reason}; requests stay on ${CUSTOM_ORIGIN}`)
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBe(CUSTOM_ENDPOINT)
     })
   }
 
@@ -795,6 +1027,53 @@ describe('teammate following its lead', () => {
       expect(world.env.get('ANTHROPIC_BASE_URL'), 'one reachable check is not enough').toBeUndefined()
       await clock.advance(2000)
       expect(wiredEnvOf(world)).toEqual(env)
+    })
+  }
+
+  for (const withdraw of [false, true]) {
+    const afterLeadWins = withdraw ? 'returns to its own address when the lead drops its block' : 'counts two checks at the lead address even after an answer at its own'
+    test(afterLeadWins, async ($, on) => {
+      const clock = mock.clock(on)
+      const world = worldOf(on)
+      const path = `${LEADS}/${LEAD}.json`
+      const leadGateway = 'http://127.0.0.1:19100'
+      const leadEnv = { ...WIRED, ANTHROPIC_BASE_URL: leadGateway }
+      world.psStdout = TEAMMATE_COMMAND
+      world.files.set(path, leadFileOf('on'))
+      world.unstartable = 'env'
+      world.isReachable = false
+      await startSession($)
+
+      world.unstartable = undefined
+      world.envStdout = ENV_STDOUT.replace(GATEWAY, OTHER_GATEWAY)
+      await clock.advance(30_000)
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+
+      world.isReachable = true
+      world.reachableGateway = OTHER_GATEWAY
+      await clock.advance(2000)
+      expect(world.probes.at(-1)).toBe(`${OTHER_GATEWAY}/healthz`)
+      expect(world.env.get('ANTHROPIC_BASE_URL')).toBeUndefined()
+
+      world.files.set(path, JSON.stringify({ mode: 'on', gateway: leadGateway, env: leadEnv }))
+      world.reachableGateway = leadGateway
+      await clock.advance(2000)
+      expect(world.probes.at(-1), 'the lead block takes precedence over the discovered address').toBe(`${leadGateway}/healthz`)
+      expect(world.env.get('ANTHROPIC_BASE_URL'), 'the earlier answer at the discovered address does not count for the lead address').toBeUndefined()
+
+      if (!withdraw) {
+        await clock.advance(2000)
+        expect(wiredEnvOf(world)).toEqual(leadEnv)
+        return
+      }
+
+      world.files.set(path, JSON.stringify({ mode: 'on', gateway: leadGateway }))
+      world.reachableGateway = OTHER_GATEWAY
+      await clock.advance(2000)
+      expect(world.probes.at(-1), 'an env-less lead no longer supplies the probe address').toBe(`${OTHER_GATEWAY}/healthz`)
+      expect(world.env.get('ANTHROPIC_BASE_URL'), 'the lead address answer does not count for the discovered address').toBeUndefined()
+      await clock.advance(2000)
+      expect(wiredEnvOf(world)).toEqual({ ...WIRED, ANTHROPIC_BASE_URL: OTHER_GATEWAY })
     })
   }
 

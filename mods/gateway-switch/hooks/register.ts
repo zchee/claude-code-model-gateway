@@ -92,14 +92,14 @@ type Mode = 'waiting' | 'on' | 'off'
 const state = {
   mode: 'waiting' as Mode,
   wired: false,
-  gateway: DEFAULT_GATEWAY,
-  /** Only a rejected first wiring needs discovery before it can watch a non-default address. */
+  /** The last address supplied by the binary, never an address from a lead file. */
+  binaryGateway: undefined as string | undefined,
+  /** Only a rejected first attempt to obtain the env block can arm discovery. */
   discovery: 'idle' as 'idle' | 'pending' | 'done',
-  /** A block found during discovery must supply both the probes and the recovery wiring. */
-  recoveryEnv: undefined as GatewayEnv | undefined,
   saved: undefined as Snapshot | undefined,
   failures: 0,
-  successes: 0,
+  /** Only consecutive answers from the same recovery address count. */
+  recoveryStreak: undefined as { address: string; count: number } | undefined,
   lastEnsureMs: 0,
   isDegraded: false,
   isBusy: false,
@@ -145,9 +145,25 @@ function serially<T>(change: () => Promise<T>): Promise<T> {
 
 class GatewayRunError extends Error {}
 
-/** Names the endpoint that a failed wiring attempt leaves in use. */
+/** Names an endpoint without exposing userinfo, paths, queries or fragments. */
+function endpointLabel(value: string | undefined): string {
+  if (!value) return 'api.anthropic.com'
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin
+  } catch {
+    // Do not echo malformed input; it may still contain private values.
+  }
+  return 'the configured endpoint'
+}
+
+/** A failed read must not obscure the wiring failure being reported. */
 async function currentEndpointOf($: EngineInterface): Promise<string> {
-  return (await $.env.get('ANTHROPIC_BASE_URL')) ?? 'api.anthropic.com'
+  try {
+    return endpointLabel(await $.env.get('ANTHROPIC_BASE_URL'))
+  } catch {
+    return 'the current endpoint'
+  }
 }
 
 /** Distinguishes a rejected process call from a command that ran and exited non-zero. */
@@ -218,6 +234,19 @@ async function leadOf($: EngineInterface, leader: string): Promise<{ mode: Mode;
   }
 }
 
+function wiredAddress(): string {
+  return state.env?.ANTHROPIC_BASE_URL ?? DEFAULT_GATEWAY
+}
+
+function followedEnv(): GatewayEnv | undefined {
+  return state.leader === undefined ? undefined : state.leadEnv
+}
+
+/** An unwired session follows the current lead block without losing its own address. */
+function recoveryAddress(): string {
+  return followedEnv()?.ANTHROPIC_BASE_URL ?? state.binaryGateway ?? DEFAULT_GATEWAY
+}
+
 /**
  * Writes this lead's mode for its teammates. `on` covers a suspended gateway
  * and an open `/gateway rc`, which each teammate's own watchdog handles.
@@ -240,7 +269,8 @@ async function publish($: EngineInterface): Promise<void> {
     state.published = undefined
   }
   const pid = await pidOf($)
-  const text = JSON.stringify({ mode: state.mode, gateway: state.gateway, env: state.env, pid: pid === undefined ? undefined : Number(pid) })
+  const gateway = state.wired ? wiredAddress() : recoveryAddress()
+  const text = JSON.stringify({ mode: state.mode, gateway, env: state.env, pid: pid === undefined ? undefined : Number(pid) })
   if (text === state.published) return
   for (const leadId of state.leadIds) await $.fs.write(await leadFileOf($, leadId), text)
   state.published = text
@@ -292,15 +322,25 @@ function stringsOf(env: unknown): Partial<GatewayEnv> {
   return block as Partial<GatewayEnv>
 }
 
+function armDiscoveryOnRejection(error: unknown): never {
+  if (error instanceof GatewayRunError && state.discovery === 'idle') state.discovery = 'pending'
+  throw error
+}
+
 async function readGatewayEnvBlock($: EngineInterface): Promise<Partial<GatewayEnv> | undefined> {
-  const run = await runGateway($, ['env'], 30_000)
-  return run.exitCode === 0 ? envBlockOf(run.stdout) : undefined
+  const run = await runGateway($, ['env'], 30_000).catch(armDiscoveryOnRejection)
+  const block = run.exitCode === 0 ? envBlockOf(run.stdout) : undefined
+  const address = block?.ANTHROPIC_BASE_URL
+  if (address) state.binaryGateway = address
+  // A completed first run does not arm discovery. Once armed, only an
+  // actual address ends these retries, not a settled but unusable result.
+  if (address || state.discovery === 'idle') state.discovery = 'done'
+  return block
 }
 
 async function gatewayEnvOf($: EngineInterface): Promise<GatewayEnv> {
   const block = await readGatewayEnvBlock($)
   if (block === undefined) $.ui.log('gateway: `model-gateway env` printed no env block; using the fixed values without pins', { to: 'debug' })
-  if (block?.ANTHROPIC_BASE_URL) state.discovery = 'done'
   return { ...DEFAULT_ENV, ...block }
 }
 
@@ -380,24 +420,18 @@ async function applyEnv($: EngineInterface, env: GatewayEnv | Snapshot): Promise
  * session as it was and says why when it does not. A held write turns the
  * gateway off, since checking again would only meet the same hold.
  *
- * `given` is the env block already read during discovery or wired by a lead,
- * so recovery does not ask the gateway CLI for a different address.
+ * A lead's block saves its teammate a CLI run; local recovery reads a fresh
+ * block so it does not reapply pins from before the outage.
  */
 async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
-  if (state.wired) return `requests already go through ${state.gateway}`
+  if (state.wired) return `requests already go through ${wiredAddress()}`
   let ensured: ProcessRunResult | undefined
   let env = given
   if (env === undefined) {
-    try {
-      ensured = await ensureGateway($)
-      env = await gatewayEnvOf($)
-    } catch (error) {
-      if (error instanceof GatewayRunError && state.discovery === 'idle') state.discovery = 'pending'
-      throw error
-    }
+    ensured = await ensureGateway($).catch(armDiscoveryOnRejection)
+    env = await gatewayEnvOf($)
   }
   const health = await probe($, env.ANTHROPIC_BASE_URL)
-  state.gateway = env.ANTHROPIC_BASE_URL
   if (!health.reachable) {
     const detail = ensured !== undefined && ensured.exitCode !== 0
       ? ensured.stderr.split(/\r\n?|\n/).map((line) => line.trim()).filter(Boolean).slice(-2).join('; ')
@@ -413,17 +447,15 @@ async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
     state.leader = undefined
     return `Claude Code held a gateway variable (${held}); requests stay on api.anthropic.com`
   }
-  state.gateway = env.ANTHROPIC_BASE_URL
   state.env = env
   state.discovery = 'done'
-  state.recoveryEnv = undefined
   state.wired = true
   state.failures = 0
-  state.successes = 0
+  state.recoveryStreak = undefined
   state.isDegraded = !health.ok
   const pins = [env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL].filter(Boolean)
   const note = health.ok ? '' : ' (the gateway reports a problem behind it; gateway models may fail)'
-  return `requests now go through ${state.gateway}, pins ${pins.length > 0 ? pins.join(', ') : 'unchanged'}${note}`
+  return `requests now go through ${wiredAddress()}, pins ${pins.length > 0 ? pins.join(', ') : 'unchanged'}${note}`
 }
 
 /**
@@ -431,13 +463,13 @@ async function wire($: EngineInterface, given?: GatewayEnv): Promise<string> {
  * module reloaded while wired) only the base URL is cleared.
  */
 async function unwire($: EngineInterface): Promise<string> {
+  state.recoveryStreak = undefined
   if (!state.wired) return 'requests already go to api.anthropic.com'
   if (state.saved === undefined) await $.env.set('ANTHROPIC_BASE_URL', undefined)
   else await applyEnv($, state.saved)
   state.wired = false
   state.saved = undefined
   state.failures = 0
-  state.successes = 0
   return 'requests now go to api.anthropic.com'
 }
 
@@ -478,18 +510,15 @@ async function isBridgeRegistered($: EngineInterface, projectDir: string): Promi
  * api.anthropic.com when the lead was turned off. A lead still waiting for
  * Remote Control has turned nothing on or off, so a teammate wired some
  * other way (the tmux environment) is left as it is; so is every teammate
- * of a lead that wrote no file (an older version of this mod). Returns
- * whether it moved.
+ * whose lead has not left an initial instruction. A teammate that is on
+ * still checks its own health. Returns whether the lead's mode moved it.
  */
 async function follow($: EngineInterface, leader: string): Promise<boolean> {
   const lead = await leadOf($, leader)
   // A `/gateway on` or `off` while the file was read ended the following.
-  if (lead === undefined || state.leader !== leader) return false
-  state.leadEnv = lead.env
-  if (lead.mode === 'on' && !state.wired && lead.env !== undefined && lead.env.ANTHROPIC_BASE_URL !== state.gateway) {
-    state.gateway = lead.env.ANTHROPIC_BASE_URL
-    state.successes = 0
-  }
+  if (state.leader !== leader) return false
+  state.leadEnv = lead?.env
+  if (lead === undefined) return false
   if (lead.mode === 'on' && state.mode !== 'on') {
     state.mode = 'on'
     $.ui.toast(`gateway: the lead routes through the gateway; ${await wire($, lead.env)}`)
@@ -522,42 +551,45 @@ async function tick($: EngineInterface): Promise<void> {
     $.ui.toast(`gateway: Remote Control registered; ${await wire($)}`)
     return
   }
-  const health = await probe($, state.gateway)
-  if (state.wired) {
-    if (health.reachable) {
-      state.failures = 0
-      if (!health.ok && !state.isDegraded) $.ui.toast('gateway: the gateway reports a problem behind it; gateway models may fail')
-      state.isDegraded = !health.ok
-      return
-    }
-    state.failures += 1
-    if (state.failures < FAILURES_TO_UNWIRE) return
-    $.ui.toast(`gateway: ${state.gateway} stopped answering; ${await unwire($)}`)
+  if (state.wired) await checkWired($)
+  else await checkRecovery($)
+}
+
+async function checkWired($: EngineInterface): Promise<void> {
+  const address = wiredAddress()
+  const health = await probe($, address)
+  if (health.reachable) {
+    state.failures = 0
+    if (!health.ok && !state.isDegraded) $.ui.toast('gateway: the gateway reports a problem behind it; gateway models may fail')
+    state.isDegraded = !health.ok
     return
   }
-  if (!health.reachable) {
-    state.successes = 0
-    if ((await $.clock.now()) - state.lastEnsureMs < ENSURE_INTERVAL_MS) return
-    await ensureGateway($)
-    if (state.discovery === 'pending' && (state.leader === undefined || state.leadEnv === undefined)) {
-      const block = await readGatewayEnvBlock($)
-      const address = block?.ANTHROPIC_BASE_URL
-      if (address) {
-        state.discovery = 'done'
-        state.recoveryEnv = { ...DEFAULT_ENV, ...block, ANTHROPIC_BASE_URL: address }
-        if (address !== state.gateway) {
-          state.gateway = address
-          if ((await probe($, address)).reachable) state.successes = 1
-        }
-      }
-    }
+  state.failures += 1
+  if (state.failures < FAILURES_TO_UNWIRE) return
+  $.ui.toast(`gateway: ${address} stopped answering; ${await unwire($)}`)
+}
+
+async function checkRecovery($: EngineInterface): Promise<void> {
+  const address = recoveryAddress()
+  if ((await probe($, address)).reachable) {
+    const previous = state.recoveryStreak
+    const count = previous?.address === address ? previous.count + 1 : 1
+    state.recoveryStreak = { address, count }
+    if (count < SUCCESSES_TO_REWIRE || recoveryAddress() !== address) return
+    $.ui.toast(`gateway: the gateway answers again; ${await wire($, followedEnv())}`)
     return
   }
-  state.successes += 1
-  if (state.successes < SUCCESSES_TO_REWIRE) return
-  const leadEnv = state.leader === undefined ? undefined : state.leadEnv
-  const recoveryEnv = state.recoveryEnv?.ANTHROPIC_BASE_URL === state.gateway ? state.recoveryEnv : undefined
-  $.ui.toast(`gateway: the gateway answers again; ${await wire($, leadEnv ?? recoveryEnv)}`)
+
+  state.recoveryStreak = undefined
+  if ((await $.clock.now()) - state.lastEnsureMs < ENSURE_INTERVAL_MS) return
+  await ensureGateway($)
+  if (state.discovery !== 'pending' || followedEnv() !== undefined) return
+  await readGatewayEnvBlock($)
+  // Only a changed target gets an immediate probe; the old one just failed.
+  const discovered = recoveryAddress()
+  if (discovered !== address && (await probe($, discovered)).reachable) {
+    state.recoveryStreak = { address: discovered, count: 1 }
+  }
 }
 
 /**
@@ -588,7 +620,7 @@ async function remoteControlThroughFirstParty($: EngineInterface): Promise<void>
     await serially(async () => {
       state.rcHold = false
       if (wasWired && state.mode === 'on') {
-        const text = await wire($, state.leader === undefined ? undefined : state.leadEnv).catch(gatewayRunFailure)
+        const text = await wire($, followedEnv()).catch(gatewayRunFailure)
         $.ui.toast(`gateway: ${text}`)
       }
     })
@@ -600,8 +632,8 @@ function statusOf(): string {
   if (state.mode === 'waiting' && state.leader !== undefined) return `following the lead session ${state.leader}, which has not turned the gateway on; \`/gateway on\` switches this teammate alone`
   if (state.mode === 'waiting') return 'waiting for Remote Control to register; `/gateway on` switches now'
   if (state.rcHold) return 'paused for /remote-control; the gateway returns when the dialog closes'
-  if (state.wired) return `on: requests go through ${state.gateway}${state.isDegraded ? ' (degraded)' : ''}`
-  return `suspended: ${state.gateway} is not answering; requests go to api.anthropic.com until it does`
+  if (state.wired) return `on: requests go through ${wiredAddress()}${state.isDegraded ? ' (degraded)' : ''}`
+  return `suspended: ${recoveryAddress()} is not answering; requests go to api.anthropic.com until it does`
 }
 
 /**
@@ -738,14 +770,12 @@ async function setUp($: EngineInterface): Promise<void> {
   if (current !== undefined && current === (env?.ANTHROPIC_BASE_URL ?? DEFAULT_GATEWAY)) {
     state.mode = 'on'
     state.wired = true
-    state.gateway = current
     state.env = env
     state.discovery = 'done'
   } else if (current !== undefined) {
-    if (env !== undefined) state.gateway = env.ANTHROPIC_BASE_URL
     state.mode = 'off'
     state.leader = undefined
-    $.ui.log(`gateway: ANTHROPIC_BASE_URL is already ${current}; this session is left alone`, { to: 'debug' })
+    $.ui.log(`gateway: ANTHROPIC_BASE_URL is already ${endpointLabel(current)}; this session is left alone`, { to: 'debug' })
   }
   const leader = state.leader
   if (leader !== undefined) {

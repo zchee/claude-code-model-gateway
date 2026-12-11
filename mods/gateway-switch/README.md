@@ -1,10 +1,11 @@
 # gateway-switch
 
 A Claude Code mod in `mods/gateway-switch` that switches a running session
-between `api.anthropic.com` and the local [Model Gateway](../../README.md):
-onto the gateway once Remote Control has registered, on `/gateway on`, or
-as the session starts after `/gateway setup`, and back to
-`api.anthropic.com` while the gateway does not answer.
+between its prior endpoint (normally `api.anthropic.com`) and the local
+[Model Gateway](../../README.md). It attempts to switch to the gateway once
+Remote Control has registered, on `/gateway on`, or as a session starts
+after `/gateway setup`. It restores the prior endpoint while the gateway
+does not answer.
 
 Remote Control refuses to start in a session whose `ANTHROPIC_BASE_URL`
 points anywhere but `api.anthropic.com`, and Model Gateway works by setting
@@ -31,7 +32,7 @@ this repository. The mod only decides when the session uses the gateway.
    ```
 
 4. Optionally, run `/gateway setup` once in the project so that every
-   session started there turns the gateway on at once (see
+   session started there attempts to switch to the gateway at once (see
    [On at every start](#on-at-every-start)).
 
 ## What it does
@@ -42,8 +43,9 @@ left alone; one already pointed at the gateway counts as wired.
 
 - **Remote Control detection.** After Remote Control registers an
   environment, Claude Code writes `bridge-pointer.json` into the project's
-  folder under `~/.claude/projects` (the one that holds the session's
-  transcript), naming the pid of the process that owns it. Every session
+  folder under `~/.claude/projects` by default (the one that holds the session's
+  transcript), naming the pid of the process that owns it. The `projects`
+  directory follows `CLAUDE_CONFIG_DIR` when set. Every session
   also listens on a messaging socket named after its own pid
   (`CLAUDE_CODE_MESSAGING_SOCKET`, `.../cc-socks/<pid>.sock`). When the
   pointer names this process, the mod wires the gateway.
@@ -57,38 +59,44 @@ left alone; one already pointed at the gateway counts as wired.
   `/gateway on` and the switch at session start name the executable and
   say it "could not be run". That message and the one for a gateway that
   does not answer say requests stay on the endpoint the session already
-  used (`api.anthropic.com` if none was set). If `ensure --quiet` exits
-  non-zero and the gateway does not answer, the message ends with up to
-  two of the last non-empty stderr lines, trimmed and joined with `; `.
+  used (`api.anthropic.com` if none was set). Messages about that endpoint
+  show only its scheme, host and port. If `ensure --quiet` exits non-zero
+  and the env step reaches a health probe that gets no answer, the message
+  ends with up to two of the last non-empty lines of captured stderr,
+  trimmed and joined with `; `.
 - **Teammates.** Since 2.1.301 Claude Code starts a tmux teammate with every
   variable a person's plugin wrote set back to the value it had before the
   write, so `/gateway on` in a lead never reaches the teammates it spawns:
-  they start on `api.anthropic.com`, and one whose agent pins a gateway
-  model falls back to the lead's. The mod therefore has each lead write its
-  mode and the env block it wired to
-  `~/.claude/gateway-switch/leads/<session id>.json` on every change and
-  again just before it spawns a teammate (under each id it has had, since
-  `/clear` gives the process a new one), and a session whose
-  command line carries `--agent-id` and `--parent-session-id` (how Claude
-  Code starts a tmux teammate) reads its lead's file. It wires at session
-  start from that block, without starting the gateway CLI (a few hundred
-  milliseconds), and holds each model request at `turn.step` until that is
-  done, so its first request already goes through the gateway. A hook may
-  hold a request for at most 10 seconds of its own time; a lead file
-  without an env block makes the teammate run the gateway CLI instead,
-  which can take longer, and its first request then goes out unwired. Every check after that wires it when
-  the lead is on and unwires it when the lead was turned off. While the
-  lead still waits for Remote Control, a teammate wired some other way (a
-  gateway URL in the tmux environment) is left as it is, and so is every
-  teammate of a lead that wrote no file (an older version of this mod).
+  they inherit the prior endpoint (normally `api.anthropic.com`) and a
+  teammate whose agent pins a gateway model falls back to the lead's model.
+  The mod has each lead publish its mode and wired env block on each change
+  and makes sure its current session id has an up-to-date record before it
+  spawns a teammate. Records for previous ids stay current too, since
+  `/clear` gives the process a new id. The files are stored in
+  `$CLAUDE_CONFIG_DIR/gateway-switch/leads/<session id>.json`, where the
+  config directory defaults to `~/.claude`.
+  A tmux teammate identifies its lead from `--agent-id` and
+  `--parent-session-id`. When the lead is on, the teammate attempts to wire
+  at session start, using the lead's block without starting the gateway CLI
+  if the block is present. The first model request waits at `turn.step` for
+  that attempt, and uses the gateway if it answers and wiring succeeds
+  within the hook's 10-second wait limit. Without a block, the teammate runs
+  the gateway CLI, which can outlast the wait.
+  Subsequent checks follow the lead's changes to on or off. There is no
+  initial lead-driven wiring while the lead is waiting for Remote Control
+  or has no record; an already wired teammate still checks its own route.
 - **Health watchdog.** Two checks in a row that get no answer within three
-  seconds restore the remembered values, which sends requests back to
-  `api.anthropic.com`. Two answering checks wire the gateway again. While
-  it is down, `ensure --quiet` runs at most every 30 seconds. If the
-  binary could not run at first, the mod reads the gateway's address again
-  after a retry of `ensure --quiet` completes. A gateway that answers with
-  `ok: false` stays wired, since only the proxy behind it is down and
-  Claude models still pass through; a toast says so once.
+  seconds restore the prior endpoint (normally `api.anthropic.com`). Two
+  answering checks at the same address trigger a new wiring attempt, which
+  reads fresh pins from the binary unless a lead supplies its block. An
+  unwired session probes the current lead block's address, if any, otherwise
+  the last address it learned from the binary or the default. While that
+  address is unreachable, `ensure --quiet` runs at most every 30 seconds.
+  Address discovery only retries when the first attempt to read the address
+  could not run the binary, no lead block is available, and the periodic
+  `ensure --quiet` completes. Those retries stop once an address is learned.
+  A gateway that answers with `ok: false` stays wired, since only the proxy
+  behind it is down and Claude models still pass through; a toast says so once.
 
 ## `/gateway`
 
@@ -97,7 +105,7 @@ left alone; one already pointed at the gateway counts as wired.
 | `on` | Wires the gateway now, without waiting for Remote Control |
 | `off` | Restores the remembered values and stays off, through Remote Control and gateway recovery alike |
 | `rc` | Opens Claude Code's own `/remote-control` dialog from a wired session (connect, or disconnect before switching accounts), then wires the gateway again |
-| `setup` | Adds a SessionStart hook to the project's `.claude/settings.local.json` that turns the gateway on as each session starts there; the current session is left as it is |
+| `setup` | Adds a SessionStart marker to the project's `.claude/settings.local.json` so the mod attempts to wire each session at startup; does not switch the current session |
 | none, or `status` | Says whether the session is waiting, following its lead, on, suspended or off |
 
 In a teammate, `on` and `off` also stop it from following its lead.
@@ -123,10 +131,9 @@ does nothing when the group is already there:
 The group marks the project; the hook itself does nothing (`:` is the
 shell's no-op) and sends Claude Code nothing. As each session starts, the
 mod reads the project's `.claude/settings.local.json`, and when the group
-is there it turns the gateway on itself, the same way in every kind of
-session, `claude -p` and the Agent SDK included. It wires without holding
-`session.start`, and each model request waits for the wiring as a
-teammate's does.
+is there it attempts to wire the gateway itself, including in `claude -p`
+and the Agent SDK. It does not hold `session.start`; model requests wait
+for the attempt as they do in a teammate.
 
 The mod reads the file instead of watching the hook run. Claude Code can
 seat its security default plugin (`cc-plugin-sec-default`) before the
@@ -158,9 +165,10 @@ line earlier versions of this mod, which watched the hook, caused.
 - `setup` rewrites the file as two-space JSON. A change Claude Code writes
   to the same file between its read and its write (an "always allow" from
   another session in the project) is lost.
-- The session does not wait for Remote Control: it starts wired, and
-  `/remote-control` does not work in a wired session (see
-  [below](#remote-control-in-a-wired-session)). `/gateway rc` opens it.
+- The session attempts to wire without waiting for Remote Control. If it
+  succeeds, `/remote-control` does not work directly; use `/gateway rc`
+  if the prior endpoint was first-party (see
+  [below](#remote-control-in-a-wired-session)).
 - A tmux teammate reads the same file, and keeps following its lead instead
   of turning on by itself. A session whose `ANTHROPIC_BASE_URL` already
   points at another endpoint is left alone, as it is without the group.
@@ -176,14 +184,14 @@ command, and running it answers `Unknown command: /remote-control`; after
 the next reload the command is gone. Remote Control itself stays connected
 while the session is wired.
 
-`/gateway rc` works around both: it unwires the gateway, runs
-`/reload-plugins` so that the list is rebuilt while the session is
-first-party, runs `/remote-control`, and wires the gateway again when the
-dialog closes. The health watchdog holds still meanwhile, and a
-`/gateway off` given during the dialog keeps the session unwired. If the
-rebuilt list still has no `/remote-control`, Remote Control is disabled for
-another reason (sign-in, organization policy, a feature flag) and a toast
-says so.
+`/gateway rc` works around both when the prior endpoint is first-party. It
+unwires the gateway, restoring that endpoint, then runs `/reload-plugins`
+to rebuild the list and runs `/remote-control`. It attempts to wire the
+gateway again when the dialog closes. The health watchdog holds still
+meanwhile, and a `/gateway off` during the dialog keeps the session unwired.
+If the restored endpoint is not first-party, or sign-in, organization
+policy or a feature flag disables Remote Control, the rebuilt list may
+still have no `/remote-control`; a toast says so.
 
 ## Limits
 
@@ -192,15 +200,15 @@ says so.
   file where the mod looks (it may keep the pointer in its v5 storage). Use
   `/gateway on` once Remote Control is up.
 - A request already retrying when the gateway goes down may keep retrying
-  against it; requests that start after the switch go to
-  `api.anthropic.com`.
+  against it; requests that start after the switch go to the prior endpoint
+  (normally `api.anthropic.com`).
 - `claude -p` and the Agent SDK never register Remote Control. Use
-  `/gateway setup` in the project to wire those sessions at startup.
+  `/gateway setup` in the project so those sessions attempt to wire at startup.
 - Only tmux teammates follow their lead. An in-process teammate or a
   subagent runs in the lead's own process and is wired with it.
 - The plugin API has no way to delete a file, so each lead's file stays in
-  `~/.claude/gateway-switch/leads/` after the session ends; each is a few
-  hundred bytes.
+  `gateway-switch/leads/` under the config directory after the session
+  ends; each is a few hundred bytes.
 - The `turn.step` hook passes every session's model responses through the
   mod's hooks worker, whether or not the session is a teammate, because a
   hook cannot be registered for teammates alone.
