@@ -138,8 +138,10 @@ with no output. It never starts or recovers the gateway, wires a project, discov
 SessionStart admission and publication errors go to stderr and exit 1. Common diagnostics:
 
 - `model-gateway: legacy installation detected; keep using the Node plugin.`: Node evidence or a readable
-  unfinished or rolled-back journal blocks publication. This message alone does not prove Node is installed.
-  Keep using Node if it is installed; leave the files unchanged and inspect any unresolved history.
+  unfinished or rolled-back journal blocks publication. When followed by a `model-gateway: cause:` line, read it
+  for the first finding. If it reports more causes, use `model-gateway doctor` to inspect the evidence it can read.
+  If either registry path fails to resolve, doctor lists no registry causes. A registration can still block
+  publication if its install path is missing. Keep using Node if installed and leave the files unchanged.
 - `model-gateway: configuration anchor changed; retry after initialization finishes if the layout is unchanged.`
   The hook detected a change while publishing or checking an explicit state-directory override. This can happen
   when another command creates a gateway directory during first use. The hook does not retry on its own.
@@ -189,8 +191,10 @@ even when empty, then the project's `.claude/settings.local.json`, the project's
   `Model Gateway cannot serve the legacy endpoint http://api.anthropic.com. Use an explicit env write to switch it, or env --remove to unwire.`
   An explicit disable takes precedence over this case.
 - **Node installation detected**: Go refuses before checking gateway health, repairing wiring or recovering.
-  A plain Node installation refusal prints only `model-gateway: legacy installation detected; keep using the Node plugin.`
-  on stderr, with exit 2 for a prompt or 1 otherwise. A committed migration journal does not override Node
+  A plain refusal prints `model-gateway: legacy installation detected; keep using the Node plugin.` on stderr,
+  followed by `model-gateway: cause:` when the check identified a cause. If that line reports more causes, use
+  `model-gateway doctor` to inspect them. A refusal combined with another failure keeps the ordinary readiness
+  guidance. The gate exits 2 for a prompt or 1 otherwise. A committed migration journal does not override Node
   evidence. An explicit disable or the legacy URL can take the earlier policy branch instead.
 - **stopped**: the gateway was stopped on purpose with `stop`. The stop survives reboots and upgrades, and
   automatic recovery honors it, so in a wired project the prompt gate refuses until the user runs `start` (or

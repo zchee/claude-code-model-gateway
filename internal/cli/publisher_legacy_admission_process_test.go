@@ -28,7 +28,6 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/claude-model-gateway/internal/cli"
-	"github.com/zchee/claude-model-gateway/internal/migrate"
 )
 
 func TestPublisherCommandsRefuseNodeBeforeMutation(t *testing.T) {
@@ -84,7 +83,7 @@ func TestPublisherCommandsRefuseNodeBeforeMutation(t *testing.T) {
 				var out, stderr bytes.Buffer
 				code := cli.RunProcessContext(ctx, append([]string{"model-gateway"}, args...), strings.NewReader(""), &out, &stderr, p)
 				if tt.legacy {
-					want := migrate.LegacyInstallationMessage + "\n"
+					want := legacyRefusalWithCause(linkedLegacyUserCause(f))
 					if code != 1 || out.Len() != 0 || stderr.String() != want {
 						t.Errorf("exit=%d stdout=%q stderr=%q; want refusal and %q", code, out.String(), stderr.String(), want)
 					}

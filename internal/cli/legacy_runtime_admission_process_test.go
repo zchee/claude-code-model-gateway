@@ -42,6 +42,25 @@ import (
 
 const legacyAdmissionLine = "model-gateway: legacy installation detected; keep using the Node plugin.\n"
 
+const legacyMoreCausesHint = ` (more causes exist; "model-gateway doctor" lists every cause)`
+
+func legacyRefusalWithCause(cause string) string {
+	return legacyAdmissionLine + "model-gateway: cause: " + cause + ".\n"
+}
+
+func legacyRuntimeCause(f configLinkHome, name string) string {
+	return fmt.Sprintf("%q is a Node gateway runtime file", filepath.Join(f.logicalGateway(), name))
+}
+
+func legacyRegistryCause(registry, row string) string {
+	return fmt.Sprintf("%q registers model-gateway@eigenwise-toolshed (%s)", registry, row)
+}
+
+func linkedLegacyUserCause(f configLinkHome) string {
+	return legacyRegistryCause(filepath.Join(f.config, "plugins", "installed_plugins.json"),
+		fmt.Sprintf("scope user, install path %q is present", filepath.Join(f.base, "old-plugin")))
+}
+
 func runSetupBeforeFetch(t *testing.T, f configLinkHome) (code int, stdout, stderr string, executableCalls int) {
 	t.Helper()
 	p := f.process()
@@ -83,24 +102,30 @@ func TestCommandsLeaveRunningNodeAlone(t *testing.T) {
 		goHome   bool
 		live     bool
 		badType  bool
+		later    string
 		socket   bool
 	}{
-		"error: setup on stopped registered Node":        {command: "setup", register: true},
-		"error: ensure on stopped registered Node":       {command: "ensure", register: true},
-		"error: start with Node running on another port": {command: "start", live: true},
-		"error: recover with both installation roots":    {command: "recover", goHome: true, live: true},
-		"error: start with stopped guardian record":      {command: "start", residue: "guardian.pid.json", body: `{"pid":0}`},
-		"error: start with malformed shim record":        {command: "start", residue: "shim.pid.json", body: "{invalid"},
-		"error: start with guardian pid mirror":          {command: "start", residue: "guardian.pid", body: "0\n"},
-		"error: start with shim pid mirror":              {command: "start", residue: "shim.pid", body: "0\n"},
-		"error: start with proxy pid mirror":             {command: "start", residue: "proxy.pid", body: "0\n"},
-		"error: start with proxy pid record":             {command: "start", residue: "proxy.pid.json", body: "null\n"},
-		"error: start with stale lock":                   {command: "start", residue: "lifecycle.lock", body: "{}\n"},
-		"error: start with non-listening socket inode":   {command: "start", residue: "gateway.sock", socket: true},
-		"error: start with wrong-type socket entry":      {command: "start", residue: "gateway.sock"},
-		"error: start with legacy stop marker":           {command: "start", residue: "intentionally-stopped.json", body: "{}\n"},
-		"error: start with legacy proxy executable":      {command: "start", residue: "bin/claude-code-proxy", body: configLinkProxy},
-		"error: start with unobservable proxy leaf":      {command: "start", residue: "bin", badType: true},
+		"error: setup on stopped registered Node":                          {command: "setup", register: true},
+		"error: ensure on stopped registered Node":                         {command: "ensure", register: true},
+		"error: start with Node running on another port":                   {command: "start", live: true},
+		"error: recover with both installation roots":                      {command: "recover", goHome: true, live: true},
+		"error: start with stopped guardian record":                        {command: "start", residue: "guardian.pid.json", body: `{"pid":0}`},
+		"error: start with malformed shim record":                          {command: "start", residue: "shim.pid.json", body: "{invalid"},
+		"error: start with guardian pid mirror":                            {command: "start", residue: "guardian.pid", body: "0\n"},
+		"error: start with shim pid mirror":                                {command: "start", residue: "shim.pid", body: "0\n"},
+		"error: start with proxy pid mirror":                               {command: "start", residue: "proxy.pid", body: "0\n"},
+		"error: start with proxy pid record":                               {command: "start", residue: "proxy.pid.json", body: "null\n"},
+		"error: start with stale lock":                                     {command: "start", residue: "lifecycle.lock", body: "{}\n"},
+		"error: start with non-listening socket inode":                     {command: "start", residue: "gateway.sock", socket: true},
+		"error: start with wrong-type socket entry":                        {command: "start", residue: "gateway.sock"},
+		"error: start with legacy stop marker":                             {command: "start", residue: "intentionally-stopped.json", body: "{}\n"},
+		"error: start with legacy proxy executable":                        {command: "start", residue: "bin/claude-code-proxy", body: configLinkProxy},
+		"error: recover names the legacy stop marker":                      {command: "recover", residue: "intentionally-stopped.json", body: "{}\n"},
+		"error: stop names the legacy shim record":                         {command: "stop", residue: "shim.pid.json", body: "null\n"},
+		"error: recover names the legacy proxy binary":                     {command: "recover", residue: "bin/claude-code-proxy", body: configLinkProxy},
+		"error: start with unobservable proxy leaf":                        {command: "start", residue: "bin", badType: true},
+		"error: start with guardian mirror before unobservable proxy leaf": {command: "start", residue: "guardian.pid", body: "0\n", later: "bin"},
+		"error: start with both guardian files reports only the mirror":    {command: "start", residue: "guardian.pid", body: "0\n", later: "guardian.pid.json"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -113,6 +138,9 @@ func TestCommandsLeaveRunningNodeAlone(t *testing.T) {
 			}
 			if tc.register {
 				f.legacyInstall(t, false)
+			}
+			if tc.later != "" {
+				configLinkWrite(t, filepath.Join(f.gateway, tc.later), "{}\n", 0o600)
 			}
 			if tc.socket {
 				leaveClosedLegacySocket(t, f.base, filepath.Join(f.gateway, tc.residue))
@@ -137,9 +165,16 @@ func TestCommandsLeaveRunningNodeAlone(t *testing.T) {
 			} else {
 				code, out, stderr = f.run(t.Context(), tc.command)
 			}
-			matched := stderr == legacyAdmissionLine
-			if tc.badType {
+			var matched bool
+			switch {
+			case tc.badType:
 				matched = strings.Contains(stderr, filepath.Join("model-gateway", "bin"))
+			case tc.register:
+				matched = stderr == legacyRefusalWithCause(linkedLegacyUserCause(f))
+			case tc.live:
+				matched = stderr == legacyRefusalWithCause(legacyRuntimeCause(f, "guardian.pid"))
+			default:
+				matched = stderr == legacyRefusalWithCause(legacyRuntimeCause(f, tc.residue))
 			}
 			if code != 1 || !matched {
 				t.Errorf("%s = (%d, %q, %q); want legacy refusal or failed observation for unsafe bin", tc.command, code, out, stderr)
@@ -278,7 +313,8 @@ func TestStopDoesNotPublishNodeStopIntent(t *testing.T) {
 			if tc.node {
 				beforeState := configLinkSnapshot(t, state)
 				code, out, stderr := f.run(t.Context(), "stop")
-				if code != 1 || stderr != legacyAdmissionLine || gets.Load() != 0 || posts.Load() != 0 {
+				want := legacyRefusalWithCause(legacyRuntimeCause(f, "guardian.pid"))
+				if code != 1 || stderr != want || gets.Load() != 0 || posts.Load() != 0 {
 					t.Errorf("stop = (%d, %q, %q), GETs=%d, POSTs=%d; want legacy refusal without control", code, out, stderr, gets.Load(), posts.Load())
 				}
 				assertLegacyProcessLive(t, child.pid, child.done)
@@ -341,7 +377,8 @@ func TestReadinessDoesNotAcceptHealthyNode(t *testing.T) {
 			input := fmt.Sprintf(`{"hook_event_name":%q,"cwd":%q}`, tc.event, f.project)
 			code := cli.RunProcessContext(t.Context(), []string{"model-gateway", "readiness-gate"}, strings.NewReader(input), io.Discard, &stderr, f.process())
 			if tc.legacy {
-				if code != tc.code || !strings.Contains(stderr.String(), "legacy installation detected; keep using the Node plugin.") {
+				want := legacyRefusalWithCause(legacyRuntimeCause(f, "bin/claude-code-proxy"))
+				if code != tc.code || stderr.String() != want {
 					t.Errorf("readiness = (%d, %q); want legacy refusal with exit %d", code, &stderr, tc.code)
 				}
 				configLinkAbsent(t, trace)

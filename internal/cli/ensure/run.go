@@ -224,7 +224,9 @@ func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
 	// into or keeps its default state in are created, under the short home lock before the wait.
 	ctx, releaseHome, err := selfinstall.BootstrapHome(ctx, call.Paths)
 	if err != nil {
-		writeSingleError(errStream, formatInstallError(err))
+		if !cmdctx.WriteLegacyRefusal(errStream, err) {
+			writeSingleError(errStream, formatInstallError(err))
+		}
 		return 1
 	}
 	defer releaseHome()
@@ -232,10 +234,21 @@ func Run(ctx context.Context, call cmdctx.Call, quiet bool) int {
 	lock := lifecycle.Lock{StateDir: stateDir, PID: os.Getpid(), Timeout: lc.LockTimeout}
 	exitCode := 0
 	if err := lock.With(ctx, func(lockCtx context.Context) error {
-		exitCode = runLocked(lockCtx, call, lc, project, stateDir, quiet, logStream, outStream, errStream)
-		return nil
+		// Keep all ordinary diagnostics in their old order, but do not probe a legacy install path under the lock.
+		var refusal error
+		report := func(raw string, err error) {
+			if cmdctx.IsCanonicalLegacyRefusal(err) {
+				refusal = err
+				return
+			}
+			writeSingleError(errStream, raw)
+		}
+		exitCode = runLocked(lockCtx, call, lc, project, stateDir, quiet, logStream, outStream, errStream, report)
+		return refusal
 	}); err != nil {
-		_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		if !cmdctx.WriteLegacyRefusal(errStream, err) {
+			_, _ = fmt.Fprintf(errStream, "model-gateway: %v\n", err)
+		}
 		return 1
 	}
 	return exitCode
@@ -251,9 +264,10 @@ func runLocked(
 	logStream io.Writer,
 	outStream io.Writer,
 	errStream io.Writer,
+	report func(string, error),
 ) int {
 	if err := selfinstall.CheckLegacy(ctx, call.Paths); err != nil {
-		writeSingleError(errStream, formatInstallError(err))
+		report(formatInstallError(err), err)
 		return 1
 	}
 	stopped, stopErr := (lifecycle.Files{StateDir: stateDir}).WithConfigAnchor(configanchor.From(ctx, stateDir)).StopMarkerPresent()
@@ -335,12 +349,14 @@ func runLocked(
 	}
 	abortAfterBuffer := func(cause error) int {
 		flushQuiet()
-		writeSingleError(errStream, cause.Error())
+		report(cause.Error(), cause)
 		return 1
 	}
 
 	if err := publishCommandLauncher(ctx, call); err != nil {
-		return abortAfterBuffer(errors.New(formatInstallError(err)))
+		flushQuiet()
+		report(formatInstallError(err), err)
+		return 1
 	}
 	if err := store.MigrateReadinessHooks(); err != nil {
 		return abortAfterBuffer(err)

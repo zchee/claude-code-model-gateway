@@ -60,7 +60,8 @@ func TestServiceIngressRefusesNodeBeforeControlState(t *testing.T) {
 			before := configLinkSnapshot(t, f.base)
 			code, out, stderr := f.run(t.Context(), tc.command)
 			if tc.node {
-				if code != 1 || out != "" || stderr != legacyAdmissionLine {
+				want := legacyRefusalWithCause(legacyRuntimeCause(f, "bin/claude-code-proxy"))
+				if code != 1 || out != "" || stderr != want {
 					t.Errorf("%s = (%d, %q, %q); want legacy refusal before control state", tc.command, code, out, stderr)
 				}
 				configLinkUnchanged(t, f.base, before)

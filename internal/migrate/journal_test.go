@@ -26,6 +26,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
+	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 )
 
@@ -1512,6 +1513,86 @@ func jrnlTPublisher(t *testing.T, stateDir string, legacy bool) (allowed, ok boo
 // jrnlTHistory builds the home of one case: root is a private directory that
 // holds the state directory and anything else the case needs.
 type jrnlTHistory func(t *testing.T, root, stateDir string)
+
+func TestPublicationHistoryState(t *testing.T) {
+	committed := jrnlTEvents(jrnlTKeepForward...)
+	rolledBack := jrnlTEvents(slices.Concat(jrnlTKeepForward, jrnlTKeepRollback)...)
+	pending := jrnlTEvents(jrnlTKeepForward[0])
+	journal := func(t *testing.T, root, name, events string) {
+		t.Helper()
+		jrnlTJournal(t, root, name, jrnlTKeepManifest, events)
+	}
+	tests := map[string]struct {
+		place     func(*testing.T, string)
+		state     migrate.HistoryState
+		allowed   bool
+		errPrefix func(string) string
+	}{
+		"success: absent history permits publication": {state: migrate.HistoryAbsent, allowed: true},
+		"success: committed history permits publication": {
+			place: func(t *testing.T, root string) { journal(t, root, jrnlTLatest, committed) },
+			state: migrate.HistoryCommitted, allowed: true,
+		},
+		"success: rolled-back history vetoes publication": {
+			place: func(t *testing.T, root string) { journal(t, root, jrnlTLatest, rolledBack) },
+			state: migrate.HistoryRolledBack,
+		},
+		"success: unfinished history vetoes publication": {
+			place: func(t *testing.T, root string) { journal(t, root, jrnlTLatest, pending) },
+			state: migrate.HistoryUnfinished,
+		},
+		"error: an older unfinished journal makes history ambiguous": {
+			place: func(t *testing.T, root string) {
+				journal(t, root, jrnlTOlder, pending)
+				journal(t, root, jrnlTLatest, committed)
+			},
+			errPrefix: func(string) string {
+				return fmt.Sprintf("migration journal %s is unfinished but %s is later", jrnlTOlder, jrnlTLatest)
+			},
+		},
+		"error: a regular file makes the history root unreadable": {
+			place:     func(t *testing.T, root string) { jrnlTWrite(t, root, "not a directory\n") },
+			errPrefix: func(root string) string { return "open migration root " + root + ": " },
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			migrationRoot := filepath.Join(home, ".claude", "model-gateway", "migration")
+			if tc.place != nil {
+				tc.place(t, migrationRoot)
+			}
+			anchor, err := configanchor.Observe(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = anchor.Close() }()
+			before := jrnlTTree(t, home)
+
+			state, allowed, err := migrate.PublicationHistoryState(t.Context(), anchor)
+			oldAllowed, oldErr := migrate.HistoryPermitsPublication(t.Context(), anchor)
+			if state != tc.state || allowed != tc.allowed {
+				t.Errorf("PublicationHistoryState() = (%q, %t, %v), want state %q and allow %t", state, allowed, err, tc.state, tc.allowed)
+			}
+			if tc.errPrefix == nil {
+				if err != nil {
+					t.Errorf("PublicationHistoryState() error = %v, want nil", err)
+				}
+			} else if want := tc.errPrefix(migrationRoot); err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("PublicationHistoryState() error = %v, want prefix %q", err, want)
+			}
+			if oldAllowed != allowed || fmt.Sprint(oldErr) != fmt.Sprint(err) {
+				t.Errorf("HistoryPermitsPublication() = (%t, %v), want (%t, %v)", oldAllowed, oldErr, allowed, err)
+			}
+			if diff := gocmp.Diff(before, jrnlTTree(t, home)); diff != "" {
+				t.Errorf("publication history changed the filesystem (-before +after):\n%s", diff)
+			}
+		})
+	}
+}
 
 func TestPublisherAllowed(t *testing.T) {
 	committed := jrnlTEvents(jrnlTKeepForward...)

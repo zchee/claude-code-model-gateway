@@ -3,6 +3,7 @@
 write-template ${HOME}/.claude/plugins/installed_plugins.json legacy_registry.json
 write-template ${PROJECT}/.claude/settings.local.json initial_local.json
 write-template ${HOME}/.claude/settings.json initial_user.json
+write-template ${WORK}/legacy.stderr legacy_stderr.txt
 
 snap pre ${PROJECT}/.claude/settings.local.json ${HOME}/.claude/settings.json ${STATE}/wired-projects.json ${HOME}/.claude/model-gateway/model-gateway.js
 
@@ -37,8 +38,9 @@ cmp stderr $WORK/legacy.stderr
 snap-check pre
 
 -- empty.stdout --
--- legacy.stderr --
+-- legacy_stderr.txt --
 model-gateway: legacy installation detected; keep using the Node plugin.
+model-gateway: cause: "${HOME}/.claude/plugins/installed_plugins.json" registers model-gateway@eigenwise-toolshed (scope user, install path "/installs/0.52.0" is missing).
 -- legacy_registry.json --
 {"plugins":{"model-gateway@eigenwise-toolshed":[{"version":"0.52.0","scope":"user","installPath":"/installs/0.52.0"}]}}
 -- initial_local.json --

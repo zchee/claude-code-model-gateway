@@ -45,51 +45,97 @@ type homeLock struct {
 	registries  []registryObservation // Evidence admitted under this flock.
 }
 
+var legacyRuntimeNames = [...]string{"guardian.pid", "guardian.pid.json", "shim.pid", "shim.pid.json", "proxy.pid", "proxy.pid.json", "lifecycle.lock", "gateway.sock", "intentionally-stopped.json"}
+
 // inspectLegacyRuntime observes only names used by the old runtime. The existence of
 // a record, even malformed, vetoes admission; it grants no authority over a PID.
-func inspectLegacyRuntime(anchor *configanchor.Anchor) (bool, error) {
+func inspectLegacyRuntime(ctx context.Context, anchor *configanchor.Anchor) (string, error) {
 	parent := anchor.LegacyGateway()
 	if parent == nil {
-		return false, nil
+		return "", nil
 	}
-	for _, name := range [...]string{"guardian.pid", "guardian.pid.json", "shim.pid", "shim.pid.json", "proxy.pid", "proxy.pid.json", "lifecycle.lock", "gateway.sock", "intentionally-stopped.json"} {
-		_, err := entryIdentity(parent, name)
+	for _, name := range legacyRuntimeNames {
+		_, err := legacyEntryIdentity(ctx, parent, name)
 		if !errors.Is(err, fs.ErrNotExist) {
-			return err == nil, err
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(anchor.LegacyGatewayPath(), name), nil
 		}
 	}
-	before, err := entryIdentity(parent, "bin")
+	return inspectLegacyProxy(ctx, anchor, parent)
+}
+
+// collectLegacyRuntime is a read-only census for doctor, not an admission check.
+func collectLegacyRuntime(ctx context.Context, anchor *configanchor.Anchor) []string {
+	parent := anchor.LegacyGateway()
+	if parent == nil {
+		return nil
+	}
+	var found []string
+	for _, name := range legacyRuntimeNames {
+		if ctx.Err() != nil {
+			return found
+		}
+		if _, err := legacyEntryIdentity(ctx, parent, name); err == nil {
+			found = append(found, filepath.Join(anchor.LegacyGatewayPath(), name))
+		}
+	}
+	if ctx.Err() == nil {
+		if path, err := inspectLegacyProxy(ctx, anchor, parent); err == nil && path != "" {
+			found = append(found, path)
+		}
+	}
+	return found
+}
+
+// runtimeEntryObserverKey lets tests record runtime identity probes without replacing them.
+type runtimeEntryObserverKey struct{}
+
+func legacyEntryIdentity(ctx context.Context, parent *os.File, name string) (identity, error) {
+	if observe, ok := ctx.Value(runtimeEntryObserverKey{}).(func(string)); ok {
+		observe(name)
+	}
+	return entryIdentity(parent, name)
+}
+
+// inspectLegacyProxy checks the legacy proxy name without following a replaced or linked bin directory.
+func inspectLegacyProxy(ctx context.Context, anchor *configanchor.Anchor, parent *os.File) (string, error) {
+	before, err := legacyEntryIdentity(ctx, parent, "bin")
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	path := filepath.Join(anchor.LegacyGatewayPath(), "bin")
 	fd, err := retryEINTR(func() (int, error) {
 		return unix.Openat(int(parent.Fd()), "bin", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	})
 	if err != nil {
-		return false, &fs.PathError{Op: "open directory", Path: path, Err: err}
+		return "", &fs.PathError{Op: "open directory", Path: path, Err: err}
 	}
 	bin := os.NewFile(uintptr(fd), path)
 	defer func() { _ = bin.Close() }()
 	st, err := fstatFile(bin)
 	if err != nil || identityOf(&st) != before {
-		return false, anchor.Refuse(path, err)
+		return "", anchor.Refuse(path, err)
 	}
 	if err := checkOwned(&st, path, "legacy bin directory", unix.S_IFDIR); err != nil {
-		return false, err
+		return "", err
 	}
-	_, err = entryIdentity(bin, "claude-code-proxy")
+	_, err = legacyEntryIdentity(ctx, bin, "claude-code-proxy")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
+		return "", err
 	}
-	after, checkErr := entryIdentity(parent, "bin")
+	after, checkErr := legacyEntryIdentity(ctx, parent, "bin")
 	if checkErr != nil || after != before {
-		return false, anchor.Refuse(path, checkErr)
+		return "", anchor.Refuse(path, checkErr)
 	}
-	return err == nil, nil
+	if err != nil {
+		return "", nil
+	}
+	return filepath.Join(path, "claude-code-proxy"), nil
 }
 
 // readBoundedRegular opens a diagnostic path without following its final entry.

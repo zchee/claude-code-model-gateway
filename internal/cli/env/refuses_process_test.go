@@ -17,6 +17,7 @@
 package env_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,8 +37,9 @@ func TestEnvRefusesBeforeWriting(t *testing.T) {
 	)
 
 	tests := map[string]struct {
-		mode  refusalMode
-		flags map[string]bool
+		mode         refusalMode
+		flags        map[string]bool
+		alsoRegistry bool
 	}{
 		"error: --write-project refuses legacy registry before any write": {
 			mode:  legacyRegistry,
@@ -75,6 +77,11 @@ func TestEnvRefusesBeforeWriting(t *testing.T) {
 			mode:  rolledBackJournal,
 			flags: map[string]bool{"--remove": true},
 		},
+		"error: --write-project reports only rolled-back history beside a legacy registration": {
+			mode:         rolledBackJournal,
+			flags:        map[string]bool{"--write-project": true},
+			alsoRegistry: true,
+		},
 		"error: truncated registry reports failing input without contents or writes": {
 			mode:  truncatedRegistry,
 			flags: map[string]bool{"--write-project": true},
@@ -96,10 +103,13 @@ func TestEnvRefusesBeforeWriting(t *testing.T) {
 			switch tt.mode {
 			case legacyRegistry:
 				f.placeLegacyRegistry(t)
-				wantErr = envCLITLegacyRefusal
+				wantErr = envCLITLegacyRefusal + fmt.Sprintf("model-gateway: cause: %q registers model-gateway@eigenwise-toolshed (scope user, install path \"/installs/0.52.0\" is missing).\n", f.cacheRegistry)
 			case rolledBackJournal:
 				f.placeJournal(t, true, false)
-				wantErr = envCLITLegacyRefusal
+				if tt.alsoRegistry {
+					f.placeLegacyRegistry(t)
+				}
+				wantErr = envCLITLegacyRefusal + fmt.Sprintf("model-gateway: cause: migration history at %q is rolled-back.\n", filepath.Join(f.legacyHome, "migration"))
 			case truncatedRegistry:
 				f.writeFile(t, f.cacheRegistry, `{"plugins":{"model-gateway@eigenwise-toolshed":[`, 0o600)
 				wantErr = "model-gateway: cannot verify model-gateway installation at " + f.cacheRegistry

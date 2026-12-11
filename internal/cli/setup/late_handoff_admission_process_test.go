@@ -168,7 +168,8 @@ func TestSetupRechecksEvidenceAfterHandoffWaits(t *testing.T) {
 			if _, err := os.Lstat(record); errors.Is(err, fs.ErrNotExist) {
 				t.Error("setup retired the guardian record after new legacy evidence")
 			}
-			if code != 1 || starts.Load() != 0 || !strings.Contains(f.errs.String(), migrate.LegacyInstallationMessage) {
+			want := migrate.LegacyInstallationMessage + "\n" + fmt.Sprintf("model-gateway: cause: %q is a Node gateway runtime file.\n", residue)
+			if code != 1 || starts.Load() != 0 || !strings.Contains(f.errs.String(), want) {
 				t.Errorf("setup did not refuse at the handoff boundary: exit=%d starts=%d stderr=%q", code, starts.Load(), f.errs.String())
 			}
 		})

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/zchee/claude-model-gateway/internal/cli/cmdctx"
 	"github.com/zchee/claude-model-gateway/internal/configanchor"
 	"github.com/zchee/claude-model-gateway/internal/migrate"
 )
@@ -45,7 +46,9 @@ func Run(ctx context.Context, args []string, publish func(context.Context) (stri
 		return 0
 	}
 	if errors.Is(err, migrate.ErrLegacy) {
-		_, _ = io.WriteString(stderr, migrate.LegacyInstallationMessage+"\n")
+		if !cmdctx.WriteLegacyRefusal(stderr, err) {
+			_, _ = io.WriteString(stderr, migrate.LegacyInstallationMessage+"\n")
+		}
 		return 1
 	}
 	if errors.Is(err, configanchor.ErrChanged) {

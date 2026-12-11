@@ -56,18 +56,7 @@ const (
 	diagPublishPrefix = "cannot publish model-gateway command launcher at "
 )
 
-type legacyInstallationError struct{}
-
-func (legacyInstallationError) Error() string {
-	return migrate.LegacyInstallationMessage
-}
-
-func (legacyInstallationError) Unwrap() error { return migrate.ErrLegacy }
-
-var (
-	errLegacyInstallation     error = legacyInstallationError{}
-	errPublicationLockNotHeld       = errors.New("model-gateway publication lock is not held")
-)
+var errPublicationLockNotHeld = errors.New("model-gateway publication lock is not held")
 
 type homeLockKey struct{}
 
@@ -102,27 +91,37 @@ func Eligible(resolver paths.Resolver) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = anchor.Close() }()
-	allowed, _, err := eligibleAt(context.Background(), resolver, anchor)
-	return allowed, err
+	_, err = eligibleAt(context.Background(), resolver, anchor)
+	return eligibilityResult(err)
 }
 
 // EligibleIn checks a scoped observation when the caller will continue using it.
 func EligibleIn(ctx context.Context, resolver paths.Resolver) (bool, error) {
+	return eligibilityResult(checkLegacyIn(ctx, resolver))
+}
+
+func eligibilityResult(err error) (bool, error) {
+	if _, refused := err.(*legacyInstallationError); refused { //nolint:errorlint // A wrapped refusal is an observation error.
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func checkLegacyIn(ctx context.Context, resolver paths.Resolver) error {
 	gatewayHome, err := resolver.GatewayHome()
 	if err != nil {
-		return false, err
+		return err
 	}
-	if anchor := configanchor.From(ctx, gatewayHome); anchor != nil {
-		allowed, _, err := eligibleAt(ctx, resolver, anchor)
-		return allowed, err
+	anchor := configanchor.From(ctx, gatewayHome)
+	if anchor == nil {
+		anchor, err = observeHome(resolver)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = anchor.Close() }()
 	}
-	anchor, err := observeHome(resolver)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = anchor.Close() }()
-	allowed, _, err := eligibleAt(ctx, resolver, anchor)
-	return allowed, err
+	_, err = eligibleAt(ctx, resolver, anchor)
+	return err
 }
 
 func observeHome(resolver paths.Resolver) (*configanchor.Anchor, error) {
@@ -181,12 +180,8 @@ func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *
 		}
 	}
 	if resolver != nil {
-		allowed, _, err := eligibleAt(ctx, *resolver, anchor)
-		if err != nil {
+		if _, err := eligibleAt(ctx, *resolver, anchor); err != nil {
 			return err
-		}
-		if !allowed {
-			return errLegacyInstallation
 		}
 	} else if err := eligibleLegacyAt(ctx, anchor); err != nil {
 		return err
@@ -207,20 +202,20 @@ func initializeHome(ctx context.Context, anchor *configanchor.Anchor, resolver *
 // eligibleLegacyAt decides the part of eligibility that the observed legacy directory holds: the history veto, both
 // launcher images and the runtime residue, followed by the home binding.
 func eligibleLegacyAt(ctx context.Context, anchor *configanchor.Anchor) error {
-	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil {
+	if cause, err := legacyHistoryVeto(ctx, anchor); err != nil {
 		return err
-	} else if !allowed {
-		return errLegacyInstallation
+	} else if cause.kind != 0 {
+		return &legacyInstallationError{first: cause}
 	}
-	if legacy, err := inspectLegacyLaunchers(anchor); err != nil {
+	if causes, err := inspectLegacyLaunchers(anchor); err != nil {
 		return err
-	} else if legacy {
-		return errLegacyInstallation
+	} else if causes.first.kind != 0 {
+		return causes.refusal()
 	}
-	if legacy, err := inspectLegacyRuntime(anchor); err != nil {
+	if path, err := inspectLegacyRuntime(ctx, anchor); err != nil {
 		return err
-	} else if legacy {
-		return errLegacyInstallation
+	} else if path != "" {
+		return &legacyInstallationError{first: legacyCause{kind: legacyRuntime, path: path}}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -228,43 +223,60 @@ func eligibleLegacyAt(ctx context.Context, anchor *configanchor.Anchor) error {
 	return anchor.Check()
 }
 
-func historyPermitsPublication(ctx context.Context, anchor *configanchor.Anchor) (bool, error) {
-	allowed, err := migrate.HistoryPermitsPublication(ctx, anchor)
+func legacyHistoryVeto(ctx context.Context, anchor *configanchor.Anchor) (legacyCause, error) {
+	state, allowed, err := migrate.PublicationHistoryState(ctx, anchor)
 	if err != nil {
-		return false, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
+		return legacyCause{}, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
 	}
-	return allowed, nil
+	if allowed {
+		return legacyCause{}, nil
+	}
+	return legacyCause{kind: legacyHistory, path: filepath.Join(anchor.LegacyGatewayPath(), "migration"), state: state}, nil
 }
 
-func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanchor.Anchor) (bool, []registryObservation, error) {
-	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil || !allowed {
-		return false, nil, err
+func eligibleAt(ctx context.Context, resolver paths.Resolver, anchor *configanchor.Anchor) ([]registryObservation, error) {
+	if cause, err := legacyHistoryVeto(ctx, anchor); err != nil {
+		return nil, err
+	} else if cause.kind != 0 {
+		return nil, &legacyInstallationError{first: cause}
 	}
-	registries, registryLegacy, registryErr := observeRegistries(ctx, resolver)
+	registries, causes, registryErr := observeRegistries(ctx, resolver)
 	if err := ctx.Err(); err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	if err := anchor.Check(); err != nil {
-		return false, nil, err
+		return nil, err
 	}
-	launcherLegacy, launcherErr := inspectLegacyLaunchers(anchor)
+	launchers, launcherErr := inspectLegacyLaunchers(anchor)
+	causes.merge(launchers)
 	// Resolving registries can invoke collaborators; decide on history again
 	// before authorizing the operation, even when both directory bindings match.
-	if allowed, err := historyPermitsPublication(ctx, anchor); err != nil || !allowed {
-		return false, nil, err
+	if cause, err := legacyHistoryVeto(ctx, anchor); err != nil {
+		return nil, err
+	} else if cause.kind != 0 {
+		causes.add(cause)
+		return nil, causes.refusal()
 	}
 	if err := anchor.Check(); err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return false, nil, err
+		return nil, err
 	}
-	runtimeLegacy, runtimeErr := inspectLegacyRuntime(anchor)
+	runtimePath, runtimeErr := inspectLegacyRuntime(ctx, anchor)
 	if err := anchor.Check(); err != nil {
-		return false, nil, err
+		return nil, err
 	}
-	err := cmp.Or(registryErr, launcherErr, runtimeErr, ctx.Err())
-	return err == nil && !registryLegacy && !launcherLegacy && !runtimeLegacy, registries, err
+	if err := cmp.Or(registryErr, launcherErr, runtimeErr, ctx.Err()); err != nil {
+		return nil, err
+	}
+	if runtimePath != "" {
+		causes.add(legacyCause{kind: legacyRuntime, path: runtimePath})
+	}
+	if causes.first.kind != 0 {
+		return nil, causes.refusal()
+	}
+	return registries, nil
 }
 
 // WithEligibleHome repeats eligibility under the publication lock and holds it through the operation. The operation's
@@ -284,12 +296,8 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		}
 		defer func() { _ = anchor.Close() }()
 	}
-	allowed, _, err := eligibleAt(ctx, resolver, anchor)
-	if err != nil {
+	if _, err := eligibleAt(ctx, resolver, anchor); err != nil {
 		return err
-	}
-	if !allowed {
-		return errLegacyInstallation
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -310,12 +318,9 @@ func WithEligibleHome(ctx context.Context, resolver paths.Resolver, operation fu
 		}
 	}()
 
-	allowed, registries, err := eligibleAt(ctx, resolver, anchor)
+	registries, err := eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return err
-	}
-	if !allowed {
-		return errLegacyInstallation
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -380,36 +385,36 @@ type registryObservation struct {
 	digest [sha256.Size]byte
 }
 
-func observeRegistries(ctx context.Context, resolver paths.Resolver) ([]registryObservation, bool, error) {
+func observeRegistries(ctx context.Context, resolver paths.Resolver) ([]registryObservation, legacyCauseSummary, error) {
+	var causes legacyCauseSummary
 	registries, err := resolver.WithContext(ctx).PluginRegistryPaths()
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, false, ctxErr
+		return nil, causes, ctxErr
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, causes, err
 	}
 	observed := make([]registryObservation, 0, len(registries))
-	hasLegacy := false
 	for _, path := range registries {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, causes, err
 		}
-		data, info, err := readBoundedRegularAt(nil, path, registryReadLimit)
+		data, info, err := loadRegistry(ctx, path)
 		if err != nil {
-			return nil, false, ensurePathError("verify", path, err)
+			return nil, causes, ensurePathError("verify", path, err)
 		}
 		entry := registryObservation{path: path, info: info}
 		if info != nil {
-			legacy, err := inspectRegistryJSON(data)
+			found, err := summarizeRegistry(data, path)
 			if err != nil {
-				return nil, false, &fs.PathError{Op: "verify", Path: path, Err: err}
+				return nil, causes, &fs.PathError{Op: "verify", Path: path, Err: err}
 			}
-			hasLegacy = hasLegacy || legacy
+			causes.merge(found)
 			entry.digest = sha256.Sum256(data)
 		}
 		observed = append(observed, entry)
 	}
-	return observed, hasLegacy, nil
+	return observed, causes, nil
 }
 
 // checkRegistries rereads each admitted registry. Its current contents are classified first, so a registry that now
@@ -420,17 +425,17 @@ func checkRegistries(ctx context.Context, observed []registryObservation) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, info, err := readBoundedRegularAt(nil, entry.path, registryReadLimit)
+		data, info, err := loadRegistry(ctx, entry.path)
 		if err != nil {
 			return ensurePathError("verify", entry.path, err)
 		}
 		if info != nil {
-			legacy, err := inspectRegistryJSON(data)
+			causes, err := summarizeRegistry(data, entry.path)
 			if err != nil {
 				return &fs.PathError{Op: "verify", Path: entry.path, Err: err}
 			}
-			if legacy {
-				return errLegacyInstallation
+			if causes.first.kind != 0 {
+				return causes.refusal()
 			}
 		}
 		if info == nil && entry.info == nil {
@@ -444,25 +449,45 @@ func checkRegistries(ctx context.Context, observed []registryObservation) error 
 	return ctx.Err()
 }
 
-func inspectLegacyLaunchers(anchor *configanchor.Anchor) (bool, error) {
+// registryReadObserverKey lets tests record attempted reads without replacing the reader.
+type registryReadObserverKey struct{}
+
+func loadRegistry(ctx context.Context, path string) ([]byte, fs.FileInfo, error) {
+	if observe, ok := ctx.Value(registryReadObserverKey{}).(func(string)); ok {
+		observe(path)
+	}
+	return readBoundedRegularAt(nil, path, registryReadLimit)
+}
+
+func summarizeRegistry(data []byte, path string) (legacyCauseSummary, error) {
+	var causes legacyCauseSummary
+	if err := inspectRegistryJSON(data, func(row legacyPluginEntry) {
+		causes.add(legacyCause{kind: legacyRegistry, path: path, entry: row})
+	}); err != nil {
+		return legacyCauseSummary{}, err
+	}
+	return causes, nil
+}
+
+func inspectLegacyLaunchers(anchor *configanchor.Anchor) (legacyCauseSummary, error) {
+	var causes legacyCauseSummary
 	if anchor.LegacyGateway() == nil {
-		return false, nil
+		return causes, nil
 	}
 	home := filepath.Dir(filepath.Dir(anchor.LegacyGatewayPath()))
 	images, err := PublisherFiles(Publication{Home: home, Version: "0.0.0"})
 	if err != nil {
-		return false, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
+		return causes, &fs.PathError{Op: "verify", Path: anchor.LegacyGatewayPath(), Err: err}
 	}
-	hasLegacy := false
 	for _, img := range images {
 		if _, err := inspectLauncher(anchor.LegacyGateway(), img); err != nil {
-			if !errors.Is(err, errLegacyInstallation) {
-				return false, err
+			if !errors.Is(err, migrate.ErrLegacy) {
+				return causes, err
 			}
-			hasLegacy = true
+			causes.add(legacyCause{kind: legacyLauncher, path: img.Path})
 		}
 	}
-	return hasLegacy, nil
+	return causes, nil
 }
 
 // inspectLauncher accepts only absence or the exact trusted Go image for the requested role.
@@ -480,7 +505,7 @@ func inspectLauncher(parent *os.File, img Image) (bool, error) {
 	}
 	switch {
 	case bytes.Equal(data, nodeImage):
-		return false, errLegacyInstallation
+		return false, &legacyInstallationError{first: legacyCause{kind: legacyLauncher, path: img.Path}}
 	case !bytes.Equal(data, img.Data):
 		return false, &fs.PathError{Op: "verify", Path: img.Path, Err: errors.New("unrecognized launcher image")}
 	case info.Mode() != img.Mode:
@@ -521,116 +546,17 @@ func RecognizeLauncher(path string) (string, error) {
 	return "unknown", nil
 }
 
-// inspectRegistryJSON strictly validates an installed_plugins.json payload and reports whether the exact legacy
-// plugin key holds at least one entry.
-func inspectRegistryJSON(data []byte) (bool, error) {
+// inspectRegistryJSON validates an installed_plugins.json payload, visiting rows of the exact legacy plugin.
+// Callers must discard visits if validation fails.
+func inspectRegistryJSON(data []byte, visit func(legacyPluginEntry)) error {
 	d := jsontext.NewDecoder(bytes.NewReader(data))
 	if d.PeekKind() != '{' {
-		return false, errors.New("plugin registry root is not a JSON object")
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	sawPlugins := false
-	legacy := false
-	for d.PeekKind() != '}' {
-		keyTok, err := d.ReadToken()
-		if err != nil {
-			return false, err
-		}
-		if keyTok.Kind() != '"' {
-			return false, jsontext.ErrNonStringName
-		}
-		if keyTok.String() != "plugins" {
-			if err := d.SkipValue(); err != nil {
-				return false, err
-			}
-			continue
-		}
-		sawPlugins = true
-		found, err := inspectPluginsObject(d)
-		if err != nil {
-			return false, err
-		}
-		legacy = found
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	if _, err := d.ReadToken(); !errors.Is(err, io.EOF) {
-		return false, cmp.Or(err, errors.New("unexpected trailing JSON value"))
-	}
-	if !sawPlugins {
-		return false, errors.New("plugin registry is missing plugins object")
-	}
-	return legacy, nil
-}
-
-// inspectPluginsObject validates the plugins object and checks the exact legacy plugin entry list.
-func inspectPluginsObject(d *jsontext.Decoder) (bool, error) {
-	if d.PeekKind() != '{' {
-		return false, errors.New("plugins member is not a JSON object")
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	legacy := false
-	for d.PeekKind() != '}' {
-		keyTok, err := d.ReadToken()
-		if err != nil {
-			return false, err
-		}
-		if keyTok.Kind() != '"' {
-			return false, jsontext.ErrNonStringName
-		}
-		if keyTok.String() != legacyPluginID {
-			if err := d.SkipValue(); err != nil {
-				return false, err
-			}
-			continue
-		}
-		found, err := inspectPluginEntries(d)
-		if err != nil {
-			return false, err
-		}
-		legacy = found
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	return legacy, nil
-}
-
-// inspectPluginEntries validates the array of installation entries for the legacy plugin key.
-func inspectPluginEntries(d *jsontext.Decoder) (bool, error) {
-	if d.PeekKind() != '[' {
-		return false, errors.New("plugin registry entries value is not a JSON array")
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	legacy := false
-	for d.PeekKind() != ']' {
-		if err := inspectPluginEntry(d); err != nil {
-			return false, err
-		}
-		legacy = true
-	}
-	if _, err := d.ReadToken(); err != nil {
-		return false, err
-	}
-	return legacy, nil
-}
-
-// inspectPluginEntry validates one legacy plugin entry object and its clean absolute installPath string.
-func inspectPluginEntry(d *jsontext.Decoder) error {
-	if d.PeekKind() != '{' {
-		return errors.New("plugin registry entry is not a JSON object")
+		return errors.New("plugin registry root is not a JSON object")
 	}
 	if _, err := d.ReadToken(); err != nil {
 		return err
 	}
-	sawInstallPath := false
+	sawPlugins := false
 	for d.PeekKind() != '}' {
 		keyTok, err := d.ReadToken()
 		if err != nil {
@@ -639,32 +565,137 @@ func inspectPluginEntry(d *jsontext.Decoder) error {
 		if keyTok.Kind() != '"' {
 			return jsontext.ErrNonStringName
 		}
-		if keyTok.String() != "installPath" {
+		if keyTok.String() != "plugins" {
 			if err := d.SkipValue(); err != nil {
 				return err
 			}
 			continue
 		}
-		sawInstallPath = true
-		if d.PeekKind() != '"' {
-			return errors.New("plugin registry installPath is not a JSON string")
-		}
-		valTok, err := d.ReadToken()
-		if err != nil {
+		sawPlugins = true
+		if err := inspectPluginsObject(d, visit); err != nil {
 			return err
-		}
-		installPath := valTok.String()
-		if installPath == "" || strings.ContainsRune(installPath, 0) || !filepath.IsAbs(installPath) || filepath.Clean(installPath) != installPath {
-			return errors.New("plugin registry installPath is not a clean absolute path")
 		}
 	}
 	if _, err := d.ReadToken(); err != nil {
 		return err
 	}
-	if !sawInstallPath {
-		return errors.New("plugin registry entry is missing installPath")
+	if _, err := d.ReadToken(); !errors.Is(err, io.EOF) {
+		return cmp.Or(err, errors.New("unexpected trailing JSON value"))
+	}
+	if !sawPlugins {
+		return errors.New("plugin registry is missing plugins object")
 	}
 	return nil
+}
+
+// inspectPluginsObject validates the plugins object and checks the exact legacy plugin entry list.
+func inspectPluginsObject(d *jsontext.Decoder, visit func(legacyPluginEntry)) error {
+	if d.PeekKind() != '{' {
+		return errors.New("plugins member is not a JSON object")
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return err
+	}
+	for d.PeekKind() != '}' {
+		keyTok, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		if keyTok.Kind() != '"' {
+			return jsontext.ErrNonStringName
+		}
+		if keyTok.String() != legacyPluginID {
+			if err := d.SkipValue(); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := inspectPluginEntries(d, visit); err != nil {
+			return err
+		}
+	}
+	_, err := d.ReadToken()
+	return err
+}
+
+// inspectPluginEntries validates the array of installation entries for the legacy plugin key.
+func inspectPluginEntries(d *jsontext.Decoder, visit func(legacyPluginEntry)) error {
+	if d.PeekKind() != '[' {
+		return errors.New("plugin registry entries value is not a JSON array")
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return err
+	}
+	for d.PeekKind() != ']' {
+		entry, err := inspectPluginEntry(d)
+		if err != nil {
+			return err
+		}
+		visit(entry)
+	}
+	_, err := d.ReadToken()
+	return err
+}
+
+// inspectPluginEntry validates one legacy plugin entry object and its clean absolute installPath string.
+// Optional metadata is informational; fields of any other JSON type are still allowed.
+func inspectPluginEntry(d *jsontext.Decoder) (entry legacyPluginEntry, err error) {
+	if d.PeekKind() != '{' {
+		return entry, errors.New("plugin registry entry is not a JSON object")
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return entry, err
+	}
+	for d.PeekKind() != '}' {
+		keyTok, err := d.ReadToken()
+		if err != nil {
+			return entry, err
+		}
+		if keyTok.Kind() != '"' {
+			return entry, jsontext.ErrNonStringName
+		}
+		key := keyTok.String()
+		switch key {
+		case "installPath":
+			if d.PeekKind() != '"' {
+				return entry, errors.New("plugin registry installPath is not a JSON string")
+			}
+		case "scope", "projectPath":
+			if d.PeekKind() == '"' {
+				break
+			}
+			fallthrough
+		default:
+			if err := d.SkipValue(); err != nil {
+				return entry, err
+			}
+			continue
+		}
+		valTok, err := d.ReadToken()
+		if err != nil {
+			return entry, err
+		}
+		value := valTok.String()
+		switch key {
+		case "installPath":
+			if value == "" || strings.ContainsRune(value, 0) || !filepath.IsAbs(value) || filepath.Clean(value) != value {
+				return entry, errors.New("plugin registry installPath is not a clean absolute path")
+			}
+			entry.installPath = value
+		case "scope":
+			entry.scope = value
+			entry.scopeRecorded = true
+		case "projectPath":
+			entry.projectPath = value
+		}
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return entry, err
+	}
+	if entry.installPath == "" {
+		return entry, errors.New("plugin registry entry is missing installPath")
+	}
+	return entry, nil
 }
 
 // ensurePathError returns err as a *fs.PathError reporting path when err is not already one for path.

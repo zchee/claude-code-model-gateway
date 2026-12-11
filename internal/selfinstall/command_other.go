@@ -31,7 +31,11 @@ type homeLock struct {
 	registries []registryObservation
 }
 
-func inspectLegacyRuntime(*configanchor.Anchor) (bool, error) { return false, errors.ErrUnsupported }
+func inspectLegacyRuntime(context.Context, *configanchor.Anchor) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func collectLegacyRuntime(context.Context, *configanchor.Anchor) []string { return nil }
 
 // readBoundedRegular returns errors.ErrUnsupported on non-Unix platforms.
 func readBoundedRegular(string, int64) ([]byte, bool, error) {

@@ -18,6 +18,7 @@ package readinessgate_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,8 @@ import (
 	"github.com/zchee/claude-model-gateway/internal/cli/readinessgate"
 	"github.com/zchee/claude-model-gateway/internal/gatewaytest"
 	"github.com/zchee/claude-model-gateway/internal/launch"
+	"github.com/zchee/claude-model-gateway/internal/migrate"
+	"github.com/zchee/claude-model-gateway/internal/selfinstall"
 	"github.com/zchee/claude-model-gateway/internal/shimstate"
 	"github.com/zchee/claude-model-gateway/internal/wiring"
 )
@@ -48,6 +51,8 @@ func TestReadinessRefusalGuidance(t *testing.T) {
 		event  string
 		code   int
 		legacy string
+		bare   bool
+		joined bool
 		want   effects
 	}{
 		"error: startup with Node residue prints only the refusal":                 {event: "SessionStart", code: 1, legacy: before},
@@ -55,6 +60,8 @@ func TestReadinessRefusalGuidance(t *testing.T) {
 		"error: residue found before repair prints only the refusal":               {event: "UserPromptSubmit", code: 2, legacy: atHealth, want: effects{Health: 1}},
 		"error: residue found before recovery prints only the refusal at startup":  {event: "SessionStart", code: 1, legacy: atRepair, want: effects{Health: 1, Repair: 1}},
 		"error: residue found before recovery prints only the refusal at a prompt": {event: "UserPromptSubmit", code: 2, legacy: atRepair, want: effects{Health: 1, Repair: 1}},
+		"error: bare refusal from recovery has no cause or guidance":               {event: "UserPromptSubmit", code: 2, bare: true, want: effects{Health: 1, Repair: 1, Recover: 1}},
+		"error: joined evaluated refusal from recovery keeps ordinary guidance":    {event: "UserPromptSubmit", code: 2, joined: true, want: effects{Health: 1, Repair: 1, Recover: 1}},
 		"error: failed Go recovery still prints next actions":                      {event: "UserPromptSubmit", code: 2, want: effects{Health: 1, Repair: 1, Recover: 1}},
 	}
 	for name, tc := range tests {
@@ -77,6 +84,7 @@ func TestReadinessRefusalGuidance(t *testing.T) {
 			}
 			plant(before)
 			const reason = "fixture Go recovery failed"
+			const releaseFailure = "fixture could not release the home lock"
 			var got effects
 			ctx := readinessgate.WithLifecycle(t.Context(), readinessgate.Lifecycle{
 				ReadHealth: func(context.Context, int) (*shimstate.Health, error) {
@@ -89,8 +97,19 @@ func TestReadinessRefusalGuidance(t *testing.T) {
 					plant(atRepair)
 					return nil
 				},
-				Recover: func(context.Context, cmdctx.Call) (launch.Outcome, error) {
+				Recover: func(ctx context.Context, call cmdctx.Call) (launch.Outcome, error) {
 					got.Recover++
+					if tc.bare {
+						return launch.Outcome{}, fmt.Errorf("%w.", migrate.ErrLegacy)
+					}
+					if tc.joined {
+						setupCliTWriteFile(t, filepath.Join(legacy, "guardian.pid.json"), "{malformed\n", 0o600)
+						refusal := selfinstall.CheckLegacy(ctx, call.Paths)
+						if !errors.Is(refusal, migrate.ErrLegacy) {
+							t.Fatalf("fixture: recovery did not observe a legacy refusal: %v", refusal)
+						}
+						return launch.Outcome{}, errors.Join(errors.New(releaseFailure), refusal)
+					}
 					return launch.Outcome{Reason: reason}, nil
 				},
 			})
@@ -101,10 +120,21 @@ func TestReadinessRefusalGuidance(t *testing.T) {
 				t.Errorf("readiness effects (-want +got):\n%s", diff)
 			}
 			stderr := f.stderr.String()
-			if tc.legacy != "" {
-				const want = "model-gateway: legacy installation detected; keep using the Node plugin.\n"
+			if tc.legacy != "" || tc.bare {
+				want := "model-gateway: legacy installation detected; keep using the Node plugin.\n"
+				if tc.legacy != "" {
+					want += fmt.Sprintf("model-gateway: cause: %q is a Node gateway runtime file.\n", filepath.Join(legacy, "guardian.pid.json"))
+				}
 				if diff := gocmp.Diff(want, stderr); diff != "" {
 					t.Errorf("legacy diagnostic (-want +got):\n%s", diff)
+				}
+				return
+			}
+			if tc.joined {
+				cmd := filepath.Join(f.gatewayHome, "bin", "model-gateway")
+				want := fmt.Sprintf("Model Gateway isn't ready: %s; model-gateway: legacy installation detected; keep using the Node plugin. Run %q start (resumes an intentional stop), %q recover, or %q doctor. To remove project wiring, run %q env --remove. Then resubmit your prompt. Hooks disabled by the host and failures inside an active turn aren't covered by the prompt gate.\n", releaseFailure, cmd, cmd, cmd, cmd)
+				if diff := gocmp.Diff(want, stderr); diff != "" {
+					t.Errorf("joined refusal guidance (-want +got):\n%s", diff)
 				}
 				return
 			}

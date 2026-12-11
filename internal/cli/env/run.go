@@ -110,6 +110,9 @@ func Run(ctx context.Context, call cmdctx.Call, flags map[string]bool) int {
 	}
 	// Verify installation eligibility before inspecting settings, and publish before any wiring mutation.
 	if err := ensureCommandPublished(ctx, call, remove, scope, projDir, stateDir); err != nil {
+		if cmdctx.WriteLegacyRefusal(streams.Error, err) {
+			return 1
+		}
 		return fail(1, formatInstallError(err))
 	}
 

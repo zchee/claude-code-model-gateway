@@ -67,10 +67,7 @@ func (e admittedEvidence) check(ctx context.Context) error {
 		return err
 	}
 	if !e.pinned {
-		allowed, _, err := eligibleAt(ctx, e.resolver, e.anchor)
-		if err == nil && !allowed {
-			err = errLegacyInstallation
-		}
+		_, err := eligibleAt(ctx, e.resolver, e.anchor)
 		return err
 	}
 	selected, err := e.resolver.WithContext(ctx).PluginRegistryPaths()
@@ -91,25 +88,7 @@ func (e admittedEvidence) check(ctx context.Context) error {
 	if err := checkRegistries(ctx, e.registries); err != nil {
 		return err
 	}
-	if allowed, err := historyPermitsPublication(ctx, e.anchor); err != nil {
-		return err
-	} else if !allowed {
-		return errLegacyInstallation
-	}
-	if legacy, err := inspectLegacyLaunchers(e.anchor); err != nil {
-		return err
-	} else if legacy {
-		return errLegacyInstallation
-	}
-	if legacy, err := inspectLegacyRuntime(e.anchor); err != nil {
-		return err
-	} else if legacy {
-		return errLegacyInstallation
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return e.anchor.Check()
+	return eligibleLegacyAt(ctx, e.anchor)
 }
 
 // AdmitLifecycleHome admits one lifecycle operation (start, recover, stop, readiness): it reuses the home observation
@@ -137,11 +116,7 @@ func AdmitLifecycleHome(ctx context.Context, resolver paths.Resolver) (context.C
 		release = func() { _ = anchor.Close() }
 		scoped = configanchor.With(ctx, anchor)
 	}
-	allowed, _, err := eligibleAt(scoped, resolver, anchor)
-	if err == nil && !allowed {
-		err = errLegacyInstallation
-	}
-	if err != nil {
+	if _, err := eligibleAt(scoped, resolver, anchor); err != nil {
 		release()
 		return ctx, func() {}, err
 	}
@@ -165,10 +140,7 @@ func AdmitEvidence(ctx context.Context, resolver paths.Resolver) (context.Contex
 	if anchor == nil {
 		return ctx, &fs.PathError{Op: "verify", Path: gatewayHome, Err: configanchor.ErrChanged}
 	}
-	allowed, registries, err := eligibleAt(ctx, resolver, anchor)
-	if err == nil && !allowed {
-		err = errLegacyInstallation
-	}
+	registries, err := eligibleAt(ctx, resolver, anchor)
 	if err != nil {
 		return ctx, err
 	}
@@ -264,10 +236,7 @@ func bootstrapHome(ctx context.Context, resolver paths.Resolver, installsGateway
 			}
 		}
 		scoped := configanchor.With(ctx, anchor)
-		allowed, _, err := eligibleAt(scoped, resolver, anchor)
-		if err == nil && !allowed {
-			err = errLegacyInstallation
-		}
+		_, err = eligibleAt(scoped, resolver, anchor)
 		if err == nil {
 			needGo := (installsGateway || state == anchor.GatewayPath()) && anchor.Gateway() == nil
 			needLegacy := anchor.LegacyGateway() == nil
@@ -320,9 +289,5 @@ func CheckLegacy(ctx context.Context, resolver paths.Resolver) error {
 	if _, ok := ctx.Value(evidenceKey{}).(admittedEvidence); ok {
 		return CheckAdmittedEvidence(ctx)
 	}
-	allowed, err := EligibleIn(ctx, resolver.WithContext(ctx))
-	if err == nil && !allowed {
-		return errLegacyInstallation
-	}
-	return err
+	return checkLegacyIn(ctx, resolver.WithContext(ctx))
 }

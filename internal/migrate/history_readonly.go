@@ -119,18 +119,25 @@ func ReadNormalHistory(ctx context.Context, home, stateDir string) (History, err
 // HistoryPermitsPublication reports whether observed legacy history supplies no veto on publication.
 // A committed history does not authorize publication over other evidence of a Node installation.
 func HistoryPermitsPublication(ctx context.Context, anchor *configanchor.Anchor) (bool, error) {
+	_, allowed, err := PublicationHistoryState(ctx, anchor)
+	return allowed, err
+}
+
+// PublicationHistoryState reports the observed history state and whether it permits publication on the retained anchor.
+// It changes nothing and reports observation errors in the publication diagnostic format.
+func PublicationHistoryState(ctx context.Context, anchor *configanchor.Anchor) (HistoryState, bool, error) {
 	h, err := readHistory(ctx, anchor.LegacyGatewayPath(), anchor)
 	if historyErr, ok := errors.AsType[*HistoryError](err); ok {
 		switch {
 		case historyErr.Problem == HistoryAmbiguous:
-			return false, fmt.Errorf("migration %w", historyErr.Err)
+			return "", false, fmt.Errorf("migration %w", historyErr.Err)
 		case historyErr.replay:
-			return false, fmt.Errorf("migration journal %s: %w", filepath.Base(historyErr.Path), historyErr.Err)
+			return "", false, fmt.Errorf("migration journal %s: %w", filepath.Base(historyErr.Path), historyErr.Err)
 		default:
-			return false, historyErr.Err
+			return "", false, historyErr.Err
 		}
 	}
-	return err == nil && (h.State == HistoryCommitted || h.State == HistoryAbsent), err
+	return h.State, err == nil && (h.State == HistoryCommitted || h.State == HistoryAbsent), err
 }
 
 func readHistory(ctx context.Context, home string, anchor *configanchor.Anchor) (result History, err error) {

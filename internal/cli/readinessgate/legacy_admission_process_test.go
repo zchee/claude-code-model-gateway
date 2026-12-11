@@ -80,6 +80,13 @@ func TestReadinessDoesNotAcceptHealthyNode(t *testing.T) {
 			if code != tc.code || strings.Contains(f.stderr.String(), "legacy installation detected; keep using the Node plugin") != tc.legacy {
 				t.Errorf("readiness = (%d, %q); want exit %d, legacy=%t", code, &f.stderr, tc.code, tc.legacy)
 			}
+			if tc.legacy {
+				want := "model-gateway: legacy installation detected; keep using the Node plugin.\n" +
+					fmt.Sprintf("model-gateway: cause: %q is a Node gateway runtime file.\n", filepath.Join(f.home, ".claude", "model-gateway", "guardian.pid.json"))
+				if diff := gocmp.Diff(want, f.stderr.String()); diff != "" {
+					t.Errorf("legacy diagnostic (-want +got):\n%s", diff)
+				}
+			}
 			if diff := gocmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("readiness effects (-want +got):\n%s", diff)
 			}

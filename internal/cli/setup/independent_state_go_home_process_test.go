@@ -19,6 +19,7 @@ package setup_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -51,11 +52,18 @@ type indepGoHomeEntry struct {
 // home nor the state directory, and leave the legacy directory as it was.
 func TestSetupIndependentStateCreatesGoHomeBeforeLifecycleLock(t *testing.T) {
 	tests := map[string]struct {
-		nodeLauncher bool
+		launcher, image string
+		alsoUpdater     bool
 	}{
 		"success: fresh home, the Go home exists when the lifecycle lock opens its parent": {},
 		"error: Node command launcher in the legacy directory refuses before the lifecycle lock and creates nothing": {
-			nodeLauncher: true,
+			launcher: "model-gateway.js", image: "node-command-launcher.js",
+		},
+		"error: Node update launcher in the legacy directory refuses before the lifecycle lock and creates nothing": {
+			launcher: "update.js", image: "node-update-launcher.js",
+		},
+		"error: command launcher wins when both Node launchers are observed": {
+			launcher: "model-gateway.js", image: "node-command-launcher.js", alsoUpdater: true,
 		},
 	}
 	for name, tt := range tests {
@@ -66,16 +74,23 @@ func TestSetupIndependentStateCreatesGoHomeBeforeLifecycleLock(t *testing.T) {
 			f.env["CODEX_GATEWAY_PORT"] = strconv.Itoa(int(setupMatTFreePort(t)))
 			f.env["CODEX_GATEWAY_PROXY_PORT"] = strconv.Itoa(int(setupMatTFreePort(t)))
 			legacy := filepath.Join(f.home, ".claude", "model-gateway")
-			launcher := filepath.Join(legacy, "model-gateway.js")
-			if tt.nodeLauncher {
-				image, err := os.ReadFile(filepath.Join("..", "..", "selfinstall", "testdata", "node-command-launcher.js"))
+			launcher := filepath.Join(legacy, tt.launcher)
+			if tt.launcher != "" {
+				image, err := os.ReadFile(filepath.Join("..", "..", "selfinstall", "testdata", tt.image))
 				if err != nil {
-					t.Fatalf("fixture: read the Node command launcher image: %v", err)
+					t.Fatalf("fixture: read the Node launcher image: %v", err)
 				}
 				setupCliTMkdir(t, legacy, 0o700)
 				setupCliTWriteFile(t, launcher, string(image), 0o600)
 				if kind, err := selfinstall.RecognizeLauncher(launcher); err != nil || kind != "node" {
 					t.Fatalf("fixture: %s is recognized as %q (%v), want the Node command launcher", launcher, kind, err)
+				}
+				if tt.alsoUpdater {
+					updater, err := os.ReadFile(filepath.Join("..", "..", "selfinstall", "testdata", "node-update-launcher.js"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					setupCliTWriteFile(t, filepath.Join(legacy, "update.js"), string(updater), 0o600)
 				}
 			} else if _, err := os.Lstat(filepath.Join(f.home, ".claude")); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("fixture: the home must be fresh, %s stat = %v", filepath.Join(f.home, ".claude"), err)
@@ -89,7 +104,7 @@ func TestSetupIndependentStateCreatesGoHomeBeforeLifecycleLock(t *testing.T) {
 				legacyBefore    map[string]indepGoHomeEntry
 				legacyBeforeIDs map[string]os.FileInfo
 			)
-			if tt.nodeLauncher {
+			if tt.launcher != "" {
 				legacyBefore, legacyBeforeIDs = indepGoHomeSnapshot(t, legacy)
 			}
 
@@ -125,14 +140,19 @@ func TestSetupIndependentStateCreatesGoHomeBeforeLifecycleLock(t *testing.T) {
 				return
 			}
 
-			if tt.nodeLauncher {
+			if tt.launcher != "" {
 				if opens != 0 || stageCalls != 0 || starts != 0 {
 					t.Errorf("refusal reached the lifecycle lock or later work: lock opens=%d stage calls=%d starts=%d", opens, stageCalls, starts)
 				}
 				if code != 1 {
 					t.Errorf("setup.Run() = %d; want 1", code)
 				}
-				if diff := gocmp.Diff(migrate.LegacyInstallationMessage+"\n", f.errs.String()); diff != "" {
+				clause := fmt.Sprintf("%q is the Node plugin's launcher", launcher)
+				if tt.alsoUpdater {
+					clause += ` (more causes exist; "model-gateway doctor" lists every cause)`
+				}
+				want := migrate.LegacyInstallationMessage + "\nmodel-gateway: cause: " + clause + ".\n"
+				if diff := gocmp.Diff(want, f.errs.String()); diff != "" {
 					t.Errorf("stderr (-want +got):\n%s", diff)
 				}
 				for _, dir := range []string{f.gatewayHome, f.stateDir} {

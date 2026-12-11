@@ -61,7 +61,8 @@ func TestMaintenanceChecksResidueBeforeInitializingDefaultState(t *testing.T) {
 			}
 			launcher := filepath.Join(f.gateway, "model-gateway.js")
 			if tc.legacy {
-				if code != 1 || stderr != legacyAdmissionLine || executableCalls != 0 || stages != 0 || started {
+				want := legacyRefusalWithCause(legacyRuntimeCause(f, "guardian.pid.json"))
+				if code != 1 || stderr != want || executableCalls != 0 || stages != 0 || started {
 					t.Errorf("%s = (%d, %q, %q); executable=%d stage=%d start=%t; want only legacy refusal", tc.command, code, out, stderr, executableCalls, stages, started)
 				}
 				configLinkAbsent(t, state)

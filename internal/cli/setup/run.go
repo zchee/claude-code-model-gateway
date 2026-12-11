@@ -95,7 +95,9 @@ func Run(ctx context.Context, call cmdctx.Call, preserveWiring bool) int {
 	ctx, releaseHome, err := selfinstall.BootstrapInstallHome(ctx, call.Paths)
 	if err != nil {
 		// A failed release of the short home lock leads a joined error; print it with its other cause on one line.
-		writePrefixedText(errOut, strings.ReplaceAll(formatInstallError(err), "\n", "; "))
+		if !cmdctx.WriteLegacyRefusal(errOut, err) {
+			writePrefixedText(errOut, strings.ReplaceAll(formatInstallError(err), "\n", "; "))
+		}
 		return 1
 	}
 	defer releaseHome()
@@ -632,7 +634,9 @@ func writePrefixedError(w io.Writer, err error) {
 	if err == nil {
 		return
 	}
-	writePrefixedText(w, err.Error())
+	if !cmdctx.WriteLegacyRefusal(w, err) {
+		writePrefixedText(w, err.Error())
+	}
 }
 
 func writePrefixedText(w io.Writer, msg string) {

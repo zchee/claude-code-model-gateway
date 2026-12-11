@@ -18,6 +18,7 @@ package setup_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,6 +54,10 @@ const (
 	// lateResidueDuringProbe has the same last probe write Node runtime residue into the legacy directory instead.
 	lateResidueDuringProbe
 )
+
+func lateRegistryCause(registry string) string {
+	return fmt.Sprintf("%q registers model-gateway@eigenwise-toolshed (scope user, install path \"/installs/0.52.0\" is missing)", registry)
+}
 
 // TestSetupRefusesNewEvidenceBeforeProxyInstall stages a newer proxy over an installed one in both staging branches
 // (the default directory and an independent state directory) and on both exits (an active setup and a setup that
@@ -160,8 +165,12 @@ func TestSetupRefusesNewEvidenceBeforeProxyInstall(t *testing.T) {
 				if code != 1 || starts != 0 || strings.Contains(f.log.String(), lateStopPreserved) {
 					t.Errorf("want an explicit refusal with no start and no preserved-stop success: exit=%d starts=%d log=%q stderr=%q", code, starts, f.log.String(), f.errs.String())
 				}
-				if tt.evidence != lateRegistryDuringProbe && !strings.Contains(f.errs.String(), migrate.LegacyInstallationMessage) {
-					t.Errorf("stderr %q does not report the legacy installation", f.errs.String())
+				cause := fmt.Sprintf("%q is a Node gateway runtime file", filepath.Join(legacy, "guardian.pid"))
+				if tt.evidence == lateRegistryDuringProbe {
+					cause = lateRegistryCause(f.cacheRegistry)
+				}
+				if want := migrate.LegacyInstallationMessage + "\nmodel-gateway: cause: " + cause + ".\n"; !strings.Contains(f.errs.String(), want) {
+					t.Errorf("stderr %q does not contain %q", f.errs.String(), want)
 				}
 				return
 			}
@@ -237,8 +246,12 @@ func TestSetupRefusesNewEvidenceBeforeStableBinaryReplacement(t *testing.T) {
 				if code != 1 {
 					t.Errorf("want an explicit refusal: exit=%d stderr=%q", code, f.errs.String())
 				}
-				if tt.residue && !strings.Contains(f.errs.String(), migrate.LegacyInstallationMessage) {
-					t.Errorf("stderr %q does not report the legacy installation", f.errs.String())
+				cause := fmt.Sprintf("%q is a Node gateway runtime file", filepath.Join(legacy, "guardian.pid"))
+				if tt.registry {
+					cause = lateRegistryCause(f.cacheRegistry)
+				}
+				if want := migrate.LegacyInstallationMessage + "\nmodel-gateway: cause: " + cause + ".\n"; !strings.Contains(f.errs.String(), want) {
+					t.Errorf("stderr %q does not contain %q", f.errs.String(), want)
 				}
 				return
 			}

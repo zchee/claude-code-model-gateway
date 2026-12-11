@@ -122,7 +122,8 @@ func TestSetupLegacyPreflight(t *testing.T) {
 				t.Errorf("stdout output must stay empty on preflight refusal (-want +got):\n%s", diff)
 			}
 			if tt.exactErr {
-				if diff := gocmp.Diff(tt.wantErr, f.errs.String()); diff != "" {
+				want := tt.wantErr + fmt.Sprintf("model-gateway: cause: %q registers model-gateway@eigenwise-toolshed (scope user, install path \"/installs/0.52.0\" is missing).\n", f.cacheRegistry)
+				if diff := gocmp.Diff(want, f.errs.String()); diff != "" {
 					t.Errorf("stderr mismatch (-want +got):\n%s", diff)
 				}
 			} else if !strings.HasPrefix(f.errs.String(), tt.wantErr) {

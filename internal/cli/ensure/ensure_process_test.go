@@ -627,7 +627,8 @@ func TestEnsureLegacyInstallAndURL(t *testing.T) {
 			if diff := gocmp.Diff("", f.stdout.String()); diff != "" {
 				t.Errorf("stdout must be empty (-want +got):\n%s", diff)
 			}
-			if diff := gocmp.Diff(tt.wantErr, f.stderr.String()); diff != "" {
+			want := tt.wantErr + fmt.Sprintf("model-gateway: cause: %q registers model-gateway@eigenwise-toolshed (scope user, install path \"/installs/0.52.0\" is missing).\n", f.registry)
+			if diff := gocmp.Diff(want, f.stderr.String()); diff != "" {
 				t.Errorf("stderr (-want +got):\n%s", diff)
 			}
 			if started.Load() {

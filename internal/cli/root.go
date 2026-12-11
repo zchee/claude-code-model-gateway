@@ -891,12 +891,15 @@ func installationRoot(lookup func(string) (string, bool), resolver paths.Resolve
 	return root, nil
 }
 
-// reportFatal writes the error a serve command returned as one line with one "model-gateway: " prefix, and returns
-// errReported so that the exit status is set without a second copy. The serve commands print only non-fatal
-// diagnostics themselves. A nil err stays nil.
+// reportFatal writes the command's fatal error with one "model-gateway: " prefix, followed by any evaluated legacy
+// cause. It returns errReported so that the exit status is set without a second copy. The serve commands print only
+// non-fatal diagnostics themselves. A nil err stays nil.
 func reportFatal(stderr io.Writer, err error) error {
 	if err == nil {
 		return nil
+	}
+	if cmdctx.WriteLegacyRefusal(stderr, err) {
+		return errReported
 	}
 	if errors.Is(err, engmigrate.ErrLegacy) && err.Error() == engmigrate.ErrLegacy.Error() {
 		_, _ = fmt.Fprintln(stderr, engmigrate.LegacyInstallationMessage)

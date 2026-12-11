@@ -271,6 +271,12 @@ func Run(ctx context.Context, call cmdctx.Call) int {
 		failed = true
 	}
 	reportResidue(ctx, logf, store, docs, gatewayHome, legacyHome)
+	if causes := selfinstall.CollectLegacyCauses(ctx, resolver); len(causes) != 0 {
+		logf("legacy installation causes:")
+		for _, cause := range causes {
+			logf("  %s.", cause)
+		}
+	}
 	if reportWiringAndLegacy(logf, errf, resolver, store, lookup, docs, defs, defaultURL, legacy) {
 		failed = true
 	}

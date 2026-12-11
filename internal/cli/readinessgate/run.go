@@ -473,12 +473,10 @@ func toWiringPins(in pins.Inputs) wiring.Pins {
 	return wiring.Pins{Current: current, Owned: ownedLists}
 }
 
-// writeReadinessError prints the bare legacy installation refusal alone, without start, recover or unwiring advice
-// that the refusal rules out. Any other failure, including a refusal joined with another cause such as a failed
-// release of the home lock, gets the ordinary readiness guidance, which keeps every cause.
+// writeReadinessError gives the canonical legacy refusal without start, recover or unwiring advice. Composite
+// errors keep the ordinary readiness guidance, including any separate failure to release the home lock.
 func writeReadinessError(w io.Writer, stableCmd string, err error) {
-	if errors.Is(err, migrate.ErrLegacy) && err.Error() == migrate.LegacyInstallationMessage {
-		_, _ = fmt.Fprintln(w, migrate.LegacyInstallationMessage)
+	if errors.Is(err, migrate.ErrLegacy) && cmdctx.WriteLegacyRefusal(w, err) {
 		return
 	}
 	writeGuidance(w, stableCmd, err.Error())

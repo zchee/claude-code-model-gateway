@@ -46,6 +46,44 @@ func bndTResolver(env map[string]string, onRegistryLookup func()) paths.Resolver
 	return paths.New(lookup, home, func() (string, error) { return "/", nil })
 }
 
+func TestLegacyHistoryVetoSkipsRegistryLookup(t *testing.T) {
+	tests := map[string]struct{}{"error: rolled-back history stops before resolving the registries": {}}
+	for name := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := cpeTNewHome(t)
+			cpeTPlaceHistory(t, h.gatewayHome, cpeTRolledBack)
+			h.placeRegistry(t, h.cacheRegistry, cpeTRegistry{data: `{"plugins":{"model-gateway@eigenwise-toolshed":[{"installPath":"/installs/node"}]}}`})
+			var lookups int
+			r := bndTResolver(h.env, func() { lookups++ })
+			if err := CheckLegacy(t.Context(), r); !errors.Is(err, migrate.ErrLegacy) {
+				t.Errorf("CheckLegacy() = %v; want legacy refusal", err)
+			}
+			if diff := gocmp.Diff(0, lookups); diff != "" {
+				t.Errorf("registry resolver calls (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestLegacyRegistryErrorPrecedence(t *testing.T) {
+	tests := map[string]struct{}{"error: first registry's malformed root wins over the second registry's malformed plugins": {}}
+	for name := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := cpeTNewHome(t)
+			h.placeRegistry(t, h.cacheRegistry, cpeTRegistry{data: cpeTRegistryNotObject})
+			h.placeRegistry(t, h.configRegistry, cpeTRegistry{data: cpeTRegistryPluginsArray})
+			err := CheckLegacy(t.Context(), h.resolver())
+			if err == nil {
+				t.Fatal("CheckLegacy() succeeded despite a malformed first registry")
+			}
+			want := "verify " + h.cacheRegistry + ": plugin registry root is not a JSON object"
+			if diff := gocmp.Diff(want, err.Error()); diff != "" {
+				t.Errorf("registry error (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // bndTFixture is a home whose configuration directory holds the Go directory and no compatibility directory.
 type bndTFixture struct {
 	root, home string
