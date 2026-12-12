@@ -469,6 +469,23 @@ Clearing: this removes the Codex compaction maximum set above:
   `gpt-daybreak-blue-latest` also use the unmeasured default; service-tier suffixes share their base model's
   compaction state. The catalog labels this one `GPT Daybreak Blue Latest`. A `-fast` name does not promise
   faster responses.
+  - `gpt-6.3-astra` and `gpt-6.3-astra-fast` also use the unmeasured default. The model has no `-ultrafast`
+    name.
+  - `gpt-6.3-astra-persistent` and `gpt-6.3-astra-fast-persistent` select persistent reasoning, where the model
+    manages its own time on a long task instead of working to a fixed reasoning budget. They are the same model
+    as `gpt-6.3-astra` and share its compaction state. The gateway passes the name on unchanged; the proxy
+    turns it into the reasoning setting, which then wins over `/effort`. The picker shows these names only
+    when the installed proxy lists them (`"$HOME/.claude/claude-model-gateway/bin/claude-code-proxy" models`).
+    - The proxy tells the model the turn's deadline only when it can read the Codex CLI's model cache
+      (`$CODEX_HOME/models_cache.json`, default `~/.codex/models_cache.json`); without the cache the model
+      still runs, without a deadline. The proxy keeps each turn's start in memory, so the deadline counts
+      again after the proxy restarts.
+    - A long reasoning stretch can outlast the proxy's five-minute header timeout. If a persistent
+      request fails with a header timeout, set `CCP_CODEX_HEADER_TIMEOUT_MS` where the gateway
+      starts (the proxy inherits the gateway's environment) and restart the gateway with `stop` and then
+      `start`. The gateway itself waits up to one hour without a byte from the proxy.
+    - `CCP_CODEX_EFFORT=persistent`, set the same way, applies persistent reasoning to every Codex request
+      whose model offers it; other models keep the effort the request asked for.
   - The proxy can list a model from the Codex CLI's local model cache even when the proxy's own ChatGPT
     account cannot use it. HTTP 400 `model_not_found` with `model_not_in_accessible_catalog` is a
     model-specific entitlement failure, not an authentication rejection. Do not retry, rewrite the request,
