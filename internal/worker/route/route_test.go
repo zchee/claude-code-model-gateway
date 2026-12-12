@@ -172,6 +172,7 @@ func TestClassifyModel(t *testing.T) {
 		"success: Opus":                  {"claude-opus-5-5[1m]", "anthropic", "", ""},
 		"success: unknown Claude":        {"claude-anything-else", "anthropic", "", ""},
 		"success: bare Codex":            {"gpt-5.6-sol", "anthropic", "", ""},
+		"success: persistent Codex":      {"claude-gpt-6.3-astra-fast-persistent[1m]", "proxy", "codex", "gpt-6.3-astra-fast-persistent"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

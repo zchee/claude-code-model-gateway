@@ -181,11 +181,13 @@ func TestCodexTierAndDefaults(t *testing.T) {
 		id, measurement, template string
 		window                    int64
 	}{
-		"success: unmeasured Codex": {"gpt-5.2", defaultNote, aliasTemplate, 920000},
-		"success: Astra fast":       {"gpt-6-astra-fast", measuredEarly, "", 920012},
-		"success: Astra ultrafast":  {"gpt-6-astra-ultrafast", measuredEarly, "", 920012},
-		"success: Sol fast":         {"gpt-6.1-sol-fast", measuredLate, "", 920012},
-		"success: Sol ultrafast":    {"gpt-6.1-sol-ultrafast", measuredLate, "", 920012},
+		"success: unmeasured Codex":      {"gpt-5.2", defaultNote, aliasTemplate, 920000},
+		"success: Astra fast":            {"gpt-6-astra-fast", measuredEarly, "", 920012},
+		"success: Astra ultrafast":       {"gpt-6-astra-ultrafast", measuredEarly, "", 920012},
+		"success: Sol fast":              {"gpt-6.1-sol-fast", measuredLate, "", 920012},
+		"success: Sol ultrafast":         {"gpt-6.1-sol-ultrafast", measuredLate, "", 920012},
+		"success: Astra persistent":      {"gpt-6.3-astra-persistent", defaultNote, aliasTemplate, 920000},
+		"success: Astra fast persistent": {"gpt-6.3-astra-fast-persistent", defaultNote, aliasTemplate, 920000},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

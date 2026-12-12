@@ -192,6 +192,12 @@ func TestCodexCatalogLabels(t *testing.T) {
 			{"codex-gpt-5-3-codex-spark-fast", "claude-gpt-5.3-codex-spark-fast[1m]", "GPT-5.3 Codex Spark Fast", "codex"},
 			{"codex-gpt-6-2-astra-ultrafast", "claude-gpt-6.2-astra-ultrafast[1m]", "GPT-6.2 Astra Ultrafast", "codex"},
 		}},
+		"success: a persistent name is labeled after its tier": {[]identity{
+			{"codex-gpt-6-3-astra", "claude-gpt-6.3-astra[1m]", "GPT-6.3 Astra", "codex"},
+			{"codex-gpt-6-3-astra-fast", "claude-gpt-6.3-astra-fast[1m]", "GPT-6.3 Astra Fast", "codex"},
+			{"codex-gpt-6-3-astra-persistent", "claude-gpt-6.3-astra-persistent[1m]", "GPT-6.3 Astra Persistent", "codex"},
+			{"codex-gpt-6-3-astra-fast--8419e9", "claude-gpt-6.3-astra-fast-persistent[1m]", "GPT-6.3 Astra Fast Persistent", "codex"},
+		}},
 		"success: empty dash words are omitted": {[]identity{
 			{"codex-gpt-5-3-codex-spark", "claude-gpt-5.3-codex--spark-[1m]", "GPT-5.3 Codex Spark", "codex"},
 			{"codex-gpt-daybreak-blue", "claude-gpt-daybreak--blue-[1m]", "GPT Daybreak Blue", "codex"},
