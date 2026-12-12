@@ -79,6 +79,8 @@ func (r Resolver) BackendID(id string) string {
 
 func baseID(id string) string {
 	if strings.HasPrefix(id, "gpt-") {
+		// The proxy writes persistent reasoning after the tier (gpt-6.3-astra-fast-persistent), so it is cut first.
+		id = strings.TrimSuffix(id, "-persistent")
 		if base, ok := strings.CutSuffix(id, "-ultrafast"); ok {
 			return base
 		}
@@ -94,8 +96,8 @@ func baseID(id string) string {
 	return id
 }
 
-// WindowModelID returns the ID whose window and compaction state a model shares: a Codex service-tier ID maps to
-// its base model, and a Vertex Priority PayGo ID maps to its base in the same spelling.
+// WindowModelID returns the ID whose window and compaction state a model shares: a Codex service-tier or
+// persistent-reasoning ID maps to its base model, and a Vertex Priority PayGo ID maps to its base in the same spelling.
 func (r Resolver) WindowModelID(id string) string { return cmp.Or(baseID(r.BackendID(id)), "default") }
 
 func (r Resolver) providerPolicy(provider, id string) Model {
